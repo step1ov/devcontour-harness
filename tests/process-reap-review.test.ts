@@ -1,6 +1,7 @@
 import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +9,12 @@ import { TaskFailure, type EvidenceRecord, type GatePolicy } from '../src/contra
 import { classifyFailure, failureOrigin, withSuffix } from '../src/engine/classify.ts';
 import { hostLoad } from '../src/environment/host-load.ts';
 import { CleanupFailure } from '../src/environment/lifecycle.ts';
-import { ReapFailure, command, processInventory } from '../src/environment/process.ts';
+import {
+  INVENTORY_TRIES,
+  ReapFailure,
+  command,
+  processInventory,
+} from '../src/environment/process.ts';
 import { redactor } from '../src/environment/redaction.ts';
 import {
   GateTimeout,
@@ -265,7 +271,7 @@ async function runWithFlag(
     {
       marked: (mark) => {
         if (!existsSync(flag)) return inventory.marked(mark);
-        if (++refused >= 3) rmSync(flag);
+        if (++refused >= INVENTORY_TRIES) rmSync(flag);
         return down();
       },
     },
@@ -480,4 +486,73 @@ test('R3-2: зависание вызова исполнителя с неост
   assert.equal(first.failureKind, 'stalled', first.error);
   assert.equal(first.partial, undefined, 'черновик из дерева с возможными писателями не записан');
   savedPatch(first.error);
+});
+
+// Ревью alpha.78 (полные прогоны под нагрузкой хоста): проверка зависла и
+// остановлена по пределу; её отсоединённый потомок `sleep 600` (своя группа,
+// системный бинарь — `ps -E` не показывает его окружение) переживал её, если
+// опрос родства под нагрузкой не успевал его заметить: после гибели родителя
+// он уходил к launchd. Теперь группа замораживается, и дерево снимается
+// строгим перечнем, пока родитель жив; перечень повторяется с растущим
+// пределом.
+test('alpha.78: опрос родства не получил ни одной таблицы — остановка по пределу всё равно находит и останавливает отсоединённого потомка', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'harness-reap-detached-'));
+  const pidFile = join(root, 'child.pid');
+  const selfFile = join(root, 'self.pid');
+  const stopped = () => {
+    try {
+      const pid = readFileSync(selfFile, 'utf8').trim();
+      return /T/.test(execFileSync('ps', ['-o', 'stat=', '-p', pid], { encoding: 'utf8' }));
+    } catch {
+      return false;
+    }
+  };
+  const timeouts: number[] = [];
+  let frozen = false;
+  let first = true;
+  const flaky = {
+    tool: ((file: string, args: string[], timeout: number, partial?: number) => {
+      if (args.includes('pid=,ppid=,lstart=')) {
+        // Пока группа не заморожена — таблица «не получена» (опрос под
+        // нагрузкой); первый строгий снимок замороженной — тоже, его повтор
+        // с большим пределом проходит; дальше — как есть.
+        frozen ||= stopped();
+        if (!frozen) return Promise.resolve({ error: 'ps не ответил за 10 с' });
+        timeouts.push(timeout);
+        if (first) {
+          first = false;
+          return Promise.resolve({ error: 'ps не ответил за 10 с' });
+        }
+      }
+      return inventory.tool(file, args, timeout, partial);
+    }) as typeof processInventory.tool,
+  };
+  const detach = `require('fs').writeFileSync(${JSON.stringify(selfFile)},String(process.pid));const c=require('child_process').spawn('sleep',['600'],{detached:true,stdio:'ignore'});require('fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));c.unref();setInterval(()=>{},1000)`;
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let child = 0;
+  try {
+    const result = await withInventory(flaky, () =>
+      caught(
+        command([process.execPath, '-e', detach], process.cwd(), {
+          contain: true,
+          timeoutMs: 1500,
+        }),
+      ),
+    );
+    assert.ok(!(result instanceof Error) || result instanceof ReapFailure, String(result));
+    child = Number(readFileSync(pidFile, 'utf8').trim());
+    assert.ok(child > 0);
+    for (let i = 0; i < 50 && alive(child); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(alive(child), false, 'отсоединённый потомок остановлен');
+    assert.deepEqual(timeouts.slice(0, 2), [10000, 20000], 'повтор снимка — с большим пределом');
+  } finally {
+    if (child && alive(child)) process.kill(child, 'SIGKILL');
+  }
 });

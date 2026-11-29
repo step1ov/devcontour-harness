@@ -229,12 +229,35 @@ export async function command(
         /* Process already exited. */
       }
     };
-    const stop = () => {
-      processTree ??= captureProcessTree(child.pid);
+    const terminate = () => {
       signalGroup('SIGTERM');
+      signalGroup('SIGCONT');
       if (killTimer) return;
       killTimer = setTimeout(() => signalGroup('SIGKILL'), 1000);
       killTimer.unref();
+    };
+    let freezing: Promise<void> | undefined;
+    const stop = () => {
+      processTree ??= captureProcessTree(child.pid);
+      if (freezing) return;
+      // Сдерживаемая команда (ревью alpha.78): группа сначала замораживается
+      // (SIGSTOP), и дерево её потомков снимается строгим перечнем, пока
+      // родители живы. Иначе отсоединённый потомок (своя группа, системный
+      // бинарь, чьё окружение `ps -E` не показывает) после гибели родителя
+      // уходил к launchd, и его не находили ни родство, ни метка, если опрос
+      // под нагрузкой не успел его заметить.
+      if (mark && child.pid && process.platform !== 'win32') {
+        signalGroup('SIGSTOP');
+        freezing = frozenDescendants(child.pid, seen)
+          .then((found) => {
+            for (const [pid, start] of found) seen.set(pid, start);
+          })
+          .catch(() => undefined)
+          .finally(terminate);
+        return;
+      }
+      freezing = Promise.resolve();
+      terminate();
     };
     const abort = () => stop();
     options.signal?.addEventListener('abort', abort, { once: true });
@@ -291,6 +314,8 @@ export async function command(
         void finish(code, signal).catch(reject);
       });
     const finish = async (code: number | null, signal: NodeJS.Signals | null) => {
+      // Снимок дерева замороженной группы — до досмотра потомков.
+      await freezing;
       if (code !== 0 || options.signal?.aborted || timedOut) signalGroup('SIGKILL');
       // Таймер снимается сразу по выходу: иначе он срабатывал во время
       // очистки и помечал завершившуюся команду как истёкшую.
@@ -687,7 +712,7 @@ function inventoryUnavailable(tool: string, error: unknown) {
   return reason;
 }
 /** Процессы пользователя, в окружении которых есть метка. */
-async function marked(mark: string): Promise<number[]> {
+async function marked(mark: string, timeoutMs = INVENTORY_TIMEOUT_MS): Promise<number[]> {
   const needle = `DEVCONTOUR_PROCESS_MARK=${mark}`;
   if (process.platform === 'linux') {
     return readdirSync('/proc').flatMap((entry) => {
@@ -705,7 +730,7 @@ async function marked(mark: string): Promise<number[]> {
   const listed = await processInventory.tool(
     osTool('ps'),
     ['-Eww', '-ax', '-o', 'pid=,command='],
-    10000,
+    timeoutMs,
   );
   if ('error' in listed) throw new Error(listed.error);
   return listed.stdout.split('\n').flatMap((line) => {
@@ -721,8 +746,13 @@ async function marked(mark: string): Promise<number[]> {
  */
 export async function processTable(
   strict = false,
+  timeoutMs = INVENTORY_TIMEOUT_MS,
 ): Promise<{ pid: number; ppid: number; start: string }[]> {
-  const listed = await processInventory.tool(osTool('ps'), ['-axo', 'pid=,ppid=,lstart='], 10000);
+  const listed = await processInventory.tool(
+    osTool('ps'),
+    ['-axo', 'pid=,ppid=,lstart='],
+    timeoutMs,
+  );
   if ('error' in listed) {
     if (strict) throw new Error(listed.error);
     return [];
@@ -732,9 +762,30 @@ export async function processTable(
     return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), start: m[3]!.trim() }] : [];
   });
 }
+/**
+ * Потомки замороженной группы строгим перечнем (ревью alpha.78): неполученная
+ * таблица повторяется с растущим пределом, до `INVENTORY_TRIES` раз; так и не
+ * полученная — отказ (досмотр остаётся за `sweep`).
+ */
+async function frozenDescendants(root: number, known: Map<number, string>) {
+  let failure: unknown;
+  for (let i = 0; i < INVENTORY_TRIES; i++)
+    try {
+      return descendantsOf(root, known, await processTable(true, INVENTORY_TIMEOUT_MS * 2 ** i));
+    } catch (error) {
+      failure = error;
+    }
+  throw failure instanceof Error ? failure : new Error(String(failure));
+}
 /** Потомки процесса и уже замеченных потомков, с временем старта. */
 async function descendants(root: number, known: Map<number, string>) {
-  const table = await processTable();
+  return descendantsOf(root, known, await processTable());
+}
+function descendantsOf(
+  root: number,
+  known: Map<number, string>,
+  table: { pid: number; ppid: number; start: string }[],
+) {
   const found = new Map<number, string>();
   const parents = new Set([root, ...known.keys()]);
   for (let size = -1; size !== found.size;) {
@@ -756,6 +807,7 @@ async function inside(
   dirs: string[],
   since: number,
   table: { pid: number; start: string }[],
+  timeoutMs = 15000,
 ): Promise<number[]> {
   if (!dirs.length) return [];
   // lsof и /proc сообщают настоящие пути; временный каталог macOS — за symlink.
@@ -798,7 +850,7 @@ async function inside(
   const listed = await processInventory.tool(
     osTool('lsof'),
     ['-a', '-d', 'cwd', '-Fpn', '-u', String(process.getuid?.()), '-p', candidates.join(',')],
-    15000,
+    timeoutMs,
     1,
   );
   if ('error' in listed) throw new Error(listed.error);
@@ -820,13 +872,23 @@ async function inside(
  * Перечень процессов для остановки потомков; объект — чтобы тест мог
  * подменить его отказ.
  */
-export const processInventory = {
+export const processInventory: {
+  marked: (mark: string, timeoutMs?: number) => Promise<number[]>;
+  tool: typeof outcome;
+} = {
   marked,
   /** Запуск системной утилиты перечня (`ps`, `lsof`). */
   tool: outcome,
 };
-/** Сколько раз перечень может не получиться за одну остановку, прежде чем она сдаётся. */
-const INVENTORY_TRIES = 3;
+/**
+ * Сколько раз перечень может не получиться за одну остановку, прежде чем она
+ * сдаётся. Предел каждого следующего запуска утилиты вдвое больше (ревью
+ * alpha.78: под нагрузкой хоста `ps -Eww -ax` трижды не укладывался в 10 с,
+ * и отсоединённый потомок проверки переживал её).
+ */
+export const INVENTORY_TRIES = 4;
+/** Предел первого запуска `ps` перечня; повторы — 2×, 4×, 8×. */
+const INVENTORY_TIMEOUT_MS = 10000;
 /**
  * Остановить всех потомков команды; вернуть тех, кто пережил попытки, и —
  * если перечень так и не получен — почему. Перечень не получен — не «живых
@@ -844,19 +906,32 @@ async function sweep(
   // пережившем процессе отличает его от нового с тем же PID.
   let starts = new Map<number, string>();
   for (let attempt = 0; attempt < 20; attempt++) {
+    const scale = 2 ** failures;
     try {
-      const rows = await processTable(true);
+      const rows = await processTable(true, INVENTORY_TIMEOUT_MS * scale);
       const table = new Map(rows.map((r) => [r.pid, r.start]));
       starts = table;
-      left = [
-        ...new Set([
-          ...(await processInventory.marked(mark)),
-          // Замеченный опросом потомок — только если это тот же процесс, а
-          // не новый, получивший освободившийся PID.
-          ...[...seen].filter(([pid, start]) => table.get(pid) === start).map(([pid]) => pid),
-          ...(await inside(dirs, since, rows)),
-        ]),
-      ];
+      // Замеченный опросом потомок — только если это тот же процесс, а
+      // не новый, получивший освободившийся PID.
+      const found = new Set(
+        [...seen].filter(([pid, start]) => table.get(pid) === start).map(([pid]) => pid),
+      );
+      // Каждый перечень — отдельно: найденное одним останавливается, даже
+      // когда другой не получен (тогда попытка повторяется).
+      let failed: Error | undefined;
+      try {
+        for (const pid of await processInventory.marked(mark, INVENTORY_TIMEOUT_MS * scale))
+          found.add(pid);
+      } catch (error) {
+        failed = error instanceof Error ? error : new Error(String(error));
+      }
+      try {
+        for (const pid of await inside(dirs, since, rows, 15000 * scale)) found.add(pid);
+      } catch (error) {
+        failed ??= error instanceof Error ? error : new Error(String(error));
+      }
+      left = [...found];
+      if (failed) throw failed;
     } catch (error) {
       // Под нагрузкой хоста `ps` не укладывается в свой предел: перечень
       // повторяется, а не объявляется отказом с первого раза. Уже известные

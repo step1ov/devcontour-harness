@@ -9,7 +9,12 @@ import { TaskFailure } from '../src/contracts/index.ts';
 import { classifyFailure, environmentCauseOf } from '../src/engine/classify.ts';
 import { repairDecision } from '../src/engine/repair.ts';
 import { hostLoad } from '../src/environment/host-load.ts';
-import { ReapFailure, command, processInventory } from '../src/environment/process.ts';
+import {
+  INVENTORY_TRIES,
+  ReapFailure,
+  command,
+  processInventory,
+} from '../src/environment/process.ts';
 import { redactor } from '../src/environment/redaction.ts';
 import { runGate } from '../src/verification/gates.ts';
 import { repo } from './git-fixture.ts';
@@ -172,7 +177,7 @@ require('./run.js');
     await inventoryDown(
       () => {
         if (!existsSync(flag)) return false;
-        if (++refused >= 3) rmSync(flag);
+        if (++refused >= INVENTORY_TRIES) rmSync(flag);
         return true;
       },
       () => runAll(ctx),

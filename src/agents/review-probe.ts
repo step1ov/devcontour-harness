@@ -1373,14 +1373,24 @@ async function probeProcesses(runId: string): Promise<{ pid: number; pgid: numbe
       }
     });
   }
-  const stdout = await new Promise<string>((resolve) =>
-    execFile(
-      'ps',
-      ['-Eww', '-ax', '-o', 'pid=,pgid=,command='],
-      { encoding: 'utf8', env: osToolEnv(), maxBuffer: 64_000_000, timeout: 10000 },
-      (error, out) => resolve(error ? '' : out),
-    ),
-  );
+  // Неполученный перечень — не «процессов нет» (ревью alpha.78): повтор с
+  // растущим пределом, затем отказ — вызывающий запишет, что досмотра не было.
+  let stdout: string | undefined;
+  let failure = '';
+  for (let i = 0; i < 3 && stdout === undefined; i++)
+    stdout = await new Promise<string | undefined>((resolve) =>
+      execFile(
+        'ps',
+        ['-Eww', '-ax', '-o', 'pid=,pgid=,command='],
+        { encoding: 'utf8', env: osToolEnv(), maxBuffer: 64_000_000, timeout: 10000 * 2 ** i },
+        (error, out) => {
+          if (error)
+            failure = error.killed ? `ps не ответил за ${10 * 2 ** i} с` : String(error.message);
+          resolve(error ? undefined : out);
+        },
+      ),
+    );
+  if (stdout === undefined) throw new Error('перечень процессов не получен: ' + failure);
   return stdout.split('\n').flatMap((line) => {
     const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
     return m && m[3]!.includes(needle) && Number(m[1]) !== own
@@ -1401,9 +1411,16 @@ export async function recoverProbeLog(log: string) {
   if (!ledger.unfinished.length) return { ...ledger, killed: [] as number[] };
   const ownGroup = process.pid;
   const killed: number[] = [];
+  let inventory: string | undefined;
   for (const run of ledger.unfinished) {
     for (let attempt = 0; attempt < 10; attempt++) {
-      const found = await probeProcesses(run.runId);
+      let found: { pid: number; pgid: number }[];
+      try {
+        found = await probeProcesses(run.runId);
+      } catch (error) {
+        inventory = error instanceof Error ? error.message : String(error);
+        break;
+      }
       if (!found.length) break;
       for (const { pid, pgid } of found) {
         killed.push(pid);
@@ -1425,10 +1442,11 @@ export async function recoverProbeLog(log: string) {
         chargedMs: run.reservedMs,
         at: new Date().toISOString(),
         reason: 'controller завершился до исхода проверки: засчитан весь резерв',
+        ...(inventory ? { inventory } : {}),
       }) + '\n',
     );
   }
-  return { ...ledger, killed: [...new Set(killed)] };
+  return { ...ledger, killed: [...new Set(killed)], ...(inventory ? { inventory } : {}) };
 }
 
 /**
