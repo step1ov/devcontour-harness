@@ -1326,6 +1326,7 @@ export async function probeLedger(log: string) {
   const starts = new Map<string, { reservedMs: number; startedAt: string; pid?: number }>();
   const ended = new Map<string, number>();
   const abandoned = new Map<string, number>();
+  const reapFailed = new Map<string, number>();
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     let p: Record<string, unknown>;
@@ -1343,16 +1344,24 @@ export async function probeLedger(log: string) {
       });
     else if (p.type === 'abandoned') abandoned.set(runId, Number(p.chargedMs) || 0);
     // Отметка неудавшегося досмотра — не исход: запуск остаётся незавершённым.
-    else if (p.type === 'reap-failed') continue;
+    else if (p.type === 'reap-failed') reapFailed.set(runId, (reapFailed.get(runId) ?? 0) + 1);
     else ended.set(runId, Number(p.durationMs) || 0);
   }
   let spentMs = 0;
   for (const ms of ended.values()) spentMs += ms;
-  const unfinished: { runId: string; reservedMs: number; startedAt: string; pid?: number }[] = [];
+  const unfinished: {
+    runId: string;
+    reservedMs: number;
+    startedAt: string;
+    pid?: number;
+    /** Сколько раз досмотр его процессов не удался (`reap-failed`). */
+    reapFailures: number;
+  }[] = [];
   for (const [runId, start] of starts) {
     if (ended.has(runId)) continue;
     spentMs += Math.max(start.reservedMs, abandoned.get(runId) ?? 0);
-    if (!abandoned.has(runId)) unfinished.push({ runId, ...start });
+    if (!abandoned.has(runId))
+      unfinished.push({ runId, ...start, reapFailures: reapFailed.get(runId) ?? 0 });
   }
   return { spentMs, unfinished };
 }
@@ -1408,7 +1417,18 @@ async function probeProcesses(runId: string): Promise<{ pid: number; pgid: numbe
  * Строка исхода, пришедшая позже, заменяет списание фактической
  * длительностью — двойного счёта нет.
  */
-export async function recoverProbeLog(log: string, list = probeProcesses) {
+/** После стольких неудавшихся досмотров запуск списывается с предупреждением. */
+export const PROBE_REAP_TRIES = 3;
+
+export async function recoverProbeLog(
+  log: string,
+  list = probeProcesses,
+  /**
+   * Отказ перечня, общий для всех журналов одного восстановления (ревью
+   * alpha.78 R4): нагруженный хост платит за него один раз, а не на журнал.
+   */
+  shared: { down?: string } = {},
+) {
   const ledger = await probeLedger(log);
   if (!ledger.unfinished.length) return { ...ledger, killed: [] as number[], reapFailed: [] };
   const ownGroup = process.pid;
@@ -1416,16 +1436,15 @@ export async function recoverProbeLog(log: string, list = probeProcesses) {
   // Запуски, чьи процессы не удалось пересчитать (ревью alpha.78 M4): не
   // списываются — следующее восстановление ищет их снова; перечень один на
   // машину, поэтому после отказа прочие запуски этого журнала не перебираются.
-  const reapFailed: { runId: string; inventory: string }[] = [];
-  let down: string | undefined;
+  const reapFailed: { runId: string; inventory: string; abandoned?: true }[] = [];
   for (const run of ledger.unfinished) {
-    let inventory = down;
+    let inventory = shared.down;
     for (let attempt = 0; attempt < 10 && !inventory; attempt++) {
       let found: { pid: number; pgid: number }[];
       try {
         found = await list(run.runId);
       } catch (error) {
-        inventory = down = error instanceof Error ? error.message : String(error);
+        inventory = shared.down = error instanceof Error ? error.message : String(error);
         break;
       }
       if (!found.length) break;
@@ -1440,6 +1459,22 @@ export async function recoverProbeLog(log: string, list = probeProcesses) {
             }
       }
       await new Promise((r) => setTimeout(r, 100));
+    }
+    // Досмотр не удавался уже PROBE_REAP_TRIES раз: запуск списывается, его
+    // процессы, возможно, ещё живы — это названо в строке и в результате.
+    if (inventory && run.reapFailures + 1 >= PROBE_REAP_TRIES) {
+      reapFailed.push({ runId: run.runId, inventory, abandoned: true });
+      await appendFile(
+        log,
+        JSON.stringify({
+          type: 'abandoned',
+          runId: run.runId,
+          chargedMs: run.reservedMs,
+          at: new Date().toISOString(),
+          reason: `процессы запуска не пересчитаны ${PROBE_REAP_TRIES} раз подряд (${inventory}): запуск списан, его процессы, возможно, ещё живы`,
+        }) + '\n',
+      );
+      continue;
     }
     if (inventory) {
       reapFailed.push({ runId: run.runId, inventory });

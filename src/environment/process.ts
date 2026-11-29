@@ -167,6 +167,9 @@ export async function command(
             ...(options.env ?? process.env),
             DEVCONTOUR_PROCESS_MARK: mark,
             HARNESS_PROCESS_MARK: mark,
+            // Владелец метки (ревью alpha.78 R1): по нему восстановление
+            // отличает группу умершего хоста от группы живого.
+            HARNESS_PROCESS_HOST: hostToken(),
           }
         : (options.env ?? process.env),
       shell: false,
@@ -839,19 +842,40 @@ process.on('exit', () => {
  */
 export async function reapFrozenGroups(): Promise<number[]> {
   if (process.platform === 'win32') return [];
-  const listed = await processInventory.tool(
-    osTool('ps'),
-    ['-Eww', '-ax', '-o', 'pid=,pgid=,stat=,command='],
-    INVENTORY_TIMEOUT_MS,
-  );
-  if ('error' in listed) return [];
   const groups = new Set<number>();
-  for (const line of listed.stdout.split('\n')) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-    if (!m || Number(m[1]) === process.pid || !m[3]!.includes('T')) continue;
-    if (!/(?:^|\s)HARNESS_PROCESS_MARK=[0-9a-f-]{36}(?:\s|$)/.test(m[4]!)) continue;
-    const group = Number(m[2]);
-    if (group > 1 && group !== process.pid && !frozenGroups.has(group)) groups.add(group);
+  const consider = (pid: number, pgid: number, state: string, env: string[]) => {
+    if (pid === process.pid || !state.includes('T')) return;
+    if (!env.some((e) => /^HARNESS_PROCESS_MARK=[0-9a-f-]{36}$/.test(e))) return;
+    // Только группы умершего хоста (ревью alpha.78 R1): живой хост сам
+    // снимает свою замороженную группу; без записи владельца — не трогать.
+    const host = env.find((e) => e.startsWith('HARNESS_PROCESS_HOST='))?.slice(21);
+    if (!host || !hostGone(host)) return;
+    if (pgid > 1 && pgid !== process.pid && !frozenGroups.has(pgid)) groups.add(pgid);
+  };
+  if (process.platform === 'linux') {
+    // procps не показывает окружение (ревью alpha.78 R2): /proc.
+    for (const entry of readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        const env = readFileSync(`/proc/${entry}/environ`, 'utf8').split('\0');
+        consider(Number(entry), Number(fields[2]), fields[0] ?? '', env);
+      } catch {
+        /* процесс ушёл или чужой */
+      }
+    }
+  } else {
+    const listed = await processInventory.tool(
+      osTool('ps'),
+      ['-Eww', '-ax', '-o', 'pid=,pgid=,stat=,command='],
+      INVENTORY_TIMEOUT_MS,
+    );
+    if ('error' in listed) return [];
+    for (const line of listed.stdout.split('\n')) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+      if (m) consider(Number(m[1]), Number(m[2]), m[3]!, m[4]!.split(/\s+/));
+    }
   }
   for (const group of groups)
     for (const signal of ['SIGKILL', 'SIGCONT'] as const)
@@ -862,6 +886,45 @@ export async function reapFrozenGroups(): Promise<number[]> {
       }
   return [...groups];
 }
+
+/** Метка начала процесса по данным ОС; пустая — узнать нельзя. */
+function startOf(pid: number): string {
+  try {
+    if (process.platform === 'linux') {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
+    }
+    return spawnSync(osTool('ps'), ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      env: osToolEnv(),
+      timeout: 2000,
+    })
+      .stdout.trim()
+      .replace(/\s+/g, '_');
+  } catch {
+    return '';
+  }
+}
+let host: string | undefined;
+/** `<pid>:<начало>` этого процесса — владелец меток его команд. */
+export function hostToken(): string {
+  return (host ??= `${process.pid}:${startOf(process.pid)}`);
+}
+/** Хост метки умер: pid не существует или принадлежит другому процессу. */
+export function hostGone(token: string): boolean {
+  const m = /^(\d+):(.*)$/.exec(token);
+  if (!m) return false;
+  const pid = Number(m[1]);
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+  if (!m[2]) return false;
+  const now = startOf(pid);
+  return !!now && now !== m[2];
+}
+
 /** Потомки процесса и уже замеченных потомков, с временем старта. */
 async function descendants(root: number, known: Map<number, string>) {
   return descendantsOf(root, known, await processTable());
@@ -1052,6 +1115,9 @@ async function sweep(
     }
     if (!left.length) return { survivors: [], starts };
     killAll();
+    // Возрождающиеся потомки не растягивают остановку сверх бюджета (ревью
+    // alpha.78 R3): остаток — пережившие.
+    if (deadline - Date.now() < 1000) return { survivors: left, starts };
     await new Promise((r) => setTimeout(r, 100));
   }
   return { survivors: left, starts };

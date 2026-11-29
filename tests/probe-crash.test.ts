@@ -27,6 +27,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  PROBE_REAP_TRIES,
   ReviewProbes,
   probeCommand,
   probeLedger,
@@ -487,4 +488,43 @@ test('alpha.78 M4: отказ перечня при восстановлении
     /inventory/,
     'причина прошлого отказа не переносится в списание',
   );
+});
+
+// Ревью alpha.78 R4: отказ перечня — один на всё восстановление (не на журнал);
+// после PROBE_REAP_TRIES неудавшихся досмотров запуск списывается с причиной.
+test('alpha.78 R4: отказ перечня общий для журналов одного восстановления; после трёх отказов запуск списан с предупреждением', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-probe-reap-'));
+  const logs = ['a', 'b'].map((n) => join(dir, `${n}.jsonl`));
+  const at = new Date().toISOString();
+  for (const log of logs)
+    writeFileSync(
+      log,
+      JSON.stringify({
+        type: 'start',
+        runId: 'r-' + log.slice(-7, -6),
+        reservedMs: 500,
+        startedAt: at,
+      }) + '\n',
+    );
+  let calls = 0;
+  const failing = () => {
+    calls++;
+    return Promise.reject(new Error('перечень процессов не получен'));
+  };
+  for (let round = 1; round <= PROBE_REAP_TRIES; round++) {
+    const shared = {};
+    const results = [];
+    for (const log of logs) results.push(await recoverProbeLog(log, failing, shared));
+    assert.equal(calls, round, `раунд ${round}: перечень запрошен один раз на восстановление`);
+    const last = round === PROBE_REAP_TRIES;
+    for (const r of results) {
+      assert.equal(r.reapFailed.length, 1);
+      assert.equal(r.reapFailed[0]!.abandoned, last ? true : undefined);
+    }
+  }
+  for (const log of logs) {
+    const text = readFileSync(log, 'utf8');
+    assert.match(text, /"type":"abandoned".*возможно, ещё живы/);
+    assert.deepEqual((await probeLedger(log)).unfinished, [], 'списан — больше не ищется');
+  }
 });

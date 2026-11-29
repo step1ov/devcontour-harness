@@ -13,6 +13,8 @@ import {
   INVENTORY_TRIES,
   ReapFailure,
   command,
+  hostGone,
+  hostToken,
   processInventory,
   reapFrozenGroups,
 } from '../src/environment/process.ts';
@@ -625,11 +627,12 @@ test('alpha.78: все снимки замороженной группы не �
   }
 });
 
-// Ревью alpha.78 M2: хост погиб посреди заморозки — группа своей сессии
+// Ревью alpha.78 M2, R1: хост погиб посреди заморозки — группа своей сессии
 // осталась остановленной. Новый controller при старте снимает меченые
-// остановленные группы; остановленный процесс без метки не трогается.
-test('alpha.78 M2: reapFrozenGroups снимает остановленную группу с меткой harness, без метки — не трогает', async () => {
-  const { spawn } = await import('node:child_process');
+// остановленные группы, но только умершего хоста: группу, которую живой хост
+// замораживает прямо сейчас, он снимает сам. Без метки — не трогается.
+test('alpha.78 M2/R1: reapFrozenGroups снимает остановленную меченую группу умершего хоста; живого хоста и без метки — не трогает', async () => {
+  const { spawn, spawnSync } = await import('node:child_process');
   const { randomUUID } = await import('node:crypto');
   const start = (env: NodeJS.ProcessEnv) => {
     const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
@@ -647,20 +650,39 @@ test('alpha.78 M2: reapFrozenGroups снимает остановленную г
       return '';
     }
   };
-  const marked = start({ ...process.env, HARNESS_PROCESS_MARK: randomUUID() });
+  // Хост, которого уже нет: pid завершившегося процесса.
+  const gone = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], {
+    encoding: 'utf8',
+  }).stdout;
+  assert.ok(hostGone(`${gone}:x`), 'хост завершился');
+  assert.ok(!hostGone(hostToken()), 'этот хост жив');
+  const mark = () => randomUUID();
+  const dead = start({
+    ...process.env,
+    HARNESS_PROCESS_MARK: mark(),
+    HARNESS_PROCESS_HOST: `${gone}:x`,
+  });
+  const live = start({
+    ...process.env,
+    HARNESS_PROCESS_MARK: mark(),
+    HARNESS_PROCESS_HOST: hostToken(),
+  });
   const plain = start({ ...process.env, HARNESS_PROCESS_MARK: '' });
+  const all = [dead, live, plain];
   try {
-    for (const pid of [marked, plain]) process.kill(-pid, 'SIGSTOP');
-    for (let i = 0; i < 50 && !state(marked).includes('T'); i++)
+    for (const pid of all) process.kill(-pid, 'SIGSTOP');
+    for (let i = 0; i < 50 && !all.every((p) => state(p).includes('T')); i++)
       await new Promise((r) => setTimeout(r, 20));
     const reaped = await reapFrozenGroups();
-    assert.ok(reaped.includes(marked), JSON.stringify(reaped));
+    assert.ok(reaped.includes(dead), JSON.stringify(reaped));
+    assert.ok(!reaped.includes(live), 'группа живого хоста не тронута');
     assert.ok(!reaped.includes(plain));
-    for (let i = 0; i < 50 && state(marked); i++) await new Promise((r) => setTimeout(r, 50));
-    assert.equal(state(marked), '', 'меченая остановленная группа снята');
+    for (let i = 0; i < 50 && state(dead); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(state(dead), '', 'группа умершего хоста снята');
+    assert.match(state(live), /T/, 'живого хоста — остановлена, как её оставил хост');
     assert.match(state(plain), /T/, 'без метки — не тронута');
   } finally {
-    for (const pid of [marked, plain])
+    for (const pid of all)
       for (const signal of ['SIGKILL', 'SIGCONT'] as const)
         try {
           process.kill(-pid, signal);

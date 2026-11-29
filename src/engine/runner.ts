@@ -4437,6 +4437,7 @@ export class Runner {
 
   private async probeSpent(runs: string[], repositoryId: string, phase: string) {
     let spent = 0;
+    const shared: { down?: string } = {};
     for (const runId of runs) {
       const dir = join(this.dirOf(repositoryId), 'artifacts', runId, phase, 'review');
       const logs = [
@@ -4446,13 +4447,13 @@ export class Runner {
           .map((name) => join(dir, name, 'probes.jsonl')),
       ];
       for (const log of logs) {
-        const recovered = await recoverProbeLog(log);
+        const recovered = await recoverProbeLog(log, undefined, shared);
         spent += recovered.spentMs;
         // Процессы брошенной проверки не пересчитаны (ревью alpha.78 M4):
         // предупреждение хоста; следующее восстановление ищет их снова.
         if (recovered.reapFailed.length)
           process.emitWarning(
-            `проверки reviewer ${recovered.reapFailed.map((r) => r.runId).join(', ')}: процессы брошенного запуска не пересчитаны (${recovered.reapFailed[0]!.inventory}); повтор при следующем восстановлении`,
+            `проверки reviewer ${recovered.reapFailed.map((r) => r.runId).join(', ')}: процессы брошенного запуска не пересчитаны (${recovered.reapFailed[0]!.inventory}); ${recovered.reapFailed.some((r) => r.abandoned) ? 'часть запусков списана — их процессы, возможно, ещё живы' : 'повтор при следующем восстановлении'}`,
             { code: 'HARNESS_PROBE_REAP' },
           );
       }
