@@ -219,6 +219,12 @@ export const environmentCauseCatalog: Record<EnvironmentCause, Omit<FailureCatal
     actor: 'harness',
     fixes: ['повтор'],
   },
+  'provider-incomplete': {
+    meaning:
+      'Провайдер оборвал ответ на своей стороне (исчерпан предел вывода модели, max_output_tokens); о работе это не говорит.',
+    actor: 'harness',
+    fixes: ['повтор, продолжающий ту же сессию исполнителя'],
+  },
   preflight: {
     meaning: 'Отказ до начала работы: исполнитель не вызывался.',
     actor: 'lead',

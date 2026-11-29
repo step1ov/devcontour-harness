@@ -471,6 +471,62 @@ test('P11-1: исчерпан лимит провайдера (событие er
   assert.match(a!.error ?? '', /usage limit/);
 });
 
+// P13-3: codex оборвал вырожденный итоговый ответ «Incomplete response
+// returned, reason: max_output_tokens» — класс был `unknown`, засчитан, повтор
+// ждал ведущего (≈ 50 мин на критическом пути).
+test('P13-3: max_output_tokens провайдера — отказ окружения provider-incomplete, не засчитан, без паузы очереди; автоповтор продолжает ту же сессию и принят', async () => {
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    scenario: {
+      writer: [
+        { providerError: 'Incomplete response returned, reason: max_output_tokens' },
+        rec(implement()),
+      ],
+      reviewer: approve(),
+    },
+  });
+  const data = await ctx.run();
+  const [first, second] = ctx.attempts();
+  assert.equal(first!.failureKind, 'environment', first!.error);
+  assert.match(first!.error ?? '', /max_output_tokens/);
+  const events = ctx.h().store.events(0, 500);
+  const diagnosed = events.find((e) => e.type === 'attempt.diagnosed' && e.runId === first!.id);
+  const payload = (diagnosed as { payload?: { cause?: string; counted?: boolean } } | undefined)
+    ?.payload;
+  assert.deepEqual([payload?.cause, payload?.counted], ['provider-incomplete', false]);
+  assert.ok(!events.some((e) => e.type === 'control.paused'), 'очередь не на паузе');
+  assert.ok(
+    (data.workflow?.history ?? []).some((e) => e.event === 'repair:environment'),
+    'автоматический повтор harness',
+  );
+  assert.equal(second!.status, 'succeeded', second!.error);
+  assert.equal(second!.writerSession?.mode, 'resumed');
+  assert.equal(second!.writerSession?.id, first!.writerSession?.id);
+  assert.match(ctx.prompt(1), /Your previous handover did not complete/);
+});
+
+// Ревью alpha.78 L7: вырожденный вывод мог остаться в истории сессии —
+// второй оборванный ответ подряд в той же сессии ведёт к новой сессии.
+test('ревью alpha.78 L7: max_output_tokens второй раз подряд в одной сессии — следующая сдача в новой сессии со сводкой', async () => {
+  const cut = { providerError: 'Incomplete response returned, reason: max_output_tokens' };
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    scenario: { writer: [cut, cut, rec(implement())], reviewer: approve() },
+  });
+  await ctx.run();
+  const [first, second, third] = ctx.attempts();
+  assert.equal(first!.failureKind, 'environment', first!.error);
+  assert.equal(second!.failureKind, 'environment', second!.error);
+  assert.equal(second!.writerSession?.mode, 'resumed');
+  assert.equal(second!.writerSession?.id, first!.writerSession?.id);
+  assert.equal(third!.status, 'succeeded', third!.error);
+  assert.equal(third!.writerSession?.mode, 'fresh');
+  assert.notEqual(third!.writerSession?.id, first!.writerSession?.id);
+  assert.match(third!.writerSession?.reason ?? '', /max_output_tokens/);
+});
+
 test('P11-3: CLI ревьюера упал без ревью (таймаут провайдера) — отказ окружения, не дефект ревью исполнителя; следующая сдача принята', async () => {
   const ctx = thin({
     scenario: {
@@ -691,6 +747,104 @@ test('R3: свои gates → ревью → регрессионные gates →
   );
 });
 
+// P13b-5: регрессионный gate генерации (по профилю — раньше сборки) шёл после
+// своих gates и удалял собранный ими `dist`; регрессионная сборка после
+// одобренного ревью падала — засчитанный отказ (≈ 35 мин в пилоте 13b).
+test('P13b-5: порядок профиля сохраняется — регрессионный gate раньше своего исполняется до ревью; генерация не стирает сборку', async () => {
+  const sh = (script: string) => ['/bin/sh', '-c', script];
+  // Как в пилоте: у сборок пустой dependsOn — неявных предпосылок нет, и
+  // генерация может быть регрессионной.
+  const ctx = thin({
+    files: { '.gitignore': 'dist/\n' },
+    scenario: { writer: rec(implement()), reviewer: approve() },
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates = [
+        ...p.repositories[0].gates,
+        { id: 'sdk-generation', kind: 'check', command: sh('rm -rf dist') },
+        {
+          id: 'sdk-build',
+          kind: 'check',
+          command: sh('mkdir -p dist && echo ok > dist/sdk.js'),
+          dependsOn: [],
+        },
+        {
+          id: 'web-build',
+          kind: 'check',
+          dependsOn: [],
+          command: sh(
+            'test -f dist/sdk.js || { echo "module-not-found: dist/sdk.js" >&2; exit 1; }',
+          ),
+        },
+      ];
+    },
+    graph: (g: Record<string, any>) => {
+      g.orders[0].gates = ['unit', 'sdk-build'];
+      g.orders[0].regressionGates = ['sdk-generation', 'web-build'];
+    },
+  });
+  await ctx.run();
+  const [a] = ctx.attempts();
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.deepEqual(a!.regressionGates, ['sdk-generation', 'web-build']);
+  const at = (gate: string) => positions(a!, gate).gate;
+  const review = positions(a!, 'unit').review;
+  assert.ok(at('sdk-generation')[0]! < at('sdk-build')[0]!, 'генерация — до сборки, как в профиле');
+  assert.ok(at('sdk-generation')[0]! < review, 'регрессионный gate раньше своего — до ревью');
+  assert.ok(at('web-build')[0]! > review, 'регрессионный gate за последним своим — после ревью');
+});
+
+// Ревью alpha.78 M1: регрессионный gate раньше своего упал ДО ревью — writer
+// не должен слышать «ревью одобрило прошлую сдачу», а reviewer — что этот
+// gate исполняется после одобрения.
+test('ревью alpha.78 M1: провал регрессионного gate до ревью — обычный провал gate, без «ревью одобрило»; reviewer слышит только о поздних', async () => {
+  const sh = (script: string) => ['/bin/sh', '-c', script];
+  const ctx = thin({
+    files: { '.gitignore': 'dist/\n' },
+    scenario: {
+      writer: [
+        rec(implement({ 'src/greet.js': greet, 'src/flag.txt': 'x\n' })),
+        rec({ ...implement({}), remove: ['src/flag.txt'] }),
+      ],
+      reviewer: rec(approve()),
+    },
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates = [
+        ...p.repositories[0].gates,
+        {
+          id: 'sdk-generation',
+          kind: 'check',
+          dependsOn: [],
+          command: sh(
+            'if [ -f src/flag.txt ]; then echo "Error: generation drift in src/flag.txt" >&2; exit 1; fi',
+          ),
+        },
+        { id: 'sdk-build', kind: 'check', dependsOn: [], command: sh('true') },
+        { id: 'legacy-suite', kind: 'check', dependsOn: [], command: sh('true') },
+      ];
+    },
+    graph: (g: Record<string, any>) => {
+      g.orders[0].gates = ['unit', 'sdk-build'];
+      g.orders[0].regressionGates = ['sdk-generation', 'legacy-suite'];
+    },
+  });
+  await ctx.run();
+  const [first, second] = ctx.attempts();
+  assert.equal(first!.failureKind, 'gate', first!.error);
+  assert.match(first!.error ?? '', /sdk-generation/);
+  assert.equal(positions(first!, 'unit').review, -1, 'ревью не было');
+  assert.equal(second!.status, 'succeeded', second!.error);
+  const resume = ctx.prompt(1);
+  assert.doesNotMatch(resume, /The review approved/, 'ревью не одобряло');
+  assert.match(resume, /generation drift/, 'обычный хвост провала gate');
+  const own = basename(ctx.scenarioPath) + '.';
+  const review = readdirSync(dirname(ctx.scenarioPath))
+    .filter((f) => f.startsWith(own) && /\.reviewer\.\d+\.prompt$/.test(f))
+    .map((f) => readFileSync(join(dirname(ctx.scenarioPath), f), 'utf8'))
+    .find((r) => r.includes('Review commit:'))!;
+  assert.match(review, /The harness runs the regression gates legacy-suite after approval/);
+  assert.doesNotMatch(review, /regression gates [^.]*sdk-generation[^.]* after approval/);
+});
+
 test('R3: отказ ревью — регрессионные gates не исполнялись; следующая сдача — заново', async () => {
   const ctx = withRegression({
     scenario: {
@@ -746,9 +900,19 @@ test('R3 L7: регрессия не прошлой сдачи (после не�
   const regressed = {
     id: 'r1',
     regressionGates: ['legacy'],
-    evidence: [{ kind: 'test', gate: 'legacy', passed: false }],
+    evidence: [
+      { kind: 'review', passed: true },
+      { kind: 'test', gate: 'legacy', passed: false },
+    ],
   } as never;
   const environment = { id: 'r2', failureKind: 'environment', evidence: [] } as never;
+  // Провал регрессионного gate до ревью (ревью alpha.78 M1) — не «регрессия».
+  const early = {
+    id: 'r0',
+    regressionGates: ['legacy'],
+    evidence: [{ kind: 'test', gate: 'legacy', passed: false }],
+  } as never;
+  assert.deepEqual(regressionDelta(early, early), {});
   assert.deepEqual(regressionDelta(regressed, regressed), { regressed: ['legacy'] });
   assert.deepEqual(regressionDelta(regressed, environment), {
     regressed: ['legacy'],

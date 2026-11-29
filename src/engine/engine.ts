@@ -166,6 +166,7 @@ import {
   normalizedHypothesis,
   environmentFailures,
   pendingFailures,
+  openDecision,
   repeatedDefect,
   type LeadHold,
 } from '../projections/lead-recovery.ts';
@@ -3451,7 +3452,14 @@ export class Engine {
       // Остановка — не неисправность окружения: её пауза уже стоит. Отказ
       // без повтора выдачу не держит: другие работы с другими gates идут, а
       // эта ждёт ведущего (повторять её движок не будет).
-      if (repairPolicy[kind].blocksQueue && !interrupted && !noRetry) {
+      // Оборванный ответ провайдера (P13-3) — об одном вызове, не о среде
+      // всех работ: выдачу не держит.
+      if (
+        repairPolicy[kind].blocksQueue &&
+        !interrupted &&
+        !noRetry &&
+        options.cause !== 'provider-incomplete'
+      ) {
         const control = tx.control();
         const failures = [...new Set([...(control.pauseFailures ?? []), kind])];
         tx.setControl({
@@ -6362,12 +6370,14 @@ export class Engine {
         failures: pendingFailures(w, attempts).slice(-20),
         ...(reset?.startOver ? { startOver: true as const } : {}),
       };
-      const fresh = freshDiagnosis(w, attempts);
-      if (fresh && !fresh.resolved && (fresh.cause === 'split' || fresh.cause === 'contradiction'))
+      // Нерешённое противоречие или разделение — и не последний разбор
+      // (ревью alpha.78 HIGH-1).
+      const open = openDecision(w) ?? freshDiagnosis(w, attempts);
+      if (open && !open.resolved && (open.cause === 'split' || open.cause === 'contradiction'))
         leadRecovery = {
           ...(leadRecovery ?? { diagnoses: [], resets: [], seq: 0 }),
           diagnoses: (leadRecovery?.diagnoses ?? []).map((d) =>
-            d.id === fresh.id ? { ...d, resolved: { by: 'operator' as const, at } } : d,
+            d.id === open.id ? { ...d, resolved: { by: 'operator' as const, at } } : d,
           ),
         };
     } else if (by === 'lead' && resetAsked)
@@ -6458,9 +6468,11 @@ export class Engine {
   ) {
     const attempts = tx.attempts(w.id);
     if (reset.diagnosis && !w.leadRecovery?.diagnoses.some((d) => d.id === reset.diagnosis))
-      throw new HarnessError('NOT_FOUND', `Разбора ${reset.diagnosis} у поручения ${w.id} нет`, [
-        { path: ['--diagnosis'], message: reset.diagnosis },
-      ]);
+      throw new HarnessError(
+        'NOT_FOUND',
+        `Разбора ${reset.diagnosis} у поручения ${w.id} нет: разбор создаёт harness diagnose --work ${w.id} --cause … (отказы среды — --cause environment --evidence "…"), его ID — в ответе`,
+        [{ path: ['--diagnosis'], message: reset.diagnosis }],
+      );
     const budget = this.budgetBlockOf(w.id, tx);
     const step = exhaustedStep(w, attempts, rp, Boolean(budget));
     if (step.actor === 'user') {
@@ -6481,11 +6493,17 @@ export class Engine {
         }[step.why],
       );
     }
-    if (step.step === 'diagnose')
+    if (step.step === 'diagnose') {
+      // Предел незасчитанных отказов среды (P13b-2): разбор `environment` с
+      // доказательством исправления, его сброс — ход ведущего.
+      const env = !pendingFailures(w, attempts).length;
       throw new HarnessError(
         'DIAGNOSIS_REQUIRED',
-        `Нужен свежий разбор последнего засчитанного отказа (${step.failures.at(-1)}): harness diagnose --work ${w.id} --cause … --hypothesis "…"`,
+        env
+          ? `Предел незасчитанных отказов среды исчерпан (попытки ${step.failures.join(', ')}): проверьте среду (harness smoke --writer-probe), затем harness diagnose --work ${w.id} --cause environment --evidence "…" и retry --reset --by lead --diagnosis <его ID>`
+          : `Нужен свежий разбор последнего засчитанного отказа (${step.failures.at(-1)}): harness diagnose --work ${w.id} --cause … --hypothesis "…"`,
       );
+    }
     if (step.step === 'replan')
       throw new HarnessError(
         'NOT_READY',
@@ -6526,6 +6544,16 @@ export class Engine {
           `Идёт попытка ${w.activeRunId}: разбор — после её окончания`,
         );
       const attempts = tx.attempts(workId);
+      // Противоречие ждёт человека, разделение — перепланирования (ревью
+      // alpha.78 HIGH-1): новый разбор (например, `environment`) их не обходит.
+      const open = openDecision(w);
+      if (open)
+        throw new HarnessError(
+          'NOT_READY',
+          open.cause === 'contradiction'
+            ? `Разбор ${open.id} — противоречивое обещание: решение человека (сброс оператора или новая постановка), новый разбор его не снимает`
+            : `Разбор ${open.id} — задача велика: перепланируйте и согласуйте разделение, новый разбор его не снимает`,
+        );
       const counted = pendingFailures(w, attempts);
       // Попытки съел предел незасчитанных отказов окружения (alpha.71,
       // P8-4(b)): ведущий разбирает их причиной `environment` с

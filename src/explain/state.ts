@@ -508,7 +508,9 @@ export function stopInputsIn(
           // Предел незасчитанных отказов окружения исчерпан (alpha.71, P8-4(b)):
           // ход по исчерпанию — из того же правила, что у отказа без повтора.
           ...(work.status === 'failed' &&
-          work.failureKind === 'environment' &&
+          (work.failureKind === 'environment' ||
+            (work.failureKind === 'needs-lead' &&
+              attempts.at(-1)?.leadCause === 'gate-environment')) &&
           !noRetryOf(work, attempts) &&
           (work.neutralFailures ?? 0) >= MAX_NEUTRAL_FAILURES
             ? { retryRoute: h.engine.retryRouteOf(work, v) }

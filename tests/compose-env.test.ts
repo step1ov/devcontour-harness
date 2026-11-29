@@ -28,6 +28,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   composeDown,
+  composeProjectDown,
   composeSweep,
   composeUp,
   ownedComposeProjects,
@@ -413,4 +414,203 @@ test('ревью 3: env-up пишет запись владения своего
     owned.map((o) => [o.repositoryId, o.project]),
     [['api', project]],
   );
+});
+
+/**
+ * Подставной docker с состоянием (P13-4): контейнеры compose и «мосты»
+ * `docker run --label com.docker.compose.project=<проект>`, которые compose
+ * не снимает, и сеть проекта, которая остаётся, пока к ней подключён
+ * контейнер.
+ */
+function dockerWithBridges(projects: string[]) {
+  let n = 0;
+  const id = () => (0xabc000 + n++).toString(16).padStart(12, '0');
+  const containers = projects.flatMap((project) => [
+    { id: id(), project, compose: true },
+    { id: id(), project, compose: false },
+    { id: id(), project, compose: false },
+  ]);
+  const networks = projects.map((project) => ({ id: id(), project }));
+  const volumes = projects.map((project) => ({ name: project + '_data', project }));
+  const calls: string[][] = [];
+  const labelled = (args: string[]) => {
+    const f = args[args.indexOf('--filter') + 1] ?? '';
+    return f.replace(/^label=com\.docker\.compose\.project=/, '');
+  };
+  const ok = (stdout = '') => Promise.resolve({ code: 0, stdout, stderr: '' });
+  const docker: DockerRun = (args) => {
+    calls.push(args);
+    if (args[0] === 'compose' && args.includes('down')) {
+      const project = args[2]!;
+      for (let i = containers.length - 1; i >= 0; i--)
+        if (containers[i]!.project === project && containers[i]!.compose) containers.splice(i, 1);
+      if (!containers.some((c) => c.project === project))
+        for (let i = networks.length - 1; i >= 0; i--)
+          if (networks[i]!.project === project) networks.splice(i, 1);
+      if (args.includes('-v'))
+        for (let i = volumes.length - 1; i >= 0; i--)
+          if (volumes[i]!.project === project) volumes.splice(i, 1);
+      return ok();
+    }
+    if (args[0] === 'volume' && args[1] === 'ls') {
+      const project = labelled(args);
+      return ok(
+        volumes
+          .filter((v) => v.project === project)
+          .map((v) => v.name + '\n')
+          .join(''),
+      );
+    }
+    if (args[0] === 'volume' && args[1] === 'rm') {
+      for (const x of args.slice(2)) {
+        const i = volumes.findIndex((v) => v.name === x);
+        if (i >= 0) volumes.splice(i, 1);
+      }
+      return ok();
+    }
+    if (args[0] === 'ps') {
+      const project = labelled(args);
+      return ok(
+        containers
+          .filter((c) => c.project === project)
+          .map((c) => c.id + '\n')
+          .join(''),
+      );
+    }
+    if (args[0] === 'rm') {
+      for (const x of args.slice(1)) {
+        const i = containers.findIndex((c) => c.id === x);
+        if (i >= 0) containers.splice(i, 1);
+      }
+      return ok();
+    }
+    if (args[0] === 'network' && args[1] === 'ls' && args.includes('--format'))
+      return ok(networks.map((w) => w.project + '\n').join(''));
+    if (args[0] === 'network' && args[1] === 'ls') {
+      const project = labelled(args);
+      return ok(
+        networks
+          .filter((c) => c.project === project)
+          .map((c) => c.id + '\n')
+          .join(''),
+      );
+    }
+    if (args[0] === 'network' && args[1] === 'rm') {
+      for (const x of args.slice(2)) {
+        if (containers.some((c) => networks.find((w) => w.id === x)?.project === c.project))
+          return Promise.resolve({ code: 1, stdout: '', stderr: 'network has active endpoints' });
+        const i = networks.findIndex((w) => w.id === x);
+        if (i >= 0) networks.splice(i, 1);
+      }
+      return ok();
+    }
+    return ok();
+  };
+  /** Мосты вышли и убраны `--rm`: остались только сети. */
+  const onlyNetworks = () => containers.splice(0, containers.length);
+  const left = (project: string) => ({
+    containers: containers.filter((c) => c.project === project).length,
+    networks: networks.filter((w) => w.project === project).length,
+  });
+  const volumesOf = (project: string) => volumes.filter((v) => v.project === project).length;
+  return { docker, calls, left, onlyNetworks, volumesOf };
+}
+
+// P13-4: контейнеры-мосты тестового помощника продукта (`docker run --rm
+// --label com.docker.compose.project=…`) переживали env-down, сеть проекта
+// оставалась, и cleanup-proof отклонял сдачу; ведущий убирал их `docker rm -f`.
+test('P13-4: env-down, снятие проекта прогона и env-sweep убирают контейнеры и сети с меткой проекта hx-*; чужой проект не трогают', async () => {
+  const attempt = 'hx-app-62e3d52674cb';
+  const d = dockerWithBridges([attempt, 'myapp']);
+  const down = await composeDown({
+    env: { COMPOSE_PROJECT_NAME: attempt },
+    cwd: '/',
+    docker: d.docker,
+  });
+  assert.equal(down.ok, true, down.error);
+  assert.deepEqual(down.leftovers, { containers: 2, networks: 1 });
+  assert.deepEqual(d.left(attempt), { containers: 0, networks: 0 });
+  // Проект не hx-*: только compose down, остатки по метке не трогаются.
+  const other = await composeDown({
+    env: { COMPOSE_PROJECT_NAME: 'myapp' },
+    cwd: '/',
+    docker: d.docker,
+  });
+  assert.equal(other.leftovers, undefined);
+  assert.deepEqual(d.left('myapp'), { containers: 2, networks: 1 });
+  assert.ok(
+    !d.calls.some((c) => c.includes('label=com.docker.compose.project=myapp')),
+    'проект не hx-* по метке не перечисляется',
+  );
+
+  // Проект прогона вне попытки (gates --sha).
+  const run = 'hx-gates-1a2b3c';
+  const g = dockerWithBridges([run]);
+  const projectDown = await composeProjectDown(run, { env: {}, cwd: '/', docker: g.docker });
+  assert.equal(projectDown.ok, true, projectDown.error);
+  assert.deepEqual(projectDown.leftovers, { containers: 2, networks: 1 });
+  assert.deepEqual(g.left(run), { containers: 0, networks: 0 });
+
+  // env-sweep --yes: стек мёртвой попытки целиком.
+  const dead = composeProjectName('r-dead', 'app');
+  const w = dockerWithBridges([dead]);
+  const list: DockerRun = (args, options) =>
+    args[0] === 'ps' && args.includes('--format')
+      ? Promise.resolve({ code: 0, stdout: dead + '\n', stderr: '' })
+      : w.docker(args, options);
+  const swept = await composeSweep({
+    env: {},
+    cwd: '/',
+    owned: [{ project: dead, attemptId: 'r-dead', repositoryId: 'app', file: '/x' }],
+    alive: () => false,
+    confirm: true,
+    docker: list,
+  });
+  assert.deepEqual(swept.removed, [dead]);
+  assert.deepEqual('leftovers' in swept && swept.leftovers, { containers: 2, networks: 1 });
+  assert.deepEqual(w.left(dead), { containers: 0, networks: 0 });
+});
+
+// Ревью alpha.78 M1: мост вышел и убран `--rm` после `compose down` самого
+// помощника — у проекта не осталось контейнеров, только сеть. Снятие проекта
+// прогона выходило раньше времени, env-sweep искал проекты только по
+// контейнерам.
+test('ревью alpha.78 M1: от проекта hx-* осталась только сеть — её убирают снятие проекта прогона и env-sweep', async () => {
+  const run = 'hx-gates-9f8e7d';
+  const g = dockerWithBridges([run]);
+  g.onlyNetworks();
+  const down = await composeProjectDown(run, { env: {}, cwd: '/', docker: g.docker });
+  assert.equal(down.ok, true, down.error);
+  assert.equal(down.present, true);
+  assert.deepEqual(down.leftovers, { containers: 0, networks: 1, volumes: 1 });
+  assert.deepEqual(g.left(run), { containers: 0, networks: 0 });
+  assert.equal(
+    g.volumesOf(run),
+    0,
+    'тома проекта без контейнеров убраны (compose down не запускался)',
+  );
+  // Чистый проект — как раньше: present false.
+  const clean = await composeProjectDown(run, { env: {}, cwd: '/', docker: g.docker });
+  assert.deepEqual([clean.present, clean.ok], [false, true]);
+
+  const dead = composeProjectName('r-dead', 'app');
+  const other = composeProjectName('r-other', 'app');
+  const w = dockerWithBridges([dead, other]);
+  w.onlyNetworks();
+  const list: DockerRun = (args, options) =>
+    args[0] === 'ps' && args.includes('--format')
+      ? Promise.resolve({ code: 0, stdout: '', stderr: '' })
+      : w.docker(args, options);
+  const swept = await composeSweep({
+    env: {},
+    cwd: '/',
+    owned: [{ project: dead, attemptId: 'r-dead', repositoryId: 'app', file: '/x' }],
+    alive: () => false,
+    confirm: true,
+    docker: list,
+  });
+  assert.deepEqual(swept.stale, [dead]);
+  assert.deepEqual(swept.removed, [dead]);
+  assert.deepEqual(w.left(dead), { containers: 0, networks: 0 });
+  assert.deepEqual(w.left(other), { containers: 0, networks: 1 }, 'не своя запись — не тронута');
 });

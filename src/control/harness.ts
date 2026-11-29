@@ -1477,28 +1477,66 @@ export class Harness {
    * Возвращает true, когда повтор назначен; остановка — исключение с причиной.
    */
   private repair(job: WorkflowJob, graphId: string) {
-    const decision = this.store.transact('task.retry', (tx) => {
-      const decided = repairDecision(tx, tx.works(graphId), {
-        budgetLeft: this.policy.repairBudget - (job.repairs ?? 0),
-        maxAttempts: this.policy.maxAttempts,
-        leadHold: (w) => this.engine.leadHoldOf(w, tx),
-        // Удержание gate снято исправлением (alpha.71, E2): повтор без ведущего.
-        holdFixed: (w) => this.engine.holdLifted(w, tx),
-        thin: harnessModeOf(this.policy) === 'thin',
-      });
-      if (!decided || decided.action === 'stop') return decided;
-      this.workflows.repair(job, `repair:${decided.kind}`, () => {
-        this.engine.retry(decided.workId, undefined, 'recovery');
+    // Упавшие работы — подряд в одном цикле (P13-4, alpha.78): прежде повтор
+    // получала одна работа за цикл, и вторая ждала всего повтора первой.
+    // Порядок решений прежний (H1-F007, как у explain): известная остановка
+    // останавливает и тех, кто за ней; работы до неё повторены в этом цикле,
+    // а остановка поднимается следующим циклом, когда повторов перед ней нет.
+    const decided = new Set<string>();
+    let retried = 0;
+    for (;;) {
+      let decision: ReturnType<typeof this.repairOne>;
+      try {
+        decision = this.repairOne(job, graphId, decided);
+      } catch (error) {
+        // Повтор, уже записанный в этом цикле, исполняется (ревью alpha.78
+        // L3): отказ следующего решения не роняет задание графа — он
+        // повторится в следующем цикле, когда очередь снова простаивает.
+        if (retried) {
+          // Отказ не теряется (ревью alpha.78 LOW): запись в истории задания.
+          const message = error instanceof Error ? error.message : String(error);
+          try {
+            this.workflows.note(job, 'repair-deferred: ' + message);
+          } catch {
+            /* Запись не удалась: следующий цикл увидит тот же отказ. */
+          }
+          return true;
+        }
+        throw error;
+      }
+      if (!decision) return retried > 0;
+      if (decision.action === 'stop') {
+        if (retried) return true;
+        throw new Error(decision.reason);
+      }
+      decided.add(decision.workId);
+      retried++;
+    }
+  }
+  private repairOne(job: WorkflowJob, graphId: string, decided: ReadonlySet<string>) {
+    return this.store.transact('task.retry', (tx) => {
+      const decision = repairDecision(
+        tx,
+        tx.works(graphId).filter((w) => !decided.has(w.id)),
+        {
+          budgetLeft: this.policy.repairBudget - (this.workflows.guard(job, tx).repairs ?? 0),
+          maxAttempts: this.policy.maxAttempts,
+          leadHold: (w) => this.engine.leadHoldOf(w, tx),
+          // Удержание gate снято исправлением (alpha.71, E2): повтор без ведущего.
+          holdFixed: (w) => this.engine.holdLifted(w, tx),
+          thin: harnessModeOf(this.policy) === 'thin',
+        },
+      );
+      if (!decision || decision.action === 'stop') return decision;
+      this.workflows.repair(job, `repair:${decision.kind}`, () => {
+        this.engine.retry(decision.workId, undefined, 'recovery');
         // Повтор признал причину разовой: своя причина паузы снимается. Выдача
         // возвращается, только когда не осталось ни одной; пауза человека
         // не снимается вовсе.
-        if (decided.blocksQueue) this.engine.clearFailure([decided.kind]);
+        if (decision.blocksQueue) this.engine.clearFailure([decision.kind]);
       });
-      return decided;
+      return decision;
     });
-    if (!decision) return false;
-    if (decision.action === 'stop') throw new Error(decision.reason);
-    return true;
   }
 
   /**

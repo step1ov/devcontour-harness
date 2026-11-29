@@ -80,6 +80,28 @@ test('CleanupFailure сохраняет класс и причину исход�
   assert.deepEqual(judged(gate.extend('ещё')), { kind: 'gate', cause: 'none' });
 });
 
+// P13-6: тонкий режим остановил работу «сбой среды дважды подряд» (needs-lead,
+// gate-environment), а teardown после этого не прошёл (cleanup-proof): под
+// CleanupFailure причина терялась, и остановка засчитывалась как попытка.
+test('P13-6: needs-lead gate-environment под неудавшейся очисткой сохраняет свою причину', async () => {
+  const twice = await teardownFails(() =>
+    Promise.reject(
+      new TaskFailure(
+        'needs-lead',
+        'gate admin-browser: сбой среды дважды подряд (автоповтор не помог): превысила timeout',
+        undefined,
+        'gate-environment',
+      ),
+    ),
+  );
+  assert.ok(twice instanceof CleanupFailure, String(twice));
+  assert.deepEqual(judged(twice), { kind: 'needs-lead', cause: 'gate-environment' });
+  assert.deepEqual(judged(withSuffix(twice, 'деревья сохранены')), {
+    kind: 'needs-lead',
+    cause: 'gate-environment',
+  });
+});
+
 test('Только неудавшаяся очистка (работа прошла) — отказ окружения cleanup, а не unknown', async () => {
   const error = await teardownFails(() => Promise.resolve());
   assert.ok(error instanceof CleanupFailure, String(error));

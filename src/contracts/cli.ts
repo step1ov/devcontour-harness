@@ -449,7 +449,8 @@ export const cliCommands = {
         name: '--once',
         value: 'flag',
         required: false,
-        description: 'Один шаг очереди вместо работы до простоя',
+        description:
+          'Один шаг очереди вместо работы до простоя: без задания графа и без автоматических повторов упавшей работы (их решает только run до простоя). Под драйвером ведущего (HARNESS_LEAD_DRIVE=1) в режиме agent с --author codex|claude — отказ INVALID_INPUT: ведущий запускает run --detach без --once',
       },
       {
         name: '--author',
@@ -472,6 +473,7 @@ export const cliCommands = {
       'ATTEMPTS_EXHAUSTED',
       'CONTEXT_EXHAUSTED',
       'INPUT_REQUIRED',
+      'INVALID_INPUT',
     ],
   },
   status: {
@@ -1893,7 +1895,7 @@ export const cliCommands = {
   },
   'env-down': {
     description:
-      'Убрать сервисы попытки (0.1.0-alpha.70): docker compose down -v --remove-orphans -t 2 под именем проекта попытки; для шага teardown',
+      'Убрать сервисы попытки (0.1.0-alpha.70): docker compose down -v --remove-orphans -t 2 под именем проекта попытки, затем (alpha.78) контейнеры и сети с меткой com.docker.compose.project этого проекта hx-*, которые compose не снимает (docker run тестовых помощников), — data.leftovers; для шага teardown',
     writes: true,
     idempotency: 'Повтор без стека — без изменений',
     args: [
@@ -1908,7 +1910,7 @@ export const cliCommands = {
   },
   'env-sweep': {
     description:
-      'Уборка стеков попыток (0.1.0-alpha.70): только проекты docker compose, которые поднял harness env-up попыток ЭТОГО каталога состояния (записи compose-services.json), и только у попыток, которые не идут (живость перепроверяется перед каждым снятием); проекты других установок, harness gates --sha и чужие hx-* не трогаются. Без --yes — только список (dry run); с --yes — down -v --remove-orphans',
+      'Уборка стеков попыток (0.1.0-alpha.70): только проекты docker compose, которые поднял harness env-up попыток ЭТОГО каталога состояния (записи compose-services.json), и только у попыток, которые не идут (живость перепроверяется перед каждым снятием); проекты других установок, harness gates --sha и чужие hx-* не трогаются. Без --yes — только список (dry run); с --yes — down -v --remove-orphans и (alpha.78) остатки проекта по его метке: контейнеры docker run и сети (data.leftovers)',
     writes: true,
     idempotency: 'Повтор после уборки — пустой список',
     args: [
@@ -2968,9 +2970,17 @@ export const envUpDataSchema = z.strictObject({
     })
     .optional(),
 });
+/** Остатки проекта, убранные по метке после `compose down` (alpha.78, P13-4). */
+const composeLeftoversSchema = z.strictObject({
+  containers: z.number().int().min(0),
+  networks: z.number().int().min(0),
+  /** Тома проекта без контейнеров (снятие проекта прогона). */
+  volumes: z.number().int().min(1).optional(),
+});
 export const envDownDataSchema = z.strictObject({
   project: z.string().max(100),
   ok: z.boolean(),
+  leftovers: composeLeftoversSchema.optional(),
   error: z.string().max(2000).optional(),
 });
 export const envSweepDataSchema = z.strictObject({
@@ -2982,6 +2992,7 @@ export const envSweepDataSchema = z.strictObject({
   kept: z.array(z.string().max(100)),
   /** Проекты hx-* без записи env-up этого состояния — не тронуты. */
   ignored: z.number().int().min(0),
+  leftovers: composeLeftoversSchema.optional(),
   error: z.string().max(2000).optional(),
 });
 

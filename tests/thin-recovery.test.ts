@@ -255,6 +255,34 @@ test(
   },
 );
 
+// P13-5: writer 42 минуты без stdout; codex писал в stderr только «failed to
+// refresh available models», и каждая строка возвращала попытку в active —
+// остановка по эпизодам не наступала. Теперь stderr агента — не движение, а
+// продолжающееся молчание — новый эпизод каждые stalledMs.
+test(
+  'P13-5: writer, который пишет только служебный stderr, остановлен как stalled по эпизодам; stderr сохранён в журнале',
+  { timeout: 120_000 },
+  async () => {
+    const ctx = thin([{ stderrPulses: { everyMs: 400, forMs: 25_000 } }, rec(implement())], {
+      runtime: 'codex',
+      policy: (p) => {
+        p.stallSweep = { intervalMs: 1000, quietMs: 1000, stalledMs: 1500, action: 'report' };
+      },
+    });
+    const started = Date.now();
+    await runAll(ctx);
+    const [first] = ctx.attempts();
+    assert.equal(first!.failureKind, 'stalled', first!.error);
+    assert.match(first!.error!, /codex implement в одном вызове 3 раза молчал/);
+    assert.ok(Date.now() - started < 20_000, 'остановлен до конца вызова');
+    const log = readFileSync(
+      join(dirname(first!.liveness!.artifact!), 'implementation', 'runtime.log'),
+      'utf8',
+    );
+    assert.match(log, /stderr\] ERROR codex_models_manager/, 'stderr записан');
+  },
+);
+
 // Ревью alpha.77 M1: здоровый writer ждёт e2e в Docker — процессор расходуют
 // контейнеры вне его дерева, клиент compose молчит. Эпизоды с живой командой
 // инструмента у агента не считаются; `writerStallEpisodes: 0` — выключено.

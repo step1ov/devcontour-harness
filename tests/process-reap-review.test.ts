@@ -1,6 +1,7 @@
 import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +9,16 @@ import { TaskFailure, type EvidenceRecord, type GatePolicy } from '../src/contra
 import { classifyFailure, failureOrigin, withSuffix } from '../src/engine/classify.ts';
 import { hostLoad } from '../src/environment/host-load.ts';
 import { CleanupFailure } from '../src/environment/lifecycle.ts';
-import { ReapFailure, command, processInventory } from '../src/environment/process.ts';
+import {
+  INVENTORY_TRIES,
+  ReapFailure,
+  command,
+  hostGone,
+  hostToken,
+  processStartToken,
+  processInventory,
+  reapFrozenGroups,
+} from '../src/environment/process.ts';
 import { redactor } from '../src/environment/redaction.ts';
 import {
   GateTimeout,
@@ -265,7 +275,7 @@ async function runWithFlag(
     {
       marked: (mark) => {
         if (!existsSync(flag)) return inventory.marked(mark);
-        if (++refused >= 3) rmSync(flag);
+        if (++refused >= INVENTORY_TRIES) rmSync(flag);
         return down();
       },
     },
@@ -480,4 +490,233 @@ test('R3-2: зависание вызова исполнителя с неост
   assert.equal(first.failureKind, 'stalled', first.error);
   assert.equal(first.partial, undefined, 'черновик из дерева с возможными писателями не записан');
   savedPatch(first.error);
+});
+
+// Ревью alpha.78 (полные прогоны под нагрузкой хоста): проверка зависла и
+// остановлена по пределу; её отсоединённый потомок `sleep 600` (своя группа,
+// системный бинарь — `ps -E` не показывает его окружение) переживал её, если
+// опрос родства под нагрузкой не успевал его заметить: после гибели родителя
+// он уходил к launchd. Теперь группа замораживается, и дерево снимается
+// строгим перечнем, пока родитель жив; перечень повторяется с растущим
+// пределом.
+test('alpha.78: опрос родства не получил ни одной таблицы — остановка по пределу всё равно находит и останавливает отсоединённого потомка', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'harness-reap-detached-'));
+  const pidFile = join(root, 'child.pid');
+  const selfFile = join(root, 'self.pid');
+  const stopped = () => {
+    try {
+      const pid = readFileSync(selfFile, 'utf8').trim();
+      return /T/.test(execFileSync('ps', ['-o', 'stat=', '-p', pid], { encoding: 'utf8' }));
+    } catch {
+      return false;
+    }
+  };
+  const timeouts: number[] = [];
+  let frozen = false;
+  let first = true;
+  const flaky = {
+    tool: ((file: string, args: string[], timeout: number, partial?: number) => {
+      if (args.includes('pid=,ppid=,lstart=')) {
+        // Пока группа не заморожена — таблица «не получена» (опрос под
+        // нагрузкой); первый строгий снимок замороженной — тоже, его повтор
+        // с большим пределом проходит; дальше — как есть.
+        frozen ||= stopped();
+        if (!frozen) return Promise.resolve({ error: 'ps не ответил за 10 с' });
+        timeouts.push(timeout);
+        if (first) {
+          first = false;
+          return Promise.resolve({ error: 'ps не ответил за 10 с' });
+        }
+      }
+      return inventory.tool(file, args, timeout, partial);
+    }) as typeof processInventory.tool,
+  };
+  const detach = `require('fs').writeFileSync(${JSON.stringify(selfFile)},String(process.pid));const c=require('child_process').spawn('sleep',['600'],{detached:true,stdio:'ignore'});require('fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));c.unref();setInterval(()=>{},1000)`;
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let child = 0;
+  try {
+    const result = await withInventory(flaky, () =>
+      caught(
+        command([process.execPath, '-e', detach], process.cwd(), {
+          contain: true,
+          timeoutMs: 1500,
+        }),
+      ),
+    );
+    assert.ok(!(result instanceof Error) || result instanceof ReapFailure, String(result));
+    child = Number(readFileSync(pidFile, 'utf8').trim());
+    assert.ok(child > 0);
+    for (let i = 0; i < 50 && alive(child); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(alive(child), false, 'отсоединённый потомок остановлен');
+    assert.deepEqual(timeouts.slice(0, 2), [5000, 10000], 'повтор снимка — с большим пределом');
+  } finally {
+    try {
+      child ||= Number(readFileSync(pidFile, 'utf8').trim());
+    } catch {
+      /* потомок не запускался */
+    }
+    if (child && alive(child)) process.kill(child, 'SIGKILL');
+  }
+});
+
+// Ревью alpha.78 M1, L7: ни один снимок замороженной группы не получен —
+// отсоединённого потомка уже не найти, и досмотр после выхода «чист». Исход —
+// отказ остановки (ReapFailure), а не «потомков нет»; родитель не остаётся
+// остановленным (SIGSTOP снят).
+test('alpha.78: все снимки замороженной группы не получены — ReapFailure с причиной; группа не остаётся остановленной', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'harness-reap-frozen-'));
+  const pidFile = join(root, 'child.pid');
+  const selfFile = join(root, 'self.pid');
+  const state = (pid: string) => {
+    try {
+      return execFileSync('ps', ['-o', 'stat=', '-p', pid], { encoding: 'utf8' }).trim();
+    } catch {
+      return '';
+    }
+  };
+  const stopped = () => {
+    try {
+      return state(readFileSync(selfFile, 'utf8').trim()).includes('T');
+    } catch {
+      return false;
+    }
+  };
+  let frozen = false;
+  const flaky = {
+    tool: ((file: string, args: string[], timeout: number, partial?: number) => {
+      if (args.includes('pid=,ppid=,lstart=')) {
+        frozen ||= stopped();
+        // Опрос и все снимки замороженной группы — не получены; досмотр после
+        // выхода (группа уже снята) — как есть.
+        if (!frozen || stopped()) return Promise.resolve({ error: 'ps не ответил за 10 с' });
+      }
+      return inventory.tool(file, args, timeout, partial);
+    }) as typeof processInventory.tool,
+  };
+  const detach = `require('fs').writeFileSync(${JSON.stringify(selfFile)},String(process.pid));const c=require('child_process').spawn('sleep',['600'],{detached:true,stdio:'ignore'});require('fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));c.unref();setInterval(()=>{},1000)`;
+  let child = 0;
+  try {
+    const error = await withInventory(flaky, () =>
+      caught(
+        command([process.execPath, '-e', detach], process.cwd(), {
+          contain: true,
+          timeoutMs: 1500,
+        }),
+      ),
+    );
+    assert.ok(frozen, 'группа замораживалась');
+    assert.ok(error instanceof ReapFailure, String(error));
+    assert.match(error.inventory ?? '', /дерево замороженной группы не снято/);
+    child = Number(readFileSync(pidFile, 'utf8').trim());
+    const self = readFileSync(selfFile, 'utf8').trim();
+    assert.ok(!state(self).includes('T'), 'родитель не остался остановленным');
+  } finally {
+    // Потомок — из файла и при провале утверждений: тест его не оставляет.
+    try {
+      child ||= Number(readFileSync(pidFile, 'utf8').trim());
+      if (child) process.kill(child, 'SIGKILL');
+    } catch {
+      /* уже нет */
+    }
+  }
+});
+
+// Ревью alpha.78 M2, R1: хост погиб посреди заморозки — группа своей сессии
+// осталась остановленной. Новый controller при старте снимает меченые
+// остановленные группы, но только умершего хоста: группу, которую живой хост
+// замораживает прямо сейчас, он снимает сам. Без метки — не трогается.
+test('alpha.78 M2/R1: reapFrozenGroups снимает остановленную меченую группу умершего хоста; живого хоста и без метки — не трогает', async () => {
+  const { spawn, spawnSync } = await import('node:child_process');
+  const { randomUUID } = await import('node:crypto');
+  const start = (env: NodeJS.ProcessEnv) => {
+    const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      detached: true,
+      stdio: 'ignore',
+      env,
+    });
+    c.unref();
+    return c.pid!;
+  };
+  const state = (pid: number) => {
+    try {
+      return execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+    } catch {
+      return '';
+    }
+  };
+  // Хост, которого уже нет: pid завершившегося процесса.
+  const gone = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], {
+    encoding: 'utf8',
+  }).stdout;
+  assert.ok(hostGone(`${gone}:x`), 'хост завершился');
+  assert.ok(!hostGone(hostToken()), 'этот хост жив');
+  // Тот же pid, другой процесс (начало не совпадает) — тоже умерший хост.
+  assert.ok(hostGone(`${process.pid}:1`), 'pid жив, но начало другое');
+  // Метка прежнего формата (местное время) — не доказательство смерти хоста.
+  assert.ok(!hostGone(`${process.pid}:Sun_Nov_29_13:06:22_2026`));
+  const mark = () => randomUUID();
+  const dead = start({
+    ...process.env,
+    HARNESS_PROCESS_MARK: mark(),
+    HARNESS_PROCESS_HOST: `${gone}:x`,
+  });
+  const reused = start({
+    ...process.env,
+    HARNESS_PROCESS_MARK: mark(),
+    HARNESS_PROCESS_HOST: `${process.pid}:1`,
+  });
+  const live = start({
+    ...process.env,
+    HARNESS_PROCESS_MARK: mark(),
+    HARNESS_PROCESS_HOST: hostToken(),
+  });
+  const plain = start({ ...process.env, HARNESS_PROCESS_MARK: '' });
+  const all = [dead, reused, live, plain];
+  try {
+    for (const pid of all) process.kill(-pid, 'SIGSTOP');
+    for (let i = 0; i < 50 && !all.every((p) => state(p).includes('T')); i++)
+      await new Promise((r) => setTimeout(r, 20));
+    const reaped = await reapFrozenGroups();
+    assert.ok(reaped.includes(dead), JSON.stringify(reaped));
+    assert.ok(reaped.includes(reused), 'pid хоста достался другому процессу — снята');
+    assert.ok(!reaped.includes(live), 'группа живого хоста не тронута');
+    assert.ok(!reaped.includes(plain));
+    for (let i = 0; i < 50 && state(dead); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(state(dead), '', 'группа умершего хоста снята');
+    assert.match(state(live), /T/, 'живого хоста — остановлена, как её оставил хост');
+    assert.match(state(plain), /T/, 'без метки — не тронута');
+  } finally {
+    for (const pid of all)
+      for (const signal of ['SIGKILL', 'SIGCONT'] as const)
+        try {
+          process.kill(-pid, signal);
+        } catch {
+          /* уже нет */
+        }
+  }
+});
+
+// Ревью alpha.78 M1: метка начала хоста на macOS — местное время `ps lstart`;
+// смена TZ между записью и проверкой делала живой хост «умершим», и его
+// замороженную группу снимал другой controller.
+test('alpha.78 M1: метка начала хоста не зависит от TZ — живой хост не «умер» после смены пояса', () => {
+  const saved = process.env.TZ;
+  try {
+    process.env.TZ = 'Asia/Tokyo';
+    const written = processStartToken(process.pid);
+    assert.ok(written, 'метка получена');
+    process.env.TZ = 'America/New_York';
+    assert.equal(processStartToken(process.pid), written);
+    assert.equal(hostGone(`${process.pid}:${written}`), false);
+  } finally {
+    if (saved === undefined) delete process.env.TZ;
+    else process.env.TZ = saved;
+  }
 });

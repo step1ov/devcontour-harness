@@ -138,6 +138,14 @@ export async function command(
      * `command` с именем исполняемого файла.
      */
     activity?: Activity;
+    /**
+     * stderr — движение для обхода зависших попыток (по умолчанию да).
+     * Вызов агента передаёт `false` (P13-3, P13-5): codex пишет в stderr
+     * служебный шум (`failed to refresh available models`) и молчащий writer
+     * выглядел живым; движение агента — события stdout и команды его
+     * инструментов. stderr записывается как прежде.
+     */
+    stderrMoves?: boolean;
   } = {},
 ): Promise<CommandResult> {
   const [file, ...args] = argv;
@@ -159,6 +167,9 @@ export async function command(
             ...(options.env ?? process.env),
             DEVCONTOUR_PROCESS_MARK: mark,
             HARNESS_PROCESS_MARK: mark,
+            // Владелец метки (ревью alpha.78 R1): по нему восстановление
+            // отличает группу умершего хоста от группы живого.
+            HARNESS_PROCESS_HOST: hostToken(),
           }
         : (options.env ?? process.env),
       shell: false,
@@ -175,6 +186,7 @@ export async function command(
       },
       options.redact,
     );
+    const stderrMoves = options.stderrMoves ?? true;
     let stdout = '',
       stderr = '',
       timedOut = false,
@@ -188,7 +200,7 @@ export async function command(
       if (!text) return;
       if (stream === 'stdout') stdout = (stdout + text).slice(-2_000_000);
       else stderr = (stderr + text).slice(-2_000_000);
-      if (tracked) scope!.output(tracked, text);
+      if (tracked) scope!.output(tracked, text, stream === 'stdout' || stderrMoves);
       try {
         options.onOutput?.(stream, text);
       } catch (error) {
@@ -208,7 +220,7 @@ export async function command(
     child.stderr.on('data', (d: Buffer) => {
       pipeBytes += d.length;
       lastOutputAt = new Date().toISOString();
-      if (tracked) scope!.moved();
+      if (tracked && stderrMoves) scope!.moved();
       const raw = stderrDecoder.write(d);
       append('stderr', maskErr(options.rawStderr ? options.rawStderr(raw, false) : raw));
     });
@@ -220,12 +232,54 @@ export async function command(
         /* Process already exited. */
       }
     };
-    const stop = () => {
-      processTree ??= captureProcessTree(child.pid);
+    const terminate = () => {
       signalGroup('SIGTERM');
+      signalGroup('SIGCONT');
       if (killTimer) return;
       killTimer = setTimeout(() => signalGroup('SIGKILL'), 1000);
       killTimer.unref();
+    };
+    let freezing: Promise<void> | undefined;
+    // Отказ снимка замороженной группы (ревью alpha.78 M1): без снимка
+    // отсоединённого потомка уже не найти — исход не «потомков нет».
+    let freezeFailure: string | undefined;
+    // Один бюджет остановки на заморозку и досмотр (ревью alpha.78 M3).
+    let stopDeadline: number | undefined;
+    let frozenPending = false;
+    const stop = () => {
+      processTree ??= captureProcessTree(child.pid);
+      if (freezing) return;
+      stopDeadline ??= Date.now() + STOP_BUDGET_MS;
+      // Сдерживаемая команда (ревью alpha.78): группа сначала замораживается
+      // (SIGSTOP), и дерево её потомков снимается строгим перечнем, пока
+      // родители живы. Иначе отсоединённый потомок (своя группа, системный
+      // бинарь, чьё окружение `ps -E` не показывает) после гибели родителя
+      // уходил к launchd, и его не находили ни родство, ни метка, если опрос
+      // под нагрузкой не успел его заметить.
+      // Уже вышедшую команду не замораживают (ревью alpha.78 L6): досмотр —
+      // за `finish`.
+      const exited = child.exitCode !== null || child.signalCode !== null;
+      if (mark && child.pid && !exited && process.platform !== 'win32') {
+        const group = child.pid;
+        signalGroup('SIGSTOP');
+        frozenGroups.add(group);
+        frozenPending = true;
+        freezing = frozenDescendants(group, seen, Date.now() + FREEZE_LIMIT_MS)
+          .then((found) => {
+            for (const [pid, start] of found) seen.set(pid, start);
+          })
+          .catch((error: unknown) => {
+            freezeFailure = `дерево замороженной группы не снято: ${error instanceof Error ? error.message : String(error)}`;
+          })
+          .finally(() => {
+            frozenPending = false;
+            terminate();
+            frozenGroups.delete(group);
+          });
+        return;
+      }
+      freezing = Promise.resolve();
+      terminate();
     };
     const abort = () => stop();
     options.signal?.addEventListener('abort', abort, { once: true });
@@ -241,7 +295,9 @@ export async function command(
     let polling = false;
     const poll = mark
       ? setInterval(() => {
-          if (polling || !child.pid) return;
+          // Пока снимается замороженная группа, опрос не мешает строгому
+          // перечню (ревью alpha.78 L8).
+          if (polling || frozenPending || !child.pid) return;
           polling = true;
           void descendants(child.pid, seen)
             .then((found) => {
@@ -282,6 +338,8 @@ export async function command(
         void finish(code, signal).catch(reject);
       });
     const finish = async (code: number | null, signal: NodeJS.Signals | null) => {
+      // Снимок дерева замороженной группы — до досмотра потомков.
+      await freezing;
       if (code !== 0 || options.signal?.aborted || timedOut) signalGroup('SIGKILL');
       // Таймер снимается сразу по выходу: иначе он срабатывал во время
       // очистки и помечал завершившуюся команду как истёкшую.
@@ -292,8 +350,15 @@ export async function command(
         ))
           seen.set(pid, start);
       const { starts, ...swept } = mark
-        ? await sweep(mark, seen, dirs, Date.parse(startedAt))
+        ? await sweep(
+            mark,
+            seen,
+            dirs,
+            Date.parse(startedAt),
+            stopDeadline ?? Date.now() + STOP_BUDGET_MS,
+          )
         : { survivors: [] as number[], starts: new Map<number, string>() };
+      if (freezeFailure && !swept.inventory) swept.inventory = freezeFailure;
       if (swept.survivors.length)
         recordSurvivors(
           lease,
@@ -678,7 +743,7 @@ function inventoryUnavailable(tool: string, error: unknown) {
   return reason;
 }
 /** Процессы пользователя, в окружении которых есть метка. */
-async function marked(mark: string): Promise<number[]> {
+async function marked(mark: string, timeoutMs = INVENTORY_TIMEOUT_MS): Promise<number[]> {
   const needle = `DEVCONTOUR_PROCESS_MARK=${mark}`;
   if (process.platform === 'linux') {
     return readdirSync('/proc').flatMap((entry) => {
@@ -696,7 +761,7 @@ async function marked(mark: string): Promise<number[]> {
   const listed = await processInventory.tool(
     osTool('ps'),
     ['-Eww', '-ax', '-o', 'pid=,command='],
-    10000,
+    timeoutMs,
   );
   if ('error' in listed) throw new Error(listed.error);
   return listed.stdout.split('\n').flatMap((line) => {
@@ -712,8 +777,13 @@ async function marked(mark: string): Promise<number[]> {
  */
 export async function processTable(
   strict = false,
+  timeoutMs = INVENTORY_TIMEOUT_MS,
 ): Promise<{ pid: number; ppid: number; start: string }[]> {
-  const listed = await processInventory.tool(osTool('ps'), ['-axo', 'pid=,ppid=,lstart='], 10000);
+  const listed = await processInventory.tool(
+    osTool('ps'),
+    ['-axo', 'pid=,ppid=,lstart='],
+    timeoutMs,
+  );
   if ('error' in listed) {
     if (strict) throw new Error(listed.error);
     return [];
@@ -723,9 +793,170 @@ export async function processTable(
     return m ? [{ pid: Number(m[1]), ppid: Number(m[2]), start: m[3]!.trim() }] : [];
   });
 }
+/**
+ * Потомки замороженной группы строгим перечнем (ревью alpha.78): неполученная
+ * таблица повторяется с растущим пределом, до `INVENTORY_TRIES` раз; так и не
+ * полученная — отказ (досмотр остаётся за `sweep`).
+ */
+async function frozenDescendants(root: number, known: Map<number, string>, deadline: number) {
+  let failure: Error | undefined;
+  for (let i = 0; i < INVENTORY_TRIES; i++) {
+    const limit = inventoryLimit(FREEZE_TIMEOUT_MS * 2 ** i, deadline);
+    if (limit <= 0) break;
+    try {
+      return descendantsOf(root, known, await processTable(true, limit));
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+  }
+  throw failure ?? new Error('предел заморозки исчерпан');
+}
+
+/** Процесс существует (сигнал 0). */
+const alivePid = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
+
+/** Предел очередного запуска утилиты перечня в остатке бюджета (не меньше 1 с). */
+const inventoryLimit = (wanted: number, deadline: number) => {
+  const left = deadline - Date.now();
+  return left < 1000 ? 0 : Math.min(wanted, left);
+};
+
+/**
+ * Замороженные группы этого процесса (ревью alpha.78 M2): при выходе хоста
+ * они получают SIGCONT и SIGKILL — иначе группа своей сессии осталась бы
+ * остановленной навсегда (ядро не будит осиротевшую группу).
+ */
+const frozenGroups = new Set<number>();
+process.on('exit', () => {
+  for (const group of frozenGroups)
+    for (const signal of ['SIGKILL', 'SIGCONT'] as const)
+      try {
+        process.kill(-group, signal);
+      } catch {
+        /* уже нет */
+      }
+});
+
+/**
+ * Группы с меткой harness, оставшиеся остановленными (SIGSTOP) после гибели
+ * хоста посреди заморозки (ревью alpha.78 M2): SIGKILL и SIGCONT всей
+ * группе. Остановленной меченую группу держит только остановка harness,
+ * и та — секунды; лучшая попытка, отказ перечня не роняет вызывающего.
+ */
+export async function reapFrozenGroups(): Promise<number[]> {
+  if (process.platform === 'win32') return [];
+  const groups = new Set<number>();
+  const consider = (pid: number, pgid: number, state: string, env: string[]) => {
+    if (pid === process.pid || !state.includes('T')) return;
+    if (!env.some((e) => /^HARNESS_PROCESS_MARK=[0-9a-f-]{36}$/.test(e))) return;
+    // Только группы умершего хоста (ревью alpha.78 R1): живой хост сам
+    // снимает свою замороженную группу; без записи владельца — не трогать.
+    const host = env.find((e) => e.startsWith('HARNESS_PROCESS_HOST='))?.slice(21);
+    if (!host || !hostGone(host)) return;
+    if (pgid > 1 && pgid !== process.pid && !frozenGroups.has(pgid)) groups.add(pgid);
+  };
+  if (process.platform === 'linux') {
+    // procps не показывает окружение (ревью alpha.78 R2): /proc.
+    for (const entry of readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        const env = readFileSync(`/proc/${entry}/environ`, 'utf8').split('\0');
+        consider(Number(entry), Number(fields[2]), fields[0] ?? '', env);
+      } catch {
+        /* процесс ушёл или чужой */
+      }
+    }
+  } else {
+    const listed = await processInventory.tool(
+      osTool('ps'),
+      ['-Eww', '-ax', '-o', 'pid=,pgid=,stat=,command='],
+      INVENTORY_TIMEOUT_MS,
+    );
+    if ('error' in listed) return [];
+    for (const line of listed.stdout.split('\n')) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+      if (m) consider(Number(m[1]), Number(m[2]), m[3]!, m[4]!.split(/\s+/));
+    }
+  }
+  for (const group of groups)
+    for (const signal of ['SIGKILL', 'SIGCONT'] as const)
+      try {
+        process.kill(-group, signal);
+      } catch {
+        /* уже нет */
+      }
+  return [...groups];
+}
+
+/**
+ * Метка начала процесса по данным ОС; пустая — узнать нельзя. На macOS —
+ * секунды эпохи из `ps -o lstart=` в UTC (ревью alpha.78 M1): местное время
+ * зависело бы от TZ хоста, и смена пояса между записью и проверкой делала
+ * живой хост «умершим».
+ */
+export function processStartToken(pid: number): string {
+  try {
+    if (process.platform === 'linux') {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
+    }
+    const out = spawnSync(osTool('ps'), ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      env: { ...osToolEnv(), TZ: 'UTC' },
+      timeout: 2000,
+    }).stdout.trim();
+    const at = Date.parse(out + ' UTC');
+    return out && Number.isFinite(at) ? String(Math.floor(at / 1000)) : '';
+  } catch {
+    return '';
+  }
+}
+let host: string | undefined;
+/** `<pid>:<начало>` этого процесса — владелец меток его команд. */
+export function hostToken(): string {
+  if (host) return host;
+  const start = processStartToken(process.pid);
+  const token = `${process.pid}:${start}`;
+  // Неполученное начало не кешируется (ревью alpha.78): следующий запуск
+  // спросит снова.
+  if (start) host = token;
+  return token;
+}
+/** Хост метки умер: pid не существует или принадлежит другому процессу. */
+export function hostGone(token: string): boolean {
+  const m = /^(\d+):(.*)$/.exec(token);
+  if (!m) return false;
+  const pid = Number(m[1]);
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+  // Начало — секунды эпохи (macOS) или поле /proc (Linux); метка прежнего
+  // формата (местное время) не доказывает, что хост умер (ревью alpha.78).
+  if (!/^\d+$/.test(m[2] ?? '')) return false;
+  const now = processStartToken(pid);
+  return !!now && now !== m[2];
+}
+
 /** Потомки процесса и уже замеченных потомков, с временем старта. */
 async function descendants(root: number, known: Map<number, string>) {
-  const table = await processTable();
+  return descendantsOf(root, known, await processTable());
+}
+function descendantsOf(
+  root: number,
+  known: Map<number, string>,
+  table: { pid: number; ppid: number; start: string }[],
+) {
   const found = new Map<number, string>();
   const parents = new Set([root, ...known.keys()]);
   for (let size = -1; size !== found.size;) {
@@ -747,6 +978,7 @@ async function inside(
   dirs: string[],
   since: number,
   table: { pid: number; start: string }[],
+  timeoutMs = 15000,
 ): Promise<number[]> {
   if (!dirs.length) return [];
   // lsof и /proc сообщают настоящие пути; временный каталог macOS — за symlink.
@@ -789,7 +1021,7 @@ async function inside(
   const listed = await processInventory.tool(
     osTool('lsof'),
     ['-a', '-d', 'cwd', '-Fpn', '-u', String(process.getuid?.()), '-p', candidates.join(',')],
-    15000,
+    timeoutMs,
     1,
   );
   if ('error' in listed) throw new Error(listed.error);
@@ -811,13 +1043,32 @@ async function inside(
  * Перечень процессов для остановки потомков; объект — чтобы тест мог
  * подменить его отказ.
  */
-export const processInventory = {
+export const processInventory: {
+  marked: (mark: string, timeoutMs?: number) => Promise<number[]>;
+  tool: typeof outcome;
+} = {
   marked,
   /** Запуск системной утилиты перечня (`ps`, `lsof`). */
   tool: outcome,
 };
-/** Сколько раз перечень может не получиться за одну остановку, прежде чем она сдаётся. */
-const INVENTORY_TRIES = 3;
+/**
+ * Сколько раз перечень может не получиться за одну остановку, прежде чем она
+ * сдаётся. Предел каждого следующего запуска утилиты вдвое больше (ревью
+ * alpha.78: под нагрузкой хоста `ps -Eww -ax` трижды не укладывался в 10 с,
+ * и отсоединённый потомок проверки переживал её).
+ */
+export const INVENTORY_TRIES = 4;
+/** Предел первого запуска `ps` перечня; повторы — 2×, 4×, 8× в остатке бюджета. */
+const INVENTORY_TIMEOUT_MS = 10000;
+/**
+ * Бюджет одной остановки: заморозка и досмотр потомков вместе (ревью alpha.78
+ * M3) — не растягивают остановку попытки и `runner.stop()` на минуты.
+ */
+export const STOP_BUDGET_MS = 90_000;
+/** Заморозка группы — не дольше (ревью alpha.78 M2): затем остановка всё равно идёт. */
+const FREEZE_LIMIT_MS = 15_000;
+/** Предел первого снимка замороженной группы; повтор — вдвое, в пределе заморозки. */
+const FREEZE_TIMEOUT_MS = 5000;
 /**
  * Остановить всех потомков команды; вернуть тех, кто пережил попытки, и —
  * если перечень так и не получен — почему. Перечень не получен — не «живых
@@ -828,48 +1079,72 @@ async function sweep(
   seen: Map<number, string>,
   dirs: string[],
   since: number,
+  deadline = Date.now() + STOP_BUDGET_MS,
 ): Promise<{ survivors: number[]; inventory?: string; starts: Map<number, string> }> {
   let left: number[] = [];
   let failures = 0;
-  // Время старта по последней полученной таблице: по нему запись о
-  // пережившем процессе отличает его от нового с тем же PID.
-  let starts = new Map<number, string>();
-  for (let attempt = 0; attempt < 20; attempt++) {
-    try {
-      const rows = await processTable(true);
-      const table = new Map(rows.map((r) => [r.pid, r.start]));
-      starts = table;
-      left = [
-        ...new Set([
-          ...(await processInventory.marked(mark)),
-          // Замеченный опросом потомок — только если это тот же процесс, а
-          // не новый, получивший освободившийся PID.
-          ...[...seen].filter(([pid, start]) => table.get(pid) === start).map(([pid]) => pid),
-          ...(await inside(dirs, since, rows)),
-        ]),
-      ];
-    } catch (error) {
-      // Под нагрузкой хоста `ps` не укладывается в свой предел: перечень
-      // повторяется, а не объявляется отказом с первого раза. Уже известные
-      // потомки останавливаются и между попытками.
-      const reason = error instanceof Error ? error.message : String(error);
-      if (++failures >= INVENTORY_TRIES) return { survivors: left, inventory: reason, starts };
-      for (const pid of left)
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          /* Already gone. */
-        }
-      await new Promise((r) => setTimeout(r, 500 * failures));
-      continue;
-    }
-    if (!left.length) return { survivors: [], starts };
+  const killAll = () => {
     for (const pid of left)
       try {
         process.kill(pid, 'SIGKILL');
       } catch {
         /* Already gone. */
       }
+  };
+  // Время старта по последней полученной таблице: по нему запись о
+  // пережившем процессе отличает его от нового с тем же PID.
+  let starts = new Map<number, string>();
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const scale = 2 ** failures;
+    // Бюджет остановки (ревью alpha.78 M3): каждый предел — в его остатке.
+    const limit = (base: number) => Math.max(1000, inventoryLimit(base * scale, deadline));
+    try {
+      if (failures && deadline - Date.now() < 1000) throw new Error('бюджет остановки исчерпан');
+      const rows = await processTable(true, limit(INVENTORY_TIMEOUT_MS));
+      const table = new Map(rows.map((r) => [r.pid, r.start]));
+      starts = table;
+      // Замеченный опросом потомок — только если это тот же процесс, а
+      // не новый, получивший освободившийся PID.
+      const found = new Set(
+        [...seen].filter(([pid, start]) => table.get(pid) === start).map(([pid]) => pid),
+      );
+      // Каждый перечень — отдельно: найденное одним останавливается, даже
+      // когда другой не получен (тогда попытка повторяется).
+      let failed: Error | undefined;
+      try {
+        for (const pid of await processInventory.marked(mark, limit(INVENTORY_TIMEOUT_MS)))
+          found.add(pid);
+      } catch (error) {
+        failed = error instanceof Error ? error : new Error(String(error));
+      }
+      try {
+        for (const pid of await inside(dirs, since, rows, limit(15000))) found.add(pid);
+      } catch (error) {
+        failed ??= error instanceof Error ? error : new Error(String(error));
+      }
+      left = [...found];
+      if (failed) throw failed;
+    } catch (error) {
+      // Под нагрузкой хоста `ps` не укладывается в свой предел: перечень
+      // повторяется, а не объявляется отказом с первого раза. Уже известные
+      // потомки останавливаются и между попытками.
+      const reason = error instanceof Error ? error.message : String(error);
+      // Найденное и в последней попытке останавливается (ревью alpha.78 L5).
+      killAll();
+      if (++failures >= INVENTORY_TRIES || deadline - Date.now() < 1000)
+        return { survivors: left, inventory: reason, starts };
+      await new Promise((r) => setTimeout(r, 500 * failures));
+      continue;
+    }
+    if (!left.length) return { survivors: [], starts };
+    killAll();
+    // Возрождающиеся потомки не растягивают остановку сверх бюджета (ревью
+    // alpha.78 R3): остаток — пережившие.
+    if (deadline - Date.now() < 1000) {
+      // Только что остановленные — не пережившие: короткая пауза и сверка.
+      await new Promise((r) => setTimeout(r, 200));
+      return { survivors: left.filter(alivePid), starts };
+    }
     await new Promise((r) => setTimeout(r, 100));
   }
   return { survivors: left, starts };

@@ -8,8 +8,10 @@ import {
   mkdtempSync,
   readdirSync,
   realpathSync,
+  rmSync,
   symlinkSync,
   utimesSync,
+  writeFileSync,
 } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -18,11 +20,17 @@ import { ReviewProbes, type ProbeSpec } from '../src/agents/review-probe.ts';
 import { isolationSupport } from '../src/environment/isolation.ts';
 import { controllerTemp } from '../src/environment/controller-temp.ts';
 import { approve, implement, setup } from './runner-fixture.ts';
+import { copyNoFollow } from '../src/engine/runner.ts';
 import { write } from './git-fixture.ts';
 
 const probeDirs = () => readdirSync(controllerTemp.dir()).filter((n) => n.startsWith('hx-probe-'));
 
-type Copy = { cwd: string; links: string[]; dispose: () => Promise<void> };
+type Copy = {
+  cwd: string;
+  links: string[];
+  dropped?: { count: number };
+  dispose: () => Promise<void>;
+};
 const made = (c: Awaited<ReturnType<ReturnType<typeof setup>['runner']['probeCopy']>>): Copy => {
   assert.ok('cwd' in c, 'копия создана: ' + JSON.stringify(c));
   return c;
@@ -164,6 +172,142 @@ test('P11-4: в копии проверок node_modules — настоящий 
   ctx.store.close();
 });
 
+// Ревью alpha.78 L2: каталог состояния инструмента в node_modules кандидата —
+// ссылка (на общий кэш или в никуда); в копии она не повторяется.
+test('ревью alpha.78 L2: элемент состояния инструмента — ссылка в кандидате; в копии свой пустой каталог', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  const shared = realpathSync(mkdtempSync(join(tmpdir(), 'harness-shared-cache-')));
+  write(ctx.repo.dir, {
+    '.gitignore': 'node_modules/\n',
+    'node_modules/dep/index.js': 'module.exports = 1;\n',
+  });
+  symlinkSync(shared, join(ctx.repo.dir, 'node_modules/.cache'));
+  symlinkSync(join(shared, 'missing'), join(ctx.repo.dir, 'node_modules/.pnpm-task-run-state-v1'));
+  ctx.repo.git('add', '-A');
+  ctx.repo.git('commit', '-q', '-m', 'workspace');
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-copy-')));
+  const copy = made(await ctx.runner.probeCopy(ctx.repo.dir, sha, dir));
+  for (const m of ['node_modules/.cache', 'node_modules/.pnpm-task-run-state-v1']) {
+    const st = lstatSync(join(copy.cwd, m));
+    assert.ok(st.isDirectory() && !st.isSymbolicLink(), `${m} — настоящий каталог, не ссылка`);
+    assert.deepEqual(readdirSync(join(copy.cwd, m)), []);
+  }
+  assert.equal(ctx.repo.git('-C', copy.cwd, 'status', '--porcelain', '--untracked-files=all'), '');
+  await copy.dispose();
+  ctx.store.close();
+});
+
+// P13b-4: 9 из 10 ревью пилота 13b получали EPERM: `.artifacts` был
+// настоящим каталогом только ради пути JUnit, а `acceptance/`, `browser/` в
+// нём — ссылками на кандидата (только чтение в песочнице).
+test('P13b-4: .artifacts и объявленные выходы gates — рабочие каталоги копии: каталоги пустые свои, файлы — копии; запись не уходит в кандидата', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  write(ctx.repo.dir, {
+    '.gitignore': '.artifacts/\nout/\n',
+    '.artifacts/junit/old.xml': '<testsuite tests="9"/>',
+    '.artifacts/acceptance/a1/state.json': '{"candidate":true}\n',
+    '.artifacts/browser/site/.last-run.json': '{"status":"passed"}\n',
+    '.artifacts/top.json': '{"top":true}\n',
+    'out/e2e/trace.txt': 'candidate trace\n',
+    'out/keep.txt': 'keep\n',
+  });
+  ctx.repo.git('add', '.gitignore');
+  ctx.repo.git('commit', '-q', '-m', 'ignore outputs');
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-copy-')));
+  const copy = made(
+    await ctx.runner.probeCopy(
+      ctx.repo.dir,
+      sha,
+      dir,
+      ['.artifacts/junit/report.xml'],
+      ['out/e2e'],
+    ),
+  );
+  const real = (m: string) => {
+    const st = lstatSync(join(copy.cwd, m));
+    assert.ok(!st.isSymbolicLink(), `${m} — не ссылка на кандидата`);
+    return st;
+  };
+  for (const m of [
+    '.artifacts',
+    '.artifacts/junit',
+    '.artifacts/acceptance',
+    '.artifacts/browser',
+    'out/e2e',
+  ])
+    assert.ok(real(m).isDirectory(), m);
+  for (const m of ['.artifacts/acceptance', '.artifacts/browser', 'out/e2e'])
+    assert.deepEqual(readdirSync(join(copy.cwd, m)), [], `${m} — пустой`);
+  assert.ok(real('.artifacts/top.json').isFile(), 'файл — копия');
+  assert.ok(lstatSync(join(copy.cwd, 'out/keep.txt')).isSymbolicLink(), 'вне выходов — как раньше');
+  assert.equal(ctx.repo.git('-C', copy.cwd, 'status', '--porcelain', '--untracked-files=all'), '');
+  const script = [
+    "const fs = require('fs');",
+    "fs.mkdirSync('.artifacts/acceptance/a2', { recursive: true });",
+    "fs.writeFileSync('.artifacts/acceptance/a2/state.json', 'probe');",
+    "fs.mkdirSync('.artifacts/browser/site', { recursive: true });",
+    "fs.writeFileSync('.artifacts/browser/site/.last-run.json', 'probe');",
+    "fs.writeFileSync('.artifacts/top.json', 'probe');",
+    "fs.writeFileSync('out/e2e/trace.txt', 'probe');",
+  ].join('\n');
+  const r = await new ReviewProbes(lightSpec(copy.cwd, ctx.repo.dir, dir, [])).run({
+    argv: [process.execPath, '-e', script],
+  });
+  assert.equal(r.status, 'passed', `${r.note}\n${r.stdout}\n${r.stderr}`);
+  for (const [m, text] of [
+    ['.artifacts/browser/site/.last-run.json', '{"status":"passed"}\n'],
+    ['.artifacts/top.json', '{"top":true}\n'],
+    ['out/e2e/trace.txt', 'candidate trace\n'],
+  ] as const)
+    assert.equal(await readFile(join(ctx.repo.dir, m), 'utf8'), text, `${m} кандидата не тронут`);
+  assert.ok(!existsSync(join(ctx.repo.dir, '.artifacts/acceptance/a2')));
+  await copy.dispose();
+  ctx.store.close();
+});
+
+// Ревью alpha.78 L1, L2, L3: копия рабочих каталогов ограничена на вызов (диск
+// мал), не перенесённое записано; копия файла не идёт по ссылке.
+test('ревью alpha.78 L1–L3: предел копии рабочих каталогов, не перенесённое — в probe-copy.json; копия без перехода по ссылке', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  const files: Record<string, string> = { '.gitignore': '.artifacts/\n' };
+  for (let i = 0; i < 2001; i++) files[`.artifacts/many-${String(i).padStart(4, '0')}.txt`] = 'x';
+  files['.artifacts/sub/inner.txt'] = 'inner';
+  write(ctx.repo.dir, files);
+  writeFileSync(join(ctx.repo.dir, '.artifacts/big.bin'), Buffer.alloc(1024 * 1024 + 1));
+  symlinkSync('/etc/hosts', join(ctx.repo.dir, '.artifacts/link'));
+  ctx.repo.git('add', '.gitignore');
+  ctx.repo.git('commit', '-q', '-m', 'ignore');
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-copy-')));
+  const copy = made(await ctx.runner.probeCopy(ctx.repo.dir, sha, dir));
+  const copied = readdirSync(join(copy.cwd, '.artifacts')).filter((f) => f.startsWith('many-'));
+  assert.equal(copied.length, 2000, 'не больше 2000 файлов');
+  assert.ok(!existsSync(join(copy.cwd, '.artifacts/big.bin')));
+  assert.ok(!existsSync(join(copy.cwd, '.artifacts/link')));
+  const saved = JSON.parse(await readFile(join(dir, 'probe-copy.json'), 'utf8')) as {
+    dropped: { count: number; bytes: number; entries: { path: string; reason: string }[] };
+  };
+  assert.equal(saved.dropped.count, 4, JSON.stringify(saved.dropped));
+  const reasons = Object.fromEntries(saved.dropped.entries.map((e) => [e.path, e.reason]));
+  assert.equal(reasons['.artifacts/big.bin'], 'too-large');
+  assert.equal(reasons['.artifacts/link'], 'symlink');
+  assert.equal(reasons['.artifacts/sub'], 'emptied-dir');
+  assert.ok(Object.values(reasons).includes('budget'));
+  assert.deepEqual(copy.dropped?.count, 4);
+  await copy.dispose();
+  // Подмена файла ссылкой после lstat: копия не идёт по ссылке.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'harness-nofollow-')));
+  writeFileSync(join(root, 'a.txt'), 'file');
+  const seen = lstatSync(join(root, 'a.txt'));
+  rmSync(join(root, 'a.txt'));
+  symlinkSync('/etc/hosts', join(root, 'a.txt'));
+  assert.equal(await copyNoFollow(join(root, 'a.txt'), join(root, 'out.txt'), seen), false);
+  assert.ok(!existsSync(join(root, 'out.txt')));
+  ctx.store.close();
+});
+
 // Ревью alpha.77 H1: writer тонкого режима уже прогнал gates, и `reports/`
 // кандидата существует (игнорируемый). Ссылка на него в копии уводила отчёт
 // gate копии в кандидата: EPERM под write guard (пилот) или перезапись.
@@ -205,6 +349,63 @@ const lightSpec = (
   log: join(dir, 'probes.jsonl'),
   writable: true,
   gates,
+});
+
+// P13-1: в пилоте 13a 6 из 14 ревью не смогли запустить `pnpm run`: каталог
+// состояния задач pnpm (`node_modules/.pnpm-task-run-state-v1`, его оставил
+// writer) в копии был ссылкой на кандидата, и pnpm отказывался от него.
+test('P13-1: каталоги состояния инструментов в node_modules (pnpm task-run-state, .cache) — в копии свои пустые каталоги; запись не уходит в кандидата', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  write(ctx.repo.dir, {
+    '.gitignore': 'node_modules/\npackages/a/node_modules/\n',
+    'node_modules/dep/index.js': 'module.exports = 1;\n',
+    'node_modules/.pnpm-task-run-state-v1/state.json': '{"writer":true}\n',
+    'node_modules/.cache/tool/x.json': '{}\n',
+    'packages/a/package.json': '{}\n',
+    'packages/a/node_modules/.pnpm-task-run-state-v1/state.json': '{}\n',
+  });
+  ctx.repo.git('add', '-A');
+  ctx.repo.git('commit', '-q', '-m', 'workspace');
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-copy-')));
+  const copy = made(await ctx.runner.probeCopy(ctx.repo.dir, sha, dir));
+  for (const m of [
+    'node_modules/.pnpm-task-run-state-v1',
+    'node_modules/.cache',
+    'packages/a/node_modules/.pnpm-task-run-state-v1',
+  ]) {
+    const st = lstatSync(join(copy.cwd, m));
+    assert.ok(st.isDirectory() && !st.isSymbolicLink(), `${m} — настоящий каталог, не ссылка`);
+    assert.deepEqual(readdirSync(join(copy.cwd, m)), [], `${m} — пустой`);
+  }
+  assert.ok(lstatSync(join(copy.cwd, 'node_modules/dep')).isSymbolicLink());
+  assert.equal(ctx.repo.git('-C', copy.cwd, 'status', '--porcelain', '--untracked-files=all'), '');
+  // Проверка pnpm (`ERR_PNPM_UNSAFE_TASK_RUN_STATE_PATH`): каталог состояния —
+  // не ссылка и каталог; затем pnpm пишет в него своё состояние.
+  const script = [
+    "const fs = require('fs');",
+    "const d = 'node_modules/.pnpm-task-run-state-v1';",
+    'const st = fs.lstatSync(d);',
+    "if (st.isSymbolicLink() || !st.isDirectory()) { console.error('[ERR_PNPM_UNSAFE_TASK_RUN_STATE_PATH] Refusing'); process.exit(1); }",
+    "fs.writeFileSync(d + '/state.json', '{\"probe\":true}');",
+    "fs.mkdirSync('node_modules/.cache/tool', { recursive: true });",
+    "fs.writeFileSync('node_modules/.cache/tool/x.json', 'probe');",
+  ].join('\n');
+  const r = await new ReviewProbes(lightSpec(copy.cwd, ctx.repo.dir, dir, [])).run({
+    argv: [process.execPath, '-e', script],
+  });
+  assert.equal(r.status, 'passed', `${r.note}\n${r.stdout}\n${r.stderr}`);
+  assert.equal(
+    await readFile(join(ctx.repo.dir, 'node_modules/.pnpm-task-run-state-v1/state.json'), 'utf8'),
+    '{"writer":true}\n',
+    'состояние writer в кандидате не тронуто',
+  );
+  assert.equal(
+    await readFile(join(ctx.repo.dir, 'node_modules/.cache/tool/x.json'), 'utf8'),
+    '{}\n',
+  );
+  await copy.dispose();
+  ctx.store.close();
 });
 
 test('ревью alpha.77 H1: существующий игнорируемый reports/ кандидата — в копии настоящий каталог; отчёт gate пишется в копию, кандидат не тронут', async () => {

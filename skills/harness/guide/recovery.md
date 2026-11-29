@@ -117,8 +117,16 @@ yours too. Examples: a Docker pull EOF, a registry timeout, the uncounted
 failure limit («исчерпан предел незасчитанных отказов»). Fix the
 environment and prove it with `$H smoke --writer-probe` (or
 `lifecyclePreflight`). Then diagnose `--cause environment --evidence "<what
-passed after the failure>"` and reset with `--by lead --diagnosis <D…>`. Do
-not ask the owner. It counts against `recovery.leadResets` like any lead
+passed after the failure>"` and reset with `--by lead --diagnosis <D…>`
+(the ID comes from the `diagnose` answer: never pass an ID you did not
+create). The same holds for expired leases (`lease-expired`: the machine
+slept or the controller stopped), thin-mode `gate-environment` stops and
+provider-cut answers (`provider-incomplete`), and also when an older
+diagnosis of a counted failure exists: these failures need their own new
+`environment` diagnosis (alpha.78). Do not ask the owner — unless an
+unresolved `contradiction` (or `split`) diagnosis is open on the work: it
+stays the human's decision (or a replan), and harness refuses a new
+diagnosis and your reset until then. It counts against `recovery.leadResets` like any lead
 reset. A gate that is held for its own definition (`ps`, a signal, a browser
 in the OS sandbox, `gate-definition`) is not this case: fix the gate.
 

@@ -27,6 +27,7 @@ import {
   uncountedStop,
   type AttemptState,
   type RuntimeRequest,
+  regressionAfterReview,
 } from '../contracts/index.ts';
 import { gateFeedback } from '../engine/gate-feedback.ts';
 import { countedFailure } from '../projections/lead-recovery.ts';
@@ -262,12 +263,20 @@ export function regressionDelta(
   return { regressed, ...(counted !== previous ? { regressedEarlier: true } : {}) };
 }
 
-/** Регрессионные gates попытки, чья последняя запись — провал. */
+/**
+ * Регрессионные gates попытки, чья последняя запись — провал ПОСЛЕ
+ * одобренного ревью (ревью alpha.78 M1): регрессионный gate, который
+ * профиль ставит раньше своего, исполняется до ревью, и его провал —
+ * обычный провал gate, а не «ревью одобрило, но…».
+ */
 function failedRegression(a: AttemptState): string[] {
   const regression = new Set(a.regressionGates ?? []);
+  const approved = a.evidence.findIndex((e) => e.kind === 'review' && e.passed);
+  if (approved < 0) return [];
   const last = new Map<string, boolean>();
-  for (const e of a.evidence)
-    if (e.kind === 'test' && !e.consumer && regression.has(e.gate)) last.set(e.gate, e.passed);
+  for (const [i, e] of a.evidence.entries())
+    if (i > approved && e.kind === 'test' && !e.consumer && regression.has(e.gate))
+      last.set(e.gate, e.passed);
   return [...last].filter(([, passed]) => !passed).map(([gate]) => gate);
 }
 
@@ -428,9 +437,20 @@ async function verify(
         : [];
       const run = (gate: Gates[number]) =>
         thinGate(kit, { attempt: at, cwd, sha, gate, artifacts, signal, execution });
+      // Порядок профиля сохраняется (P13b-5): регрессионный gate, который
+      // профиль ставит раньше своего, исполняется до ревью на своём месте.
+      // Иначе он шёл после своих и мог отменить их результат (генерация SDK
+      // удаляла собранный своим gate `dist`, и сборка после одобренного ревью
+      // падала). После ревью — только регрессионные gates за последним своим.
+      const late = new Set(
+        regressionAfterReview(
+          applicable.map((g) => g.id),
+          [...regression],
+        ),
+      );
       await kit.verifyGenerated(
         at,
-        applicable.filter((g) => !regression.has(g.id)),
+        applicable.filter((g) => !late.has(g.id)),
         gates,
         generators,
         cwd,
@@ -446,7 +466,7 @@ async function verify(
       // Регрессионные gates (alpha.76, R3) — после одобренного ревью, в том же
       // дереве и окружении, до CAS. Провал — обычный провал gate: writer
       // получает хвост, следующая сдача — свои gates и новое ревью.
-      const after = applicable.filter((g) => regression.has(g.id));
+      const after = applicable.filter((g) => late.has(g.id));
       if (after.length) h.rearm();
       for (const gate of after) await run(gate);
     },

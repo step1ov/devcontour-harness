@@ -44,11 +44,12 @@ export class ActivityScope {
     this.moved();
     return tracked;
   }
-  output(tracked: TrackedCommand, text: string) {
+  /** Вывод команды — в хвост; движение — только когда `moves` (stderr агента — нет). */
+  output(tracked: TrackedCommand, text: string, moves = true) {
     if (!text) return;
     tracked.outputBytes += Buffer.byteLength(text);
     tracked.tail = (tracked.tail + text).slice(-TAIL);
-    this.moved();
+    if (moves) this.moved();
   }
   end(tracked: TrackedCommand) {
     if (this.running.delete(tracked)) this.moved();

@@ -8,7 +8,7 @@
  * останавливает его пережившие процессы.
  */
 import './temp-scope.ts';
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -32,11 +32,16 @@ import {
   probeLedger,
   probeRecords,
   recoverProbeLog,
+  resetProbeReap,
   type ProbeSpec,
 } from '../src/agents/review-probe.ts';
 import { bin, implement } from './runner-fixture.ts';
 import { fixtureCalls, verdict } from './review-fixture.ts';
 import { saveEvidence } from './probe-fixture.ts';
+
+// Отказ перечня процессов помнится процессом минуту (ревью alpha.78):
+// настоящий таймаут ps одного теста не переносится в другие.
+beforeEach(() => resetProbeReap());
 
 const alive = (pid: number) => {
   try {
@@ -437,3 +442,127 @@ for (const c of restartCases)
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+// Ревью alpha.78 M4: перечень процессов не получен при восстановлении журнала
+// проверок — запуск не списывается (иначе его процессы больше не искали бы),
+// отметка — своя на каждый запуск; следующее восстановление ищет снова.
+test('alpha.78 M4: отказ перечня при восстановлении — reap-failed вместо abandoned на каждый запуск; повтор восстановления списывает', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-probe-reap-'));
+  const log = join(dir, 'probes.jsonl');
+  const at = new Date().toISOString();
+  writeFileSync(
+    log,
+    ['r1', 'r2']
+      .map((runId) => JSON.stringify({ type: 'start', runId, reservedMs: 1000, startedAt: at }))
+      .join('\n') + '\n',
+  );
+  let calls = 0;
+  const failing = () => {
+    calls++;
+    return Promise.reject(new Error('перечень процессов не получен: ps не ответил за 20 с'));
+  };
+  const first = await recoverProbeLog(log, failing, {});
+  assert.equal(calls, 1, 'перечень один на машину: после отказа прочие запуски не перебираются');
+  assert.deepEqual(
+    first.reapFailed.map((r) => r.runId),
+    ['r1', 'r2'],
+  );
+  const lines = readFileSync(log, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l) as { type: string; runId: string; inventory?: string });
+  assert.ok(!lines.some((l) => l.type === 'abandoned'), 'не списано');
+  assert.equal(lines.filter((l) => l.type === 'reap-failed').length, 2);
+  const ledger = await probeLedger(log);
+  assert.deepEqual(
+    ledger.unfinished.map((u) => u.runId),
+    ['r1', 'r2'],
+    'запуски остаются незавершёнными',
+  );
+  assert.equal(ledger.spentMs, 2000, 'резерв засчитан');
+  const second = await recoverProbeLog(log, () => Promise.resolve([]), {});
+  assert.deepEqual(second.reapFailed, []);
+  const after = readFileSync(log, 'utf8');
+  assert.equal((after.match(/"type":"abandoned"/g) ?? []).length, 2);
+  assert.doesNotMatch(
+    after
+      .split('\n')
+      .filter((l) => l.includes('abandoned'))
+      .join('\n'),
+    /inventory/,
+    'причина прошлого отказа не переносится в списание',
+  );
+});
+
+// Ревью alpha.78 R4, M2: отказ перечня — один на восстановление (не на
+// журнал); запуск списывается, только когда досмотр не удался у трёх разных
+// controller — вызовы reviewer одного controller не копят отметок.
+test('alpha.78 R4/M2: отказ перечня общий для журналов; повторные вызовы одного controller — одна отметка; три разных controller — списан', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-probe-reap-'));
+  const logs = ['a', 'b'].map((n) => join(dir, `${n}.jsonl`));
+  const at = new Date().toISOString();
+  for (const log of logs)
+    writeFileSync(
+      log,
+      JSON.stringify({
+        type: 'start',
+        runId: 'r-' + log.slice(-7, -6),
+        reservedMs: 500,
+        startedAt: at,
+      }) + '\n',
+    );
+  let calls = 0;
+  const failing = () => {
+    calls++;
+    return Promise.reject(new Error('перечень процессов не получен'));
+  };
+  const recover = async (host: string, shared: { down?: string; at?: number }) => {
+    const out = [];
+    for (const log of logs) out.push(await recoverProbeLog(log, failing, shared, host));
+    return out;
+  };
+  // Один controller, пять вызовов reviewer (каждый — своё восстановление).
+  for (let i = 0; i < 5; i++) await recover('host-1', {});
+  assert.equal(calls, 5, 'перечень запрошен раз на восстановление, а не на журнал');
+  for (const log of logs) {
+    const text = readFileSync(log, 'utf8');
+    assert.equal((text.match(/"type":"reap-failed"/g) ?? []).length, 1, 'одна отметка');
+    assert.doesNotMatch(text, /"type":"abandoned"/, 'один controller не списывает');
+  }
+  // Отказ помнится процессом: тот же объект состояния — без нового перечня.
+  const shared = {};
+  await recover('host-1', shared);
+  await recover('host-1', shared);
+  assert.equal(calls, 6);
+  // Окно памяти отказа прошло — перечень запрашивается снова.
+  await recover('host-1', { down: 'старый отказ', at: Date.now() - 61_000 });
+  assert.equal(calls, 7, 'после окна — новый перечень');
+  // Второй и третий controller: всего их PROBE_REAP_TRIES.
+  await recover('host-2', {});
+  const last = await recover('host-3', {});
+  for (const r of last) assert.equal(r.reapFailed[0]!.abandoned, true);
+  for (const log of logs) {
+    assert.match(readFileSync(log, 'utf8'), /"type":"abandoned".*возможно, ещё живы/);
+    assert.deepEqual((await probeLedger(log)).unfinished, [], 'списан — больше не ищется');
+  }
+});
+
+// Ревью alpha.78: отметки прежнего формата (без хоста) — один общий controller,
+// а не по controller на строку.
+test('alpha.78: отметки reap-failed без хоста считаются одним controller', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-probe-reap-'));
+  const log = join(dir, 'probes.jsonl');
+  const at = new Date().toISOString();
+  writeFileSync(
+    log,
+    [
+      { type: 'start', runId: 'r1', reservedMs: 100, startedAt: at },
+      { type: 'reap-failed', runId: 'r1', at, inventory: 'x' },
+      { type: 'reap-failed', runId: 'r1', at, inventory: 'x' },
+      { type: 'reap-failed', runId: 'r1', at, inventory: 'x' },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+  );
+  assert.deepEqual((await probeLedger(log)).unfinished[0]!.reapHosts, ['legacy']);
+});

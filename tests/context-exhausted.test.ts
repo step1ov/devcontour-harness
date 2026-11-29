@@ -19,7 +19,7 @@ import { usageStream } from '../src/agents/usage.ts';
 import type { EventType, RunEvent, RuntimeRequest } from '../src/contracts/index.ts';
 import { repairPolicy, repairRepeats } from '../src/contracts/repair-policy.ts';
 import { explainStop } from '../src/projections/stop.ts';
-import { classifyFailure } from '../src/engine/classify.ts';
+import { classifyFailure, environmentCauseOf } from '../src/engine/classify.ts';
 import { repairDecision } from '../src/engine/repair.ts';
 import { approve, implement, runAll, setup } from './runner-fixture.ts';
 import { stopInputsOf } from '../src/explain/state.ts';
@@ -394,4 +394,17 @@ test('Диагноз blocking-limit без повтора и после повт
   });
   assert.equal(repeated.retryPlanned, false);
   assert.match(repeated.message, /не хватило и на повторе/);
+});
+
+// P13-3: оборванный ответ и поток провайдера — отказ окружения, не `unknown`.
+test('P13-3: max_output_tokens, stream disconnected, model at capacity — environment; max_output_tokens — причина provider-incomplete', () => {
+  for (const [reason, cause] of [
+    ['код 1: Incomplete response returned, reason: max_output_tokens', 'provider-incomplete'],
+    ['код 1: stream disconnected before completion: error sending request', 'transport'],
+    ['код 1: Selected model is at capacity. Please try a different model.', 'transport'],
+  ] as const) {
+    const message = 'codex: runtime завершился отказом: ' + reason;
+    assert.equal(classifyFailure(undefined, message), 'environment', reason);
+    assert.equal(environmentCauseOf(undefined, message, 'environment'), cause, reason);
+  }
 });

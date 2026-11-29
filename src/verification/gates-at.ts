@@ -573,7 +573,10 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
       if (down.present)
         warnings.push(
           down.ok
-            ? `снят стек docker compose ${compose.project}, который gates прогона оставили поднятым`
+            ? `снят стек docker compose ${compose.project}, который gates прогона оставили поднятым` +
+                ('leftovers' in down && down.leftovers
+                  ? ` (с ним — контейнеров вне compose: ${down.leftovers.containers}, сетей: ${down.leftovers.networks})`
+                  : '')
             : `стек docker compose ${compose.project}, оставленный gates прогона, не снят: ${(down.error ?? '').slice(0, 300)}`,
         );
     }

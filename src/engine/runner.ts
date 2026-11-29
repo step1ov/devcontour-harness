@@ -3,11 +3,19 @@ import { silentGateOnSha } from '../verification/gates-at.ts';
 import { controllerTemp } from '../environment/controller-temp.ts';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  realpathSync,
+  writeFileSync,
+  type Stats,
+} from 'node:fs';
 import { toolchainBaseline } from '../environment/toolchain-pin.ts';
 import {
   lstat,
   mkdir,
+  open,
   mkdtemp,
   readFile,
   readdir,
@@ -85,9 +93,10 @@ import {
   WRITER_TRIAGE_TEXT,
   researchText,
   type RuntimeRequest,
+  regressionAfterReview,
 } from '../contracts/index.ts';
 import { changedFacts, resolvedHostFiles } from './infra-guard.ts';
-import { git, hostGitArgs } from '../environment/process.ts';
+import { git, hostGitArgs, reapFrozenGroups } from '../environment/process.ts';
 import { codeReviewDiff } from './review-diff.ts';
 import { worktreeKey } from '../environment/git-trust.ts';
 import {
@@ -396,6 +405,59 @@ const listed = (dirs: readonly string[]) =>
 const artifactOnly = (patch: string) =>
   `изменения попытки сохранены только файлом ${patch} (автоматически не применяются: потомки могли ещё писать в дерево)`;
 
+/**
+ * Элемент `node_modules`, в который инструменты пишут состояние (P13-1):
+ * каталог состояния задач pnpm и кэши сборщиков. В копии проверок reviewer —
+ * свой пустой каталог, не ссылка на кандидата.
+ */
+/** Почему элемент рабочего каталога не перенесён в копию проверок. */
+type ProbeCopyDropReason =
+  'emptied-dir' | 'symlink' | 'special' | 'too-large' | 'budget' | 'changed';
+/** Не перенесённое в рабочие каталоги копии: сколько, байт и первые 50 путей. */
+interface ProbeCopyDropped {
+  count: number;
+  bytes: number;
+  entries: { path: string; reason: ProbeCopyDropReason }[];
+}
+/** Предел копии рабочих каталогов на вызов ревью (ревью alpha.78 L1). */
+const SCRATCH_TOTAL_BYTES = 64 * 1024 * 1024;
+const SCRATCH_TOTAL_FILES = 2000;
+
+/**
+ * Копия файла без перехода по ссылке (ревью alpha.78 L2): источник открыт с
+ * O_NOFOLLOW и сверен fstat с прежним lstat (тот же inode, обычный файл);
+ * подменённый между lstat и открытием — не копируется (false).
+ */
+export async function copyNoFollow(from: string, to: string, seen: Stats): Promise<boolean> {
+  const source = await open(from, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch(
+    () => undefined,
+  );
+  if (!source) return false;
+  try {
+    const st = await source.stat();
+    if (!st.isFile() || st.ino !== seen.ino || st.dev !== seen.dev) return false;
+    const target = await open(to, 'wx', 0o600);
+    try {
+      await target.writeFile(await source.readFile());
+    } finally {
+      await target.close();
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await source.close();
+  }
+}
+
+/** Каталог выходов проекта, рабочий в копии проверок reviewer (P13b-4). */
+const SCRATCH_DIR = '.artifacts';
+/** Файлы рабочего каталога выходов больше этого в копию не переносятся. */
+const SCRATCH_FILE_LIMIT = 1024 * 1024;
+
+export const toolStateEntry = (entry: string) =>
+  /^\.pnpm-task-run-state/.test(entry) || ['.cache', '.vite', '.vite-temp'].includes(entry);
+
 export class Runner {
   /** Предел git update-ref приёмки внутри транзакции; конечный и короче lease. */
   static refTimeoutMs = 15000;
@@ -626,6 +688,9 @@ export class Runner {
     this.sweep.start();
     // Брошенные копии проверок прежнего controller (ревью A1 L4).
     void this.sweepProbeCopies();
+    // Группы, оставшиеся замороженными после гибели прежнего controller
+    // посреди остановки (ревью alpha.78 M2).
+    void reapFrozenGroups().catch(() => undefined);
   }
   private stopLead() {
     if (this.leaseTimer) clearInterval(this.leaseTimer);
@@ -813,13 +878,18 @@ export class Runner {
     }
   }
 
-  /** Вести очередь, пока есть работа, которую можно выдать или довести. */
+  /**
+   * Вести очередь, пока есть работа, которую можно выдать или довести.
+   * Освободившийся слот занимается сразу (P13-4, alpha.78): новый шаг — когда
+   * закончилась любая попытка, а не все; прежде свободная работа ждала самой
+   * долгой из идущих.
+   */
   async drain() {
     try {
       while (true) {
         await this.tick();
         if (!this.jobs.size) break;
-        await Promise.all([...this.jobs.values()].map((j) => j.promise));
+        await Promise.race([...this.jobs.values()].map((j) => j.promise));
       }
     } finally {
       this.stopLead();
@@ -3969,7 +4039,8 @@ export class Runner {
    * detached на `sha` и сверенный (HEAD — `sha`, чистое дерево). Каждый
    * игнорируемый элемент проверяемого дерева (`node_modules`, `.env`,
    * `vendor/`, `dist/` …) — ссылка на него (`node_modules` — настоящий
-   * каталог со ссылками на каждый элемент, alpha.77; каталог на пути отчёта
+   * каталог со ссылками на каждый элемент, alpha.77, кроме каталогов
+   * состояния инструментов — свои пустые, alpha.78; каталог на пути отчёта
    * gate — тоже настоящий, без прежнего отчёта), и ссылка записана в
    * `.git/info/exclude` копии: `git status` копии чист, как у кандидата.
    * Подмодули копия не повторяет — тогда копии нет, проверки идут в
@@ -3987,7 +4058,17 @@ export class Runner {
      * кандидата, а настоящий каталог копии (ревью alpha.77 H1).
      */
     reports: string[] = [],
-  ): Promise<{ cwd: string; links: string[]; dispose: () => Promise<void> } | { skipped: string }> {
+    /**
+     * Объявленные выходы gates (`artifacts`, `ui.artifacts`, каталоги
+     * браузерных отчётов): игнорируемый элемент на этом пути или под ним — и
+     * `.artifacts/` — рабочий каталог копии (P13b-4): каталоги в нём пустые
+     * настоящие, файлы до 1 МБ — копии, ссылок на кандидата нет.
+     */
+    outputs: string[] = [],
+  ): Promise<
+    | { cwd: string; links: string[]; dropped?: ProbeCopyDropped; dispose: () => Promise<void> }
+    | { skipped: string }
+  > {
     let tree: string | undefined;
     const dispose = async () => {
       // Каталог создан этим вызовом (mkdtemp под временным каталогом controller).
@@ -4038,20 +4119,89 @@ export class Runner {
         .map((r) => relative(cwd, resolve(cwd, r)))
         .filter((r) => r && !r.startsWith('..') && !isAbsolute(r))
         .map((r) => r.split(sep).join('/'));
-      const holds = (m: string) => reportPaths.some((r) => r === m || r.startsWith(m + '/'));
+      const normal = (r: string) => relative(cwd, resolve(cwd, r)).split(sep).join('/');
+      const scratchPaths = [
+        SCRATCH_DIR,
+        ...outputs.map(normal).filter((r) => r && !r.startsWith('..') && !isAbsolute(r)),
+      ];
+      // Рабочий каталог выходов (P13b-4): в пилоте 13b 9 из 10 ревью получали
+      // EPERM, когда проба писала в `.artifacts/acceptance/…` или
+      // `.last-run.json` Playwright — через ссылку на кандидата.
+      const underScratch = (m: string) =>
+        scratchPaths.some((p) => m === p || m.startsWith(p + '/'));
+      const holds = (m: string) =>
+        reportPaths.some((r) => r === m || r.startsWith(m + '/')) ||
+        scratchPaths.some((p) => p.startsWith(m + '/'));
+      /** Элемент рабочего каталога: каталог — пустой свой, файл — копия, ссылка — нет. */
+      // Предел копии рабочих каталогов на вызов (ревью alpha.78 L1): диск
+      // машины мал; не перенесённое записано в probe-copy.json и review.json.
+      const budget = { files: 0, bytes: 0 };
+      const dropped: ProbeCopyDropped = { count: 0, bytes: 0, entries: [] };
+      const drop = (path: string, reason: ProbeCopyDropReason, bytes = 0) => {
+        dropped.count++;
+        dropped.bytes += bytes;
+        if (dropped.entries.length < 50) dropped.entries.push({ path, reason });
+      };
+      const scratch = async (m: string) => {
+        const st = await lstat(join(cwd, m)).catch(() => undefined);
+        if (!st) return;
+        if (st.isDirectory()) {
+          await mkdir(join(checkout, m));
+          if ((await readdir(join(cwd, m)).catch(() => [])).length) drop(m, 'emptied-dir');
+        } else if (st.isSymbolicLink()) drop(m, 'symlink');
+        else if (!st.isFile()) drop(m, 'special');
+        else if (st.size > SCRATCH_FILE_LIMIT) drop(m, 'too-large', st.size);
+        else if (
+          budget.files >= SCRATCH_TOTAL_FILES ||
+          budget.bytes + st.size > SCRATCH_TOTAL_BYTES
+        )
+          drop(m, 'budget', st.size);
+        else if (await copyNoFollow(join(cwd, m), join(checkout, m), st)) {
+          budget.files++;
+          budget.bytes += st.size;
+        } else drop(m, 'changed', st.size);
+      };
       const place = async (m: string): Promise<boolean> => {
         if (reportPaths.includes(m)) return false;
         const st = await lstat(join(cwd, m)).catch(() => undefined);
         if (!st) return false;
+        if (!st.isDirectory() && underScratch(m)) {
+          await scratch(m);
+          return existsSync(join(checkout, m));
+        }
+        if (st.isDirectory() && underScratch(m) && !holds(m)) {
+          await mkdir(join(checkout, m));
+          for (const entry of await readdir(join(cwd, m))) {
+            const child = m + '/' + entry;
+            if (!reportPaths.includes(child)) await scratch(child);
+          }
+          return true;
+        }
         // `node_modules` — настоящий каталог со ссылками на каждый элемент
         // (P11-4): pnpm отказывается работать, когда сам `node_modules` —
         // symlink (ERR_PNPM_UNSAFE_TASK_RUN_STATE_PATH), а свои файлы
         // состояния проверки пишет в копию, не в кандидата.
-        if (st.isDirectory() && (holds(m) || basename(m) === 'node_modules')) {
+        if (st.isDirectory() && (holds(m) || underScratch(m) || basename(m) === 'node_modules')) {
           await mkdir(join(checkout, m));
+          const modules = basename(m) === 'node_modules';
           for (const entry of await readdir(join(cwd, m))) {
             const child = m + '/' + entry;
+            // Каталоги состояния инструментов внутри `node_modules` (P13-1):
+            // pnpm 11 пишет `.pnpm-task-run-state-v1` и отказывается от
+            // ссылки на него (ERR_PNPM_UNSAFE_TASK_RUN_STATE_PATH); кэши
+            // сборщиков (`.cache`, `.vite`) запись увела бы в кандидата. В
+            // копии — свой пустой каталог.
+            if (modules && toolStateEntry(entry)) {
+              // Ссылка кандидата (на каталог или в никуда) — тоже свой пустой
+              // каталог (ревью alpha.78 L2): pnpm отказался бы и от неё.
+              const st = await lstat(join(cwd, child)).catch(() => undefined);
+              if (st?.isDirectory() || st?.isSymbolicLink()) {
+                await mkdir(join(checkout, child));
+                continue;
+              }
+            }
             if (holds(child)) await place(child);
+            else if (underScratch(child)) await scratch(child);
             else await link(join(cwd, child), join(checkout, child));
           }
           return true;
@@ -4075,9 +4225,13 @@ export class Runner {
         throw new Error('ссылки на игнорируемые файлы видны git status копии');
       await writeFile(
         join(dir, 'probe-copy.json'),
-        JSON.stringify({ sha, cwd: checkout, links: linked }, null, 2),
+        JSON.stringify(
+          { sha, cwd: checkout, links: linked, ...(dropped.count ? { dropped } : {}) },
+          null,
+          2,
+        ),
       ).catch(() => undefined);
-      return { cwd: checkout, links: linked, dispose };
+      return { cwd: checkout, links: linked, ...(dropped.count ? { dropped } : {}), dispose };
     } catch (error) {
       return skipped('copy-failed: ' + ((error as Error)?.message ?? String(error)).slice(0, 500));
     }
@@ -4291,7 +4445,19 @@ export class Runner {
           .filter((name) => name.startsWith('call-'))
           .map((name) => join(dir, name, 'probes.jsonl')),
       ];
-      for (const log of logs) spent += (await recoverProbeLog(log)).spentMs;
+      for (const log of logs) {
+        // Отказ перечня помнится процессом (ревью alpha.78 M2): каждый вызов
+        // reviewer не платит за него снова и не плодит отметок.
+        const recovered = await recoverProbeLog(log);
+        spent += recovered.spentMs;
+        // Процессы брошенной проверки не пересчитаны (ревью alpha.78 M4):
+        // предупреждение хоста; следующее восстановление ищет их снова.
+        if (recovered.reapFailed.length)
+          process.emitWarning(
+            `проверки reviewer ${recovered.reapFailed.map((r) => r.runId).join(', ')}: процессы брошенного запуска не пересчитаны (${recovered.reapFailed[0]!.inventory}); ${recovered.reapFailed.some((r) => r.abandoned) ? 'часть запусков списана — их процессы, возможно, ещё живы' : 'повтор при следующем восстановлении'}`,
+            { code: 'HARNESS_PROBE_REAP' },
+          );
+      }
     }
     return spent;
   }
@@ -4563,7 +4729,16 @@ export class Runner {
       ...this.notes(attempt, true, sha),
       ...(await this.hostNotes(work, attempt, true)),
       ...(unchanged ? [ALREADY_SATISFIED_REVIEW_NOTE] : []),
-      ...(after.length ? [regressionReviewText(after)] : []),
+      // Только регрессионные gates за последним своим идут после одобрения
+      // (ревью alpha.78 M1); прочие harness исполняет до ревью.
+      ...((late) => (late.length ? [regressionReviewText(late)] : []))(
+        regressionAfterReview(
+          ordered(repo.gates, attempt.requiredGates ?? repo.gates.map((g) => g.id)).map(
+            (g) => g.id,
+          ),
+          after,
+        ),
+      ),
       // Новые файлы, убранные из кандидата как выходы gates исполнителя (P11-5).
       ...((dropped) => (dropped.length ? [droppedOutputsReviewText(dropped)] : []))(
         await droppedGateOutputs(artifacts),
@@ -4642,12 +4817,17 @@ export class Runner {
               sha,
               callDir,
               gates.flatMap((g) => (g.report ? [g.report.path] : [])),
+              gateOutputPaths(gates).paths,
             )
           : undefined;
       const copy = made && 'cwd' in made ? made : undefined;
       const probeCopyNote = made
         ? 'cwd' in made
-          ? { status: 'copy' as const, links: made.links.slice(0, 50) }
+          ? {
+              status: 'copy' as const,
+              links: made.links.slice(0, 50),
+              ...(made.dropped ? { dropped: made.dropped } : {}),
+            }
           : { status: 'read-only' as const, reason: made.skipped }
         : undefined;
       let probe: Awaited<ReturnType<Runner['reviewProbe']>>;

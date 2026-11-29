@@ -67,7 +67,11 @@ without an open session your `run` and `input-resolve` are not written to
 your log and do not count as a decision (the run's own start and end
 records are not your decisions; `run --detach` is). Start `harness run` only detached
 (`$H run --detach --log <file> …`, above) so it outlives your turn and is
-not stopped with your session; start `review-release` only detached too
+not stopped with your session, and never with `--once`: one queue step runs
+without the graph job, so a failed work gets no automatic retry and the
+queue waits for your next session (under `HARNESS_LEAD_DRIVE=1` in agent
+mode harness refuses it with `INVALID_INPUT`); a plain run works until idle,
+retries failures within budget by itself, and its end wakes you; start `review-release` only detached too
 (`$H review-release --detach --log <file> …`): the driver stops your
 session's whole process group, `nohup` and `&` included, and it waits for
 the detached review by its marker. Then end your turn with a

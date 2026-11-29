@@ -67,7 +67,7 @@ interface Project {
   harnessAsync(...args: string[]): Promise<{ status: number | null; json: any; stderr: string }>;
   installed(name: string): string | undefined;
   manifest(): any;
-  engine(): { engine: Engine; close(): void };
+  engine(now?: () => number): { engine: Engine; close(): void };
 }
 
 function project(
@@ -106,10 +106,10 @@ function project(
     join(state, 'binding.json'),
     JSON.stringify({ policy, baseDir: join(dir, '.harness') }, null, 2),
   );
-  const engine = () => {
+  const engine = (now?: () => number) => {
     const store = new SqliteExecutionStore(join(state, 'state.sqlite'), 'test');
     return {
-      engine: new Engine({ host: standaloneHost(store, policy), policy }),
+      engine: new Engine({ host: standaloneHost(store, policy), policy, ...(now ? { now } : {}) }),
       close: () => store.close(),
     };
   };
@@ -314,7 +314,9 @@ test('UP03: --apply — точные версии обоих пакетов, к�
 test('UP04: идёт run (живая роль controller) — отказ busy без установки; --wait ждёт окончания и ставит', async () => {
   const registry = await registryWith(...base());
   try {
-    const p = project(registry, { leaseMs: 5000 });
+    // Предел роли — с запасом на медленный первый запуск под нагрузкой
+    // полного прогона (прежде 5 с истекали до первого вызова update).
+    const p = project(registry, { leaseMs: 20000 });
     registry.publish(fakeHarness(NEW));
     const e = p.engine();
     assert.equal(e.engine.lead('c1'), true);
@@ -327,7 +329,11 @@ test('UP04: идёт run (живая роль controller) — отказ busy б
     assert.equal(p.installed('devcontour-harness'), CUR);
     assert.equal(readFileSync(join(p.dir, 'package.json'), 'utf8'), before);
     assert.equal(existsSync(p.state + '-updates/copies'), false, 'копии нет — ничего не начато');
-    // Роль controller без продления истекает через leaseMs: --wait дожидается.
+    // Роль controller без продления истекает: продлена «в прошлом», так что
+    // до конца — около 3 с; --wait дожидается.
+    const late = p.engine(() => Date.now() - 17000);
+    assert.equal(late.engine.lead('c1'), true);
+    late.close();
     const waited = p.harness('update', '--apply', '--state', p.state, '--wait', '1');
     assert.equal(waited.status, 0, waited.stderr + waited.stdout);
     assert.equal(waited.json.data.outcome, 'applied');

@@ -18,6 +18,14 @@ import { gateHoldLine, type RetryRoute } from './gate-hold.ts';
  * называет stopReason: сетевой класс приходит из сохранённого failureKind
  * (его ставит classifyFailure в точке отказа), текст здесь не разбирается.
  */
+/**
+ * Предел незасчитанных отказов съели отказы окружения, ход — ведущего. Когда
+ * сбрасывает человек (открытое противоречие, потраченные сбросы ведущего),
+ * эта фраза не печатается (ревью alpha.78 L5).
+ */
+const ENV_EXHAUSTED_LEAD_TEXT =
+  'Попытки работы съели отказы окружения; после исправления окружения ведущий разбирает их причиной environment с доказательством (harness diagnose --cause environment --evidence …) и сбрасывает попытки сам.';
+
 export function stopCodeOf(kind: FailureKind | undefined): ErrorCode {
   switch (kind) {
     case 'gate':
@@ -873,7 +881,7 @@ function workOutcome(input: Extract<StopInput, { kind: 'work' }>, retry: boolean
               cause: kind,
               phase: 'claim',
               note:
-                `${work.environmentCause ? NO_RETRY_ENVIRONMENT_EXPLAIN[work.environmentCause] : 'Попытки работы съели отказы окружения; после исправления окружения ведущий разбирает их причиной environment с доказательством (harness diagnose --cause environment --evidence …) и сбрасывает попытки сам.'} У работы ${route.limit.ru}: ` +
+                `${work.environmentCause ? NO_RETRY_ENVIRONMENT_EXPLAIN[work.environmentCause] : route.actor === 'user' ? 'Попытки работы съели отказы окружения.' : ENV_EXHAUSTED_LEAD_TEXT} У работы ${route.limit.ru}: ` +
                 `${route.actor === 'user' ? 'сброс — решение человека с причиной' : 'ход ведущего'} — ${route.command}.`,
             };
           if (work.environmentCause)
@@ -891,7 +899,29 @@ function workOutcome(input: Extract<StopInput, { kind: 'work' }>, retry: boolean
           actor: 'user',
           action: 'fix-environment',
         };
-      case 'needs-lead':
+      case 'needs-lead': {
+        // Остановка `gate-environment`, исчерпавшая предел незасчитанных
+        // отказов (ревью alpha.78 LOW-1): простой повтор ведущего движок
+        // отклонит — ход по исчерпанию, как у отказа окружения.
+        const route = work.leadCause === 'gate-environment' ? work.retryRoute : undefined;
+        if (route?.limit)
+          return {
+            ...ruleOutcome(
+              route.step === 'user-reset'
+                ? 'exhausted-user'
+                : route.step === 'reset'
+                  ? 'exhausted-lead-reset'
+                  : route.step === 'replan'
+                    ? 'diagnosis-split'
+                    : 'exhausted-diagnose',
+            ),
+            ...(route.step === 'replan' ? {} : { code: 'ATTEMPTS_EXHAUSTED' as const }),
+            cause: kind,
+            phase: 'claim',
+            note:
+              `${route.actor === 'user' ? 'Попытки работы съели отказы окружения.' : ENV_EXHAUSTED_LEAD_TEXT} У работы ${route.limit.ru}: ` +
+              `${route.actor === 'user' ? 'сброс — решение человека с причиной' : 'ход ведущего'} — ${route.command}.`,
+          };
         return {
           code: stopCodeOf(kind),
           cause: kind,
@@ -911,6 +941,7 @@ function workOutcome(input: Extract<StopInput, { kind: 'work' }>, retry: boolean
                   ? { text: preflightNeedsLeadText, note: preflightNeedsLeadSteps }
                   : {}),
         };
+      }
       case 'review-protocol':
       case 'unknown':
         return {

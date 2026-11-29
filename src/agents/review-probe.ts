@@ -46,7 +46,7 @@ import {
   runCheck,
   sandboxBlockedHosts,
 } from '../verification/gates.ts';
-import { ReapFailure } from '../environment/process.ts';
+import { ReapFailure, hostToken } from '../environment/process.ts';
 
 /**
  * Пробные проверки reviewer под пределами harness.
@@ -1326,6 +1326,9 @@ export async function probeLedger(log: string) {
   const starts = new Map<string, { reservedMs: number; startedAt: string; pid?: number }>();
   const ended = new Map<string, number>();
   const abandoned = new Map<string, number>();
+  // Хосты, чей досмотр запуска не удался (ревью alpha.78 M2): считаются
+  // разные controller, а не вызовы reviewer одного.
+  const reapHosts = new Map<string, Set<string>>();
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     let p: Record<string, unknown>;
@@ -1342,15 +1345,32 @@ export async function probeLedger(log: string) {
         ...(typeof p.pid === 'number' ? { pid: p.pid } : {}),
       });
     else if (p.type === 'abandoned') abandoned.set(runId, Number(p.chargedMs) || 0);
+    // Отметка неудавшегося досмотра — не исход: запуск остаётся незавершённым.
+    else if (p.type === 'reap-failed')
+      reapHosts.set(
+        runId,
+        (reapHosts.get(runId) ?? new Set()).add(
+          // Отметки без хоста (прежний формат) — один общий controller.
+          typeof p.host === 'string' ? p.host : 'legacy',
+        ),
+      );
     else ended.set(runId, Number(p.durationMs) || 0);
   }
   let spentMs = 0;
   for (const ms of ended.values()) spentMs += ms;
-  const unfinished: { runId: string; reservedMs: number; startedAt: string; pid?: number }[] = [];
+  const unfinished: {
+    runId: string;
+    reservedMs: number;
+    startedAt: string;
+    pid?: number;
+    /** Controller (токены хоста), у которых досмотр его процессов не удался. */
+    reapHosts: string[];
+  }[] = [];
   for (const [runId, start] of starts) {
     if (ended.has(runId)) continue;
     spentMs += Math.max(start.reservedMs, abandoned.get(runId) ?? 0);
-    if (!abandoned.has(runId)) unfinished.push({ runId, ...start });
+    if (!abandoned.has(runId))
+      unfinished.push({ runId, ...start, reapHosts: [...(reapHosts.get(runId) ?? [])] });
   }
   return { spentMs, unfinished };
 }
@@ -1373,14 +1393,24 @@ async function probeProcesses(runId: string): Promise<{ pid: number; pgid: numbe
       }
     });
   }
-  const stdout = await new Promise<string>((resolve) =>
-    execFile(
-      'ps',
-      ['-Eww', '-ax', '-o', 'pid=,pgid=,command='],
-      { encoding: 'utf8', env: osToolEnv(), maxBuffer: 64_000_000, timeout: 10000 },
-      (error, out) => resolve(error ? '' : out),
-    ),
-  );
+  // Неполученный перечень — не «процессов нет» (ревью alpha.78): повтор с
+  // растущим пределом, затем отказ — вызывающий запишет, что досмотра не было.
+  let stdout: string | undefined;
+  let failure = '';
+  for (let i = 0; i < 2 && stdout === undefined; i++)
+    stdout = await new Promise<string | undefined>((resolve) =>
+      execFile(
+        'ps',
+        ['-Eww', '-ax', '-o', 'pid=,pgid=,command='],
+        { encoding: 'utf8', env: osToolEnv(), maxBuffer: 64_000_000, timeout: 10000 * 2 ** i },
+        (error, out) => {
+          if (error)
+            failure = error.killed ? `ps не ответил за ${10 * 2 ** i} с` : String(error.message);
+          resolve(error ? undefined : out);
+        },
+      ),
+    );
+  if (stdout === undefined) throw new Error('перечень процессов не получен: ' + failure);
   return stdout.split('\n').flatMap((line) => {
     const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
     return m && m[3]!.includes(needle) && Number(m[1]) !== own
@@ -1396,14 +1426,53 @@ async function probeProcesses(runId: string): Promise<{ pid: number; pgid: numbe
  * Строка исхода, пришедшая позже, заменяет списание фактической
  * длительностью — двойного счёта нет.
  */
-export async function recoverProbeLog(log: string) {
+/**
+ * Досмотр не удался у стольких разных controller — запуск списывается с
+ * предупреждением (ревью alpha.78 M2: вызовы reviewer одного controller не
+ * считаются по отдельности).
+ */
+export const PROBE_REAP_TRIES = 3;
+/** Сколько помнится отказ перечня в этом процессе: повторные вызовы не платят за него снова. */
+const PROBE_REAP_DOWN_MS = 60_000;
+/** Отказ перечня этого процесса (общий для всех восстановлений в окне). */
+const processReap: { down?: string; at?: number } = {};
+/** Забыть отказ перечня этого процесса (тесты: настоящий таймаут ps не переносится). */
+export function resetProbeReap() {
+  delete processReap.down;
+  delete processReap.at;
+}
+
+export async function recoverProbeLog(
+  log: string,
+  list = probeProcesses,
+  /**
+   * Отказ перечня, общий для всех журналов одного восстановления (ревью
+   * alpha.78 R4): нагруженный хост платит за него один раз, а не на журнал.
+   */
+  shared: { down?: string; at?: number } = processReap,
+  host = hostToken(),
+) {
   const ledger = await probeLedger(log);
-  if (!ledger.unfinished.length) return { ...ledger, killed: [] as number[] };
+  if (!ledger.unfinished.length) return { ...ledger, killed: [] as number[], reapFailed: [] };
   const ownGroup = process.pid;
   const killed: number[] = [];
+  // Запуски, чьи процессы не удалось пересчитать (ревью alpha.78 M4): не
+  // списываются — следующее восстановление ищет их снова; перечень один на
+  // машину, поэтому после отказа прочие запуски этого журнала не перебираются.
+  const reapFailed: { runId: string; inventory: string; abandoned?: true }[] = [];
+  const fresh = shared.at === undefined || Date.now() - shared.at < PROBE_REAP_DOWN_MS;
+  if (!fresh) delete shared.down;
   for (const run of ledger.unfinished) {
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const found = await probeProcesses(run.runId);
+    let inventory = shared.down;
+    for (let attempt = 0; attempt < 10 && !inventory; attempt++) {
+      let found: { pid: number; pgid: number }[];
+      try {
+        found = await list(run.runId);
+      } catch (error) {
+        inventory = shared.down = error instanceof Error ? error.message : String(error);
+        shared.at = Date.now();
+        break;
+      }
       if (!found.length) break;
       for (const { pid, pgid } of found) {
         killed.push(pid);
@@ -1417,6 +1486,39 @@ export async function recoverProbeLog(log: string) {
       }
       await new Promise((r) => setTimeout(r, 100));
     }
+    // Досмотр не удавался уже PROBE_REAP_TRIES раз: запуск списывается, его
+    // процессы, возможно, ещё живы — это названо в строке и в результате.
+    const hosts = new Set([...run.reapHosts, host]);
+    if (inventory && hosts.size >= PROBE_REAP_TRIES) {
+      reapFailed.push({ runId: run.runId, inventory, abandoned: true });
+      await appendFile(
+        log,
+        JSON.stringify({
+          type: 'abandoned',
+          runId: run.runId,
+          chargedMs: run.reservedMs,
+          at: new Date().toISOString(),
+          reason: `процессы запуска не пересчитаны у ${PROBE_REAP_TRIES} controller подряд (${inventory}): запуск списан, его процессы, возможно, ещё живы`,
+        }) + '\n',
+      );
+      continue;
+    }
+    if (inventory) {
+      reapFailed.push({ runId: run.runId, inventory });
+      // Не больше одной отметки на запуск за жизнь controller.
+      if (!run.reapHosts.includes(host))
+        await appendFile(
+          log,
+          JSON.stringify({
+            type: 'reap-failed',
+            runId: run.runId,
+            at: new Date().toISOString(),
+            host,
+            inventory,
+          }) + '\n',
+        );
+      continue;
+    }
     await appendFile(
       log,
       JSON.stringify({
@@ -1428,7 +1530,7 @@ export async function recoverProbeLog(log: string) {
       }) + '\n',
     );
   }
-  return { ...ledger, killed: [...new Set(killed)] };
+  return { ...ledger, killed: [...new Set(killed)], reapFailed };
 }
 
 /**

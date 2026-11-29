@@ -226,6 +226,155 @@ test('NET08: writer exit 1 с EPROTO — environment, один repair:environmen
   h.close();
 });
 
+/**
+ * Вызов writer номер `n` стартует, только когда прежние `n` вызовов fixture
+ * уже взяли свои шаги сценария (счётчик — файл без блокировки: одновременные
+ * процессы под нагрузкой читали один и тот же шаг).
+ */
+async function stepTaken(ctx: Ctx, n: number) {
+  for (const end = Date.now() + 60_000; ctx.calls('claude', 'writer') < n;) {
+    if (Date.now() > end) throw new Error(`fixture: вызов ${n - 1} не взял шаг за 60 с`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+// P13-4: две работы упали в одном цикле, и повтор получала одна: вторая ждала
+// всего повтора первой (в пилоте 13a — 24 мин на критическом пути).
+test('P13-4: две работы упали в одном цикле — обе получают повтор в нём, до вызова writer повтора', async () => {
+  const ctx = hsetup({
+    scenario: {
+      writer: [networkDown, networkDown, implement(), implement()],
+      reviewer: approve(),
+    },
+    policy: (p: any) => {
+      p.concurrency = 2;
+      p.maxAttempts = 2;
+      p.repairBudget = 2;
+    },
+    graph: (g: any) => {
+      const orders = g.orders as Record<string, unknown>[];
+      orders.push({
+        ...orders[0],
+        id: 'add-farewell',
+        source: { connector: 'files', ref: 'add-farewell', revision: '1' },
+        title: 'Add a farewell function',
+        dependsOn: [],
+      });
+    },
+  });
+  const atWriter: Record<string, string>[] = [];
+  // Счётчик шагов fixture — файл: одновременные вызовы ждут, пока прежний
+  // вызов возьмёт свой шаг (по состоянию, не паузой), — каждый получает свой.
+  const h: Harness = openWith(ctx, {
+    wrap: (inner) => {
+      let n = 0;
+      return {
+        runtime: inner.runtime,
+        capabilities: () => inner.capabilities(),
+        invoke: async (request, signal) => {
+          if (request.task === 'implement') {
+            atWriter.push(
+              h.engine.read((v) => ({
+                [GREETING]: v.work(GREETING)!.status,
+                'add-farewell': v.work('add-farewell')!.status,
+              })),
+            );
+            await stepTaken(ctx, n++);
+          }
+          return inner.invoke(request, signal);
+        },
+      };
+    },
+  });
+  const data = await h.run({ graph: ctx.graph, author: 'claude' });
+  assert.deepEqual(repairEvents(h, data), ['repair:environment', 'repair:environment']);
+  assert.equal(atWriter.length, 4, JSON.stringify(atWriter));
+  // Первый вызов writer после отказов: обе работы уже повторены — ни одна не `failed`.
+  assert.ok(
+    !Object.values(atWriter[2]!).includes('failed'),
+    'вторая упавшая работа не ждёт повтора первой: ' + JSON.stringify(atWriter[2]),
+  );
+  assert.deepEqual(
+    data.works.map((w) => [w.id, w.status]),
+    [
+      [GREETING, 'done'],
+      ['add-farewell', 'done'],
+    ],
+  );
+  h.close();
+});
+
+// Ревью alpha.78 L3: второе решение цикла упало после записанного повтора
+// первого — задание графа не падает, повтор исполняется, второе решение
+// принимается следующим циклом.
+test('ревью alpha.78 R-L3: отказ второго решения восстановления после записанного повтора — задание продолжается, обе работы приняты', async () => {
+  const ctx = hsetup({
+    scenario: {
+      // Повторы идут в разных циклах: у каждого свой файл (иначе второй,
+      // застав принятый первый, дал бы пустой результат).
+      writer: [
+        networkDown,
+        networkDown,
+        implement({ 'src/greet.js': greet, 'src/one.js': '1;\n' }),
+        implement({ 'src/greet.js': greet, 'src/two.js': '2;\n' }),
+      ],
+      reviewer: approve(),
+    },
+    policy: (p: any) => {
+      p.concurrency = 2;
+      p.maxAttempts = 2;
+      p.repairBudget = 2;
+    },
+    graph: (g: any) => {
+      const orders = g.orders as Record<string, unknown>[];
+      orders.push({
+        ...orders[0],
+        id: 'add-farewell',
+        source: { connector: 'files', ref: 'add-farewell', revision: '1' },
+        title: 'Add a farewell function',
+        dependsOn: [],
+      });
+    },
+  });
+  const h: Harness = openWith(ctx, {
+    wrap: (inner) => {
+      let n = 0;
+      return {
+        runtime: inner.runtime,
+        capabilities: () => inner.capabilities(),
+        invoke: async (request, signal) => {
+          if (request.task === 'implement') await stepTaken(ctx, n++);
+          return inner.invoke(request, signal);
+        },
+      };
+    },
+  });
+  const harness = h as unknown as { repairOne: (...args: unknown[]) => unknown };
+  const original = harness.repairOne.bind(h);
+  let calls = 0;
+  harness.repairOne = (...args: unknown[]) => {
+    if (++calls === 2) throw new Error('fixture: transient store failure');
+    return original(...args);
+  };
+  const data = await h.run({ graph: ctx.graph, author: 'claude' });
+  assert.ok(calls > 2, 'решение повторено следующим циклом');
+  assert.equal(data.workflow?.status, 'completed', data.workflow?.error);
+  assert.ok(
+    (data.workflow?.history ?? []).some((e) =>
+      e.event.startsWith('repair-deferred: fixture: transient store failure'),
+    ),
+    'отложенный отказ записан в истории задания',
+  );
+  assert.deepEqual(
+    data.works.map((w) => [w.id, w.status]),
+    [
+      [GREETING, 'done'],
+      ['add-farewell', 'done'],
+    ],
+  );
+  h.close();
+});
+
 test('NET09: два одинаковых EPROTO при запасе maxAttempts=3/repairBudget=2 — две попытки, один repair, stop RUNTIME_UNAVAILABLE', async () => {
   const ctx = hsetup({
     scenario: { writer: networkDown, reviewer: approve() },
