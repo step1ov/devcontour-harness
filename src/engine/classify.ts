@@ -155,15 +155,19 @@ export function environmentCauseOf(
   if (kind === 'stalled') return 'stalled';
   if (kind === 'provider-auth') return providerLimit(message) ? 'provider-limit' : 'provider-auth';
   // Остановка исполнителя из-за окружения — класс `needs-lead`, причина своя.
+  // Под неудавшейся очисткой — причина исходного отказа (P13-6): «сбой среды
+  // дважды подряд» с незавершённым teardown терял `gate-environment` и
+  // засчитывался.
+  const origin = failureOrigin(error);
   if (
     kind === 'needs-lead' &&
-    error instanceof TaskFailure &&
-    (error.diagnosis === 'writer-environment' ||
-      error.diagnosis === 'writer-split' ||
-      error.diagnosis === 'gate-environment' ||
-      error.diagnosis === 'merge-conflict')
+    origin instanceof TaskFailure &&
+    (origin.diagnosis === 'writer-environment' ||
+      origin.diagnosis === 'writer-split' ||
+      origin.diagnosis === 'gate-environment' ||
+      origin.diagnosis === 'merge-conflict')
   )
-    return error.diagnosis;
+    return origin.diagnosis;
   if (kind !== 'environment') return 'none';
   if (error instanceof CleanupFailure)
     return error.original ? environmentCauseOf(error.original, full, kind) : 'cleanup';
