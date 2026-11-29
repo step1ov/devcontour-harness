@@ -295,8 +295,17 @@ const harnessProject = (project: string) => /^hx-[a-z0-9_-]+$/.test(project);
  */
 export async function removeProjectLeftovers(
   project: string,
-  options: { env: NodeJS.ProcessEnv; cwd: string; docker?: DockerRun },
-): Promise<{ containers: number; networks: number; error?: string }> {
+  options: {
+    env: NodeJS.ProcessEnv;
+    cwd: string;
+    docker?: DockerRun;
+    /**
+     * Ещё тома с меткой проекта (ревью alpha.78 LOW): когда `compose down
+     * -v` не запускался — у проекта не осталось контейнеров.
+     */
+    volumes?: boolean;
+  },
+): Promise<{ containers: number; networks: number; volumes?: number; error?: string }> {
   const none = { containers: 0, networks: 0 };
   if (!harnessProject(project)) return none;
   const docker = options.docker ?? dockerRun;
@@ -327,14 +336,37 @@ export async function removeProjectLeftovers(
     if (rm.code === 0) networks = nets.length;
     else errors.push(rm.stderr.trim());
   }
+  let volumes = 0;
+  if (options.volumes) {
+    const vl = await run(['volume', 'ls', '-q', '--filter', label], 15_000);
+    if (vl.code !== 0) errors.push(vl.stderr.trim());
+    const names =
+      vl.code === 0
+        ? vl.stdout
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/.test(l))
+        : [];
+    if (names.length) {
+      const rm = await run(['volume', 'rm', ...names], 30_000);
+      if (rm.code === 0) volumes = names.length;
+      else errors.push(rm.stderr.trim());
+    }
+  }
   const error = errors.filter(Boolean).join('; ').slice(-2000);
-  return { containers, networks, ...(error ? { error } : {}) };
+  return { containers, networks, ...(volumes ? { volumes } : {}), ...(error ? { error } : {}) };
 }
 
 /** Сводка убранных остатков для ответа команды: только если что-то убрано. */
-const leftoversOf = (l: { containers: number; networks: number }) =>
-  l.containers || l.networks
-    ? { leftovers: { containers: l.containers, networks: l.networks } }
+const leftoversOf = (l: { containers: number; networks: number; volumes?: number }) =>
+  l.containers || l.networks || l.volumes
+    ? {
+        leftovers: {
+          containers: l.containers,
+          networks: l.networks,
+          ...(l.volumes ? { volumes: l.volumes } : {}),
+        },
+      }
     : {};
 
 /** Убрать стек попытки: тома, сироты, короткий срок остановки; затем остатки по метке проекта. */
@@ -381,7 +413,7 @@ export async function composeProjectDown(
   present: boolean;
   ok: boolean;
   error?: string;
-  leftovers?: { containers: number; networks: number };
+  leftovers?: { containers: number; networks: number; volumes?: number };
 }> {
   if (!harnessProject(project)) return { project, present: false, ok: true };
   const docker = options.docker ?? dockerRun;
@@ -394,8 +426,9 @@ export async function composeProjectDown(
   if (!ls.stdout.trim()) {
     // Контейнеров нет, но сеть проекта могла остаться (ревью alpha.78 M1):
     // мост вышел и убран `--rm` после собственного `compose down` помощника.
-    const left = await removeProjectLeftovers(project, { ...options, docker });
-    if (!left.networks && !left.error) return { project, present: false, ok: true };
+    const left = await removeProjectLeftovers(project, { ...options, docker, volumes: true });
+    if (!left.networks && !left.volumes && !left.error)
+      return { project, present: false, ok: true };
     return {
       project,
       present: true,

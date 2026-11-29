@@ -2974,6 +2974,8 @@ export const envUpDataSchema = z.strictObject({
 const composeLeftoversSchema = z.strictObject({
   containers: z.number().int().min(0),
   networks: z.number().int().min(0),
+  /** Тома проекта без контейнеров (снятие проекта прогона). */
+  volumes: z.number().int().min(1).optional(),
 });
 export const envDownDataSchema = z.strictObject({
   project: z.string().max(100),

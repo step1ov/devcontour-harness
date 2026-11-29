@@ -431,6 +431,7 @@ function dockerWithBridges(projects: string[]) {
     { id: id(), project, compose: false },
   ]);
   const networks = projects.map((project) => ({ id: id(), project }));
+  const volumes = projects.map((project) => ({ name: project + '_data', project }));
   const calls: string[][] = [];
   const labelled = (args: string[]) => {
     const f = args[args.indexOf('--filter') + 1] ?? '';
@@ -446,6 +447,25 @@ function dockerWithBridges(projects: string[]) {
       if (!containers.some((c) => c.project === project))
         for (let i = networks.length - 1; i >= 0; i--)
           if (networks[i]!.project === project) networks.splice(i, 1);
+      if (args.includes('-v'))
+        for (let i = volumes.length - 1; i >= 0; i--)
+          if (volumes[i]!.project === project) volumes.splice(i, 1);
+      return ok();
+    }
+    if (args[0] === 'volume' && args[1] === 'ls') {
+      const project = labelled(args);
+      return ok(
+        volumes
+          .filter((v) => v.project === project)
+          .map((v) => v.name + '\n')
+          .join(''),
+      );
+    }
+    if (args[0] === 'volume' && args[1] === 'rm') {
+      for (const x of args.slice(2)) {
+        const i = volumes.findIndex((v) => v.name === x);
+        if (i >= 0) volumes.splice(i, 1);
+      }
       return ok();
     }
     if (args[0] === 'ps') {
@@ -492,7 +512,8 @@ function dockerWithBridges(projects: string[]) {
     containers: containers.filter((c) => c.project === project).length,
     networks: networks.filter((w) => w.project === project).length,
   });
-  return { docker, calls, left, onlyNetworks };
+  const volumesOf = (project: string) => volumes.filter((v) => v.project === project).length;
+  return { docker, calls, left, onlyNetworks, volumesOf };
 }
 
 // P13-4: контейнеры-мосты тестового помощника продукта (`docker run --rm
@@ -561,8 +582,13 @@ test('ревью alpha.78 M1: от проекта hx-* осталась толь
   const down = await composeProjectDown(run, { env: {}, cwd: '/', docker: g.docker });
   assert.equal(down.ok, true, down.error);
   assert.equal(down.present, true);
-  assert.deepEqual(down.leftovers, { containers: 0, networks: 1 });
+  assert.deepEqual(down.leftovers, { containers: 0, networks: 1, volumes: 1 });
   assert.deepEqual(g.left(run), { containers: 0, networks: 0 });
+  assert.equal(
+    g.volumesOf(run),
+    0,
+    'тома проекта без контейнеров убраны (compose down не запускался)',
+  );
   // Чистый проект — как раньше: present false.
   const clean = await composeProjectDown(run, { env: {}, cwd: '/', docker: g.docker });
   assert.deepEqual([clean.present, clean.ok], [false, true]);
