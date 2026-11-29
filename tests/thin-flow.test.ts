@@ -471,6 +471,41 @@ test('P11-1: исчерпан лимит провайдера (событие er
   assert.match(a!.error ?? '', /usage limit/);
 });
 
+// P13-3: codex оборвал вырожденный итоговый ответ «Incomplete response
+// returned, reason: max_output_tokens» — класс был `unknown`, засчитан, повтор
+// ждал ведущего (≈ 50 мин на критическом пути).
+test('P13-3: max_output_tokens провайдера — отказ окружения provider-incomplete, не засчитан, без паузы очереди; автоповтор продолжает ту же сессию и принят', async () => {
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    scenario: {
+      writer: [
+        { providerError: 'Incomplete response returned, reason: max_output_tokens' },
+        rec(implement()),
+      ],
+      reviewer: approve(),
+    },
+  });
+  const data = await ctx.run();
+  const [first, second] = ctx.attempts();
+  assert.equal(first!.failureKind, 'environment', first!.error);
+  assert.match(first!.error ?? '', /max_output_tokens/);
+  const events = ctx.h().store.events(0, 500);
+  const diagnosed = events.find((e) => e.type === 'attempt.diagnosed' && e.runId === first!.id);
+  const payload = (diagnosed as { payload?: { cause?: string; counted?: boolean } } | undefined)
+    ?.payload;
+  assert.deepEqual([payload?.cause, payload?.counted], ['provider-incomplete', false]);
+  assert.ok(!events.some((e) => e.type === 'control.paused'), 'очередь не на паузе');
+  assert.ok(
+    (data.workflow?.history ?? []).some((e) => e.event === 'repair:environment'),
+    'автоматический повтор harness',
+  );
+  assert.equal(second!.status, 'succeeded', second!.error);
+  assert.equal(second!.writerSession?.mode, 'resumed');
+  assert.equal(second!.writerSession?.id, first!.writerSession?.id);
+  assert.match(ctx.prompt(1), /Your previous handover did not complete/);
+});
+
 test('P11-3: CLI ревьюера упал без ревью (таймаут провайдера) — отказ окружения, не дефект ревью исполнителя; следующая сдача принята', async () => {
   const ctx = thin({
     scenario: {

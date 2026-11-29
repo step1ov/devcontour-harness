@@ -1259,6 +1259,7 @@
                 "provider-auth",
                 "provider-limit",
                 "transport",
+                "provider-incomplete",
                 "preflight",
                 "lease-expired",
                 "stalled",

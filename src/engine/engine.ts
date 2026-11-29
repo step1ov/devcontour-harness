@@ -3451,7 +3451,14 @@ export class Engine {
       // Остановка — не неисправность окружения: её пауза уже стоит. Отказ
       // без повтора выдачу не держит: другие работы с другими gates идут, а
       // эта ждёт ведущего (повторять её движок не будет).
-      if (repairPolicy[kind].blocksQueue && !interrupted && !noRetry) {
+      // Оборванный ответ провайдера (P13-3) — об одном вызове, не о среде
+      // всех работ: выдачу не держит.
+      if (
+        repairPolicy[kind].blocksQueue &&
+        !interrupted &&
+        !noRetry &&
+        options.cause !== 'provider-incomplete'
+      ) {
         const control = tx.control();
         const failures = [...new Set([...(control.pauseFailures ?? []), kind])];
         tx.setControl({

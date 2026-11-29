@@ -49,6 +49,24 @@ const transportFailure = (message: string) =>
   );
 
 /**
+ * Ответ провайдера оборван на его стороне (P13-3, alpha.78): codex «Incomplete
+ * response returned, reason: max_output_tokens» — модель исчерпала предел
+ * вывода (в пилоте — вырожденный итоговый ответ). О работе это не говорит:
+ * отказ окружения с причиной `provider-incomplete`, не засчитан, без паузы
+ * очереди; повтор тонкого режима продолжает ту же сессию.
+ */
+export const providerIncomplete = (message: string) =>
+  /incomplete response returned|reason: max_output_tokens/i.test(message);
+
+/**
+ * Поток провайдера оборван или модель перегружена (P13-3): «stream
+ * disconnected before completion», «Selected model is at capacity» — обрыв
+ * связи с провайдером, как транспортный отказ.
+ */
+const providerStream = (message: string) =>
+  /stream disconnected before completion|selected model is at capacity/i.test(message);
+
+/**
  * Реестр образов или пакетов оборвал загрузку (alpha.71, C1; ревью C
  * MEDIUM-3): в одной строке (или звене вывода шага, `|`) — контекст загрузки
  * (`docker pull`, `Pulling`, `/v2/`, `registry`, `manifest`,
@@ -96,6 +114,7 @@ export function classifyFailure(error: unknown, full: string): FailureKind {
   // это правило, а не «неизвестно».
   if (error instanceof HarnessError && byCode[error.code]) return byCode[error.code]!;
   if (providerRefusal(message)) return 'provider-auth';
+  if (providerIncomplete(message) || providerStream(message)) return 'environment';
   if (transportFailure(message)) return 'environment';
   // Поле `timeout=false` в сообщении шага («Шаг X: exit=1; timeout=false»)
   // говорит как раз, что предела не было: оно не признак превышения времени.
@@ -149,8 +168,10 @@ export function environmentCauseOf(
   if (error instanceof CleanupFailure)
     return error.original ? environmentCauseOf(error.original, full, kind) : 'cleanup';
   if (error instanceof TaskFailure && error.diagnosis) return error.diagnosis;
+  if (providerIncomplete(message)) return 'provider-incomplete';
   if (
     transportFailure(message) ||
+    providerStream(message) ||
     /econnreset|epipe|socket hang up|connection reset|stream closed|channel closed|fetch failed|network error/i.test(
       message,
     )

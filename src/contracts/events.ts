@@ -63,6 +63,12 @@ export const environmentCauses = [
   'provider-auth',
   'provider-limit',
   'transport',
+  /**
+   * Ответ провайдера оборван на его стороне (0.1.0-alpha.78, P13-3): codex
+   * «Incomplete response returned, reason: max_output_tokens». Попытка не
+   * засчитана, очередь не на паузе; повтор продолжает ту же сессию writer.
+   */
+  'provider-incomplete',
   'preflight',
   'lease-expired',
   'stalled',
