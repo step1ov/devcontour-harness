@@ -464,6 +464,8 @@ function dockerWithBridges(projects: string[]) {
       }
       return ok();
     }
+    if (args[0] === 'network' && args[1] === 'ls' && args.includes('--format'))
+      return ok(networks.map((w) => w.project + '\n').join(''));
     if (args[0] === 'network' && args[1] === 'ls') {
       const project = labelled(args);
       return ok(
@@ -484,11 +486,13 @@ function dockerWithBridges(projects: string[]) {
     }
     return ok();
   };
+  /** Мосты вышли и убраны `--rm`: остались только сети. */
+  const onlyNetworks = () => containers.splice(0, containers.length);
   const left = (project: string) => ({
     containers: containers.filter((c) => c.project === project).length,
     networks: networks.filter((w) => w.project === project).length,
   });
-  return { docker, calls, left };
+  return { docker, calls, left, onlyNetworks };
 }
 
 // P13-4: контейнеры-мосты тестового помощника продукта (`docker run --rm
@@ -544,4 +548,43 @@ test('P13-4: env-down, снятие проекта прогона и env-sweep �
   assert.deepEqual(swept.removed, [dead]);
   assert.deepEqual('leftovers' in swept && swept.leftovers, { containers: 2, networks: 1 });
   assert.deepEqual(w.left(dead), { containers: 0, networks: 0 });
+});
+
+// Ревью alpha.78 M1: мост вышел и убран `--rm` после `compose down` самого
+// помощника — у проекта не осталось контейнеров, только сеть. Снятие проекта
+// прогона выходило раньше времени, env-sweep искал проекты только по
+// контейнерам.
+test('ревью alpha.78 M1: от проекта hx-* осталась только сеть — её убирают снятие проекта прогона и env-sweep', async () => {
+  const run = 'hx-gates-9f8e7d';
+  const g = dockerWithBridges([run]);
+  g.onlyNetworks();
+  const down = await composeProjectDown(run, { env: {}, cwd: '/', docker: g.docker });
+  assert.equal(down.ok, true, down.error);
+  assert.equal(down.present, true);
+  assert.deepEqual(down.leftovers, { containers: 0, networks: 1 });
+  assert.deepEqual(g.left(run), { containers: 0, networks: 0 });
+  // Чистый проект — как раньше: present false.
+  const clean = await composeProjectDown(run, { env: {}, cwd: '/', docker: g.docker });
+  assert.deepEqual([clean.present, clean.ok], [false, true]);
+
+  const dead = composeProjectName('r-dead', 'app');
+  const other = composeProjectName('r-other', 'app');
+  const w = dockerWithBridges([dead, other]);
+  w.onlyNetworks();
+  const list: DockerRun = (args, options) =>
+    args[0] === 'ps' && args.includes('--format')
+      ? Promise.resolve({ code: 0, stdout: '', stderr: '' })
+      : w.docker(args, options);
+  const swept = await composeSweep({
+    env: {},
+    cwd: '/',
+    owned: [{ project: dead, attemptId: 'r-dead', repositoryId: 'app', file: '/x' }],
+    alive: () => false,
+    confirm: true,
+    docker: list,
+  });
+  assert.deepEqual(swept.stale, [dead]);
+  assert.deepEqual(swept.removed, [dead]);
+  assert.deepEqual(w.left(dead), { containers: 0, networks: 0 });
+  assert.deepEqual(w.left(other), { containers: 0, networks: 1 }, 'не своя запись — не тронута');
 });

@@ -390,7 +390,20 @@ export async function composeProjectDown(
     // Короткий срок: демон не отвечает — прогон не ждёт его минуту.
     { env: options.env, cwd: options.cwd, timeoutMs: 15_000 },
   );
-  if (ls.code !== 0 || !ls.stdout.trim()) return { project, present: false, ok: true };
+  if (ls.code !== 0) return { project, present: false, ok: true };
+  if (!ls.stdout.trim()) {
+    // Контейнеров нет, но сеть проекта могла остаться (ревью alpha.78 M1):
+    // мост вышел и убран `--rm` после собственного `compose down` помощника.
+    const left = await removeProjectLeftovers(project, { ...options, docker });
+    if (!left.networks && !left.error) return { project, present: false, ok: true };
+    return {
+      project,
+      present: true,
+      ok: !left.error,
+      ...leftoversOf(left),
+      ...(left.error ? { error: left.error } : {}),
+    };
+  }
   const r = await docker(['compose', '-p', project, 'down', '-v', '--remove-orphans', '-t', '2'], {
     env: options.env,
     cwd: options.cwd,
@@ -498,6 +511,23 @@ export async function composeSweep(options: {
       error: ls.stderr.slice(-2000),
     };
   const present = new Set(ls.stdout.split('\n').map((l) => l.trim()));
+  // Проект своей попытки, от которого осталась только сеть (ревью alpha.78
+  // M1): по меткам сетей, только среди записей `env-up` этого состояния.
+  const nets = await docker(
+    [
+      'network',
+      'ls',
+      '--filter',
+      'label=com.docker.compose.project',
+      '--format',
+      '{{.Label "com.docker.compose.project"}}',
+    ],
+    { env: options.env, cwd: options.cwd, timeoutMs: 60_000 },
+  );
+  if (nets.code === 0) {
+    const ownedNames = new Set(options.owned.map((o) => o.project));
+    for (const l of nets.stdout.split('\n')) if (ownedNames.has(l.trim())) present.add(l.trim());
+  }
   const owned = new Map<string, string>();
   for (const o of options.owned) if (present.has(o.project)) owned.set(o.project, o.attemptId);
   const hx = [...present].filter(harnessProject);
