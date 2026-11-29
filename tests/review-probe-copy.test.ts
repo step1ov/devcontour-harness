@@ -190,6 +190,75 @@ test('ревью alpha.78 L2: элемент состояния инструме
   ctx.store.close();
 });
 
+// P13b-4: 9 из 10 ревью пилота 13b получали EPERM: `.artifacts` был
+// настоящим каталогом только ради пути JUnit, а `acceptance/`, `browser/` в
+// нём — ссылками на кандидата (только чтение в песочнице).
+test('P13b-4: .artifacts и объявленные выходы gates — рабочие каталоги копии: каталоги пустые свои, файлы — копии; запись не уходит в кандидата', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  write(ctx.repo.dir, {
+    '.gitignore': '.artifacts/\nout/\n',
+    '.artifacts/junit/old.xml': '<testsuite tests="9"/>',
+    '.artifacts/acceptance/a1/state.json': '{"candidate":true}\n',
+    '.artifacts/browser/site/.last-run.json': '{"status":"passed"}\n',
+    '.artifacts/top.json': '{"top":true}\n',
+    'out/e2e/trace.txt': 'candidate trace\n',
+    'out/keep.txt': 'keep\n',
+  });
+  ctx.repo.git('add', '.gitignore');
+  ctx.repo.git('commit', '-q', '-m', 'ignore outputs');
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-copy-')));
+  const copy = made(
+    await ctx.runner.probeCopy(
+      ctx.repo.dir,
+      sha,
+      dir,
+      ['.artifacts/junit/report.xml'],
+      ['out/e2e'],
+    ),
+  );
+  const real = (m: string) => {
+    const st = lstatSync(join(copy.cwd, m));
+    assert.ok(!st.isSymbolicLink(), `${m} — не ссылка на кандидата`);
+    return st;
+  };
+  for (const m of [
+    '.artifacts',
+    '.artifacts/junit',
+    '.artifacts/acceptance',
+    '.artifacts/browser',
+    'out/e2e',
+  ])
+    assert.ok(real(m).isDirectory(), m);
+  for (const m of ['.artifacts/acceptance', '.artifacts/browser', 'out/e2e'])
+    assert.deepEqual(readdirSync(join(copy.cwd, m)), [], `${m} — пустой`);
+  assert.ok(real('.artifacts/top.json').isFile(), 'файл — копия');
+  assert.ok(lstatSync(join(copy.cwd, 'out/keep.txt')).isSymbolicLink(), 'вне выходов — как раньше');
+  assert.equal(ctx.repo.git('-C', copy.cwd, 'status', '--porcelain', '--untracked-files=all'), '');
+  const script = [
+    "const fs = require('fs');",
+    "fs.mkdirSync('.artifacts/acceptance/a2', { recursive: true });",
+    "fs.writeFileSync('.artifacts/acceptance/a2/state.json', 'probe');",
+    "fs.mkdirSync('.artifacts/browser/site', { recursive: true });",
+    "fs.writeFileSync('.artifacts/browser/site/.last-run.json', 'probe');",
+    "fs.writeFileSync('.artifacts/top.json', 'probe');",
+    "fs.writeFileSync('out/e2e/trace.txt', 'probe');",
+  ].join('\n');
+  const r = await new ReviewProbes(lightSpec(copy.cwd, ctx.repo.dir, dir, [])).run({
+    argv: [process.execPath, '-e', script],
+  });
+  assert.equal(r.status, 'passed', `${r.note}\n${r.stdout}\n${r.stderr}`);
+  for (const [m, text] of [
+    ['.artifacts/browser/site/.last-run.json', '{"status":"passed"}\n'],
+    ['.artifacts/top.json', '{"top":true}\n'],
+    ['out/e2e/trace.txt', 'candidate trace\n'],
+  ] as const)
+    assert.equal(await readFile(join(ctx.repo.dir, m), 'utf8'), text, `${m} кандидата не тронут`);
+  assert.ok(!existsSync(join(ctx.repo.dir, '.artifacts/acceptance/a2')));
+  await copy.dispose();
+  ctx.store.close();
+});
+
 // Ревью alpha.77 H1: writer тонкого режима уже прогнал gates, и `reports/`
 // кандидата существует (игнорируемый). Ссылка на него в копии уводила отчёт
 // gate копии в кандидата: EPERM под write guard (пилот) или перезапись.

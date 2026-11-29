@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { toolchainBaseline } from '../environment/toolchain-pin.ts';
 import {
+  copyFile,
   lstat,
   mkdir,
   mkdtemp,
@@ -401,6 +402,11 @@ const artifactOnly = (patch: string) =>
  * каталог состояния задач pnpm и кэши сборщиков. В копии проверок reviewer —
  * свой пустой каталог, не ссылка на кандидата.
  */
+/** Каталог выходов проекта, рабочий в копии проверок reviewer (P13b-4). */
+const SCRATCH_DIR = '.artifacts';
+/** Файлы рабочего каталога выходов больше этого в копию не переносятся. */
+const SCRATCH_FILE_LIMIT = 1024 * 1024;
+
 export const toolStateEntry = (entry: string) =>
   /^\.pnpm-task-run-state/.test(entry) || ['.cache', '.vite', '.vite-temp'].includes(entry);
 
@@ -4001,6 +4007,13 @@ export class Runner {
      * кандидата, а настоящий каталог копии (ревью alpha.77 H1).
      */
     reports: string[] = [],
+    /**
+     * Объявленные выходы gates (`artifacts`, `ui.artifacts`, каталоги
+     * браузерных отчётов): игнорируемый элемент на этом пути или под ним — и
+     * `.artifacts/` — рабочий каталог копии (P13b-4): каталоги в нём пустые
+     * настоящие, файлы до 1 МБ — копии, ссылок на кандидата нет.
+     */
+    outputs: string[] = [],
   ): Promise<{ cwd: string; links: string[]; dispose: () => Promise<void> } | { skipped: string }> {
     let tree: string | undefined;
     const dispose = async () => {
@@ -4052,16 +4065,47 @@ export class Runner {
         .map((r) => relative(cwd, resolve(cwd, r)))
         .filter((r) => r && !r.startsWith('..') && !isAbsolute(r))
         .map((r) => r.split(sep).join('/'));
-      const holds = (m: string) => reportPaths.some((r) => r === m || r.startsWith(m + '/'));
+      const normal = (r: string) => relative(cwd, resolve(cwd, r)).split(sep).join('/');
+      const scratchPaths = [
+        SCRATCH_DIR,
+        ...outputs.map(normal).filter((r) => r && !r.startsWith('..') && !isAbsolute(r)),
+      ];
+      // Рабочий каталог выходов (P13b-4): в пилоте 13b 9 из 10 ревью получали
+      // EPERM, когда проба писала в `.artifacts/acceptance/…` или
+      // `.last-run.json` Playwright — через ссылку на кандидата.
+      const underScratch = (m: string) =>
+        scratchPaths.some((p) => m === p || m.startsWith(p + '/'));
+      const holds = (m: string) =>
+        reportPaths.some((r) => r === m || r.startsWith(m + '/')) ||
+        scratchPaths.some((p) => p.startsWith(m + '/'));
+      /** Элемент рабочего каталога: каталог — пустой свой, файл — копия, ссылка — нет. */
+      const scratch = async (m: string) => {
+        const st = await lstat(join(cwd, m)).catch(() => undefined);
+        if (st?.isDirectory()) await mkdir(join(checkout, m));
+        else if (st?.isFile() && st.size <= SCRATCH_FILE_LIMIT)
+          await copyFile(join(cwd, m), join(checkout, m)).catch(() => undefined);
+      };
       const place = async (m: string): Promise<boolean> => {
         if (reportPaths.includes(m)) return false;
         const st = await lstat(join(cwd, m)).catch(() => undefined);
         if (!st) return false;
+        if (!st.isDirectory() && underScratch(m)) {
+          await scratch(m);
+          return existsSync(join(checkout, m));
+        }
+        if (st.isDirectory() && underScratch(m) && !holds(m)) {
+          await mkdir(join(checkout, m));
+          for (const entry of await readdir(join(cwd, m))) {
+            const child = m + '/' + entry;
+            if (!reportPaths.includes(child)) await scratch(child);
+          }
+          return true;
+        }
         // `node_modules` — настоящий каталог со ссылками на каждый элемент
         // (P11-4): pnpm отказывается работать, когда сам `node_modules` —
         // symlink (ERR_PNPM_UNSAFE_TASK_RUN_STATE_PATH), а свои файлы
         // состояния проверки пишет в копию, не в кандидата.
-        if (st.isDirectory() && (holds(m) || basename(m) === 'node_modules')) {
+        if (st.isDirectory() && (holds(m) || underScratch(m) || basename(m) === 'node_modules')) {
           await mkdir(join(checkout, m));
           const modules = basename(m) === 'node_modules';
           for (const entry of await readdir(join(cwd, m))) {
@@ -4081,6 +4125,7 @@ export class Runner {
               }
             }
             if (holds(child)) await place(child);
+            else if (underScratch(child)) await scratch(child);
             else await link(join(cwd, child), join(checkout, child));
           }
           return true;
@@ -4671,6 +4716,7 @@ export class Runner {
               sha,
               callDir,
               gates.flatMap((g) => (g.report ? [g.report.path] : [])),
+              gateOutputPaths(gates).paths,
             )
           : undefined;
       const copy = made && 'cwd' in made ? made : undefined;
