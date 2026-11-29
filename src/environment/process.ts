@@ -923,7 +923,13 @@ export function processStartToken(pid: number): string {
 let host: string | undefined;
 /** `<pid>:<начало>` этого процесса — владелец меток его команд. */
 export function hostToken(): string {
-  return (host ??= `${process.pid}:${processStartToken(process.pid)}`);
+  if (host) return host;
+  const start = processStartToken(process.pid);
+  const token = `${process.pid}:${start}`;
+  // Неполученное начало не кешируется (ревью alpha.78): следующий запуск
+  // спросит снова.
+  if (start) host = token;
+  return token;
 }
 /** Хост метки умер: pid не существует или принадлежит другому процессу. */
 export function hostGone(token: string): boolean {
@@ -935,7 +941,9 @@ export function hostGone(token: string): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ESRCH';
   }
-  if (!m[2]) return false;
+  // Начало — секунды эпохи (macOS) или поле /proc (Linux); метка прежнего
+  // формата (местное время) не доказывает, что хост умер (ревью alpha.78).
+  if (!/^\d+$/.test(m[2] ?? '')) return false;
   const now = processStartToken(pid);
   return !!now && now !== m[2];
 }

@@ -657,18 +657,20 @@ test('alpha.78 M2/R1: reapFrozenGroups снимает остановленную
   }).stdout;
   assert.ok(hostGone(`${gone}:x`), 'хост завершился');
   assert.ok(!hostGone(hostToken()), 'этот хост жив');
+  // Тот же pid, другой процесс (начало не совпадает) — тоже умерший хост.
+  assert.ok(hostGone(`${process.pid}:1`), 'pid жив, но начало другое');
+  // Метка прежнего формата (местное время) — не доказательство смерти хоста.
+  assert.ok(!hostGone(`${process.pid}:Sun_Nov_29_13:06:22_2026`));
   const mark = () => randomUUID();
   const dead = start({
     ...process.env,
     HARNESS_PROCESS_MARK: mark(),
     HARNESS_PROCESS_HOST: `${gone}:x`,
   });
-  // Тот же pid, другой процесс (начало не совпадает) — тоже умерший хост.
-  assert.ok(hostGone(`${process.pid}:bogus`), 'pid жив, но начало другое');
   const reused = start({
     ...process.env,
     HARNESS_PROCESS_MARK: mark(),
-    HARNESS_PROCESS_HOST: `${process.pid}:bogus`,
+    HARNESS_PROCESS_HOST: `${process.pid}:1`,
   });
   const live = start({
     ...process.env,
