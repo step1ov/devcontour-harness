@@ -900,9 +900,19 @@ test('R3 L7: регрессия не прошлой сдачи (после не�
   const regressed = {
     id: 'r1',
     regressionGates: ['legacy'],
-    evidence: [{ kind: 'test', gate: 'legacy', passed: false }],
+    evidence: [
+      { kind: 'review', passed: true },
+      { kind: 'test', gate: 'legacy', passed: false },
+    ],
   } as never;
   const environment = { id: 'r2', failureKind: 'environment', evidence: [] } as never;
+  // Провал регрессионного gate до ревью (ревью alpha.78 M1) — не «регрессия».
+  const early = {
+    id: 'r0',
+    regressionGates: ['legacy'],
+    evidence: [{ kind: 'test', gate: 'legacy', passed: false }],
+  } as never;
+  assert.deepEqual(regressionDelta(early, early), {});
   assert.deepEqual(regressionDelta(regressed, regressed), { regressed: ['legacy'] });
   assert.deepEqual(regressionDelta(regressed, environment), {
     regressed: ['legacy'],
