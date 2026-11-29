@@ -1477,29 +1477,23 @@ export class Harness {
    * Возвращает true, когда повтор назначен; остановка — исключение с причиной.
    */
   private repair(job: WorkflowJob, graphId: string) {
-    // Все упавшие работы — в одном цикле (P13-4, alpha.78): прежде повтор
+    // Упавшие работы — подряд в одном цикле (P13-4, alpha.78): прежде повтор
     // получала одна работа за цикл, и вторая ждала всего повтора первой.
-    // Остановка одной работы не мешает повтору другой; её причина —
-    // исключением, только когда повторов в цикле нет (следующий цикл увидит
-    // её снова).
+    // Порядок решений прежний (H1-F007, как у explain): известная остановка
+    // останавливает и тех, кто за ней; работы до неё повторены в этом цикле,
+    // а остановка поднимается следующим циклом, когда повторов перед ней нет.
     const decided = new Set<string>();
     let retried = 0;
-    let stop: string | undefined;
     for (;;) {
       const decision = this.repairOne(job, graphId, decided);
-      if (!decision) break;
-      if (decision.workId) decided.add(decision.workId);
-      if (decision.action === 'retry') retried++;
-      else {
-        stop ??= decision.reason;
-        // Отмена человеком останавливает цикл до любых повторов (как прежде):
-        // бюджет на прочие работы не тратится.
-        if (!decision.workId || decision.kind === 'cancelled') break;
+      if (!decision) return retried > 0;
+      if (decision.action === 'stop') {
+        if (retried) return true;
+        throw new Error(decision.reason);
       }
+      decided.add(decision.workId);
+      retried++;
     }
-    if (retried) return true;
-    if (stop) throw new Error(stop);
-    return false;
   }
   private repairOne(job: WorkflowJob, graphId: string, decided: ReadonlySet<string>) {
     return this.store.transact('task.retry', (tx) => {
