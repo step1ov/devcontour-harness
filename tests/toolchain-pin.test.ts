@@ -411,18 +411,24 @@ test('alpha.78 T: таймаут пробы node не кешируется — �
     const calls = timeouts.length;
     assert.equal(nodeVersionAt(missing), undefined);
     assert.equal(timeouts.length, calls, 'отказ запуска закеширован');
-    // Ненулевой код выхода — ответ исполняемого файла, а не сбой: кешируется.
+    // Ненулевой код выхода (shim до конца установки) — временный исход:
+    // в окне не повторяется, после окна — проба снова, и версия находится.
     const broken = join(dir, 'broken-node');
     symlinkSync(process.execPath, broken);
-    toolchainProbe.exec = ((_f: string, _a: string[], options: { timeout?: number }) => {
+    let failing = true;
+    toolchainProbe.exec = ((file: string, args: string[], options: { timeout?: number }) => {
       (timeouts as number[]).push(options.timeout ?? 0);
-      throw Object.assign(new Error('Command failed'), { status: 1 });
+      if (failing) throw Object.assign(new Error('Command failed'), { status: 126 });
+      return (real as (...a: unknown[]) => unknown)(file, args, options);
     }) as unknown as typeof toolchainProbe.exec;
     const before = timeouts.length;
     assert.equal(nodeVersionAt(broken), undefined);
-    toolchainProbe.reset();
+    assert.equal(timeouts.length, before + 1, 'ненулевой код — без повтора с большим пределом');
     assert.equal(nodeVersionAt(broken), undefined);
-    assert.equal(timeouts.length, before + 1, 'одна проба: ненулевой код — определённый исход');
+    assert.equal(timeouts.length, before + 1, 'в окне — без новой пробы');
+    failing = false;
+    toolchainProbe.reset();
+    assert.equal(nodeVersionAt(broken), process.versions.node, 'после окна — проба снова');
   } finally {
     toolchainProbe.exec = real;
     toolchainProbe.reset();

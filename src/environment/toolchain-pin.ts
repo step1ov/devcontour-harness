@@ -41,7 +41,8 @@ type Probe = { version: string } | { definite: true } | { transient: true };
 
 /**
  * Версия из вывода исполняемого файла. Определённый исход — версия или
- * отказ запуска (ENOENT, EACCES); таймаут и прочий сбой — временный: его не
+ * отказ запуска (ENOENT, EACCES); таймаут, ненулевой код и прочий сбой —
+ * временный: его не
  * кешируют (P13 toolchain: одна медленная проба под нагрузкой отравляла кеш
  * на весь процесс, и закреплённый node «не установлен» до конца прогона).
  * Пробу, не уложившуюся в предел, повторяют раз с большим пределом.
@@ -82,8 +83,10 @@ function probeOnce(file: string, args: string[], env: NodeJS.ProcessEnv, pattern
     } catch (error) {
       const e = error as NodeJS.ErrnoException & { signal?: string; status?: number | null };
       if (e.code === 'ENOENT' || e.code === 'EACCES') return { definite: true };
-      // Вышла с ненулевым кодом — ответ исполняемого файла, а не сбой.
-      if (typeof e.status === 'number') return { definite: true };
+      // Ненулевой код выхода — временный исход (ревью alpha.78): shim corepack
+      // после сетевого сбоя, asdf/mise до конца установки. Помнится окном,
+      // а не на весь процесс; повтор с большим пределом не нужен.
+      if (typeof e.status === 'number') return { transient: true };
       const timedOut = e.code === 'ETIMEDOUT' || e.signal === 'SIGTERM';
       if (!timedOut) return { transient: true };
     }
