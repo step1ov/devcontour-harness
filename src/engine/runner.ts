@@ -821,13 +821,18 @@ export class Runner {
     }
   }
 
-  /** Вести очередь, пока есть работа, которую можно выдать или довести. */
+  /**
+   * Вести очередь, пока есть работа, которую можно выдать или довести.
+   * Освободившийся слот занимается сразу (P13-4, alpha.78): новый шаг — когда
+   * закончилась любая попытка, а не все; прежде свободная работа ждала самой
+   * долгой из идущих.
+   */
   async drain() {
     try {
       while (true) {
         await this.tick();
         if (!this.jobs.size) break;
-        await Promise.all([...this.jobs.values()].map((j) => j.promise));
+        await Promise.race([...this.jobs.values()].map((j) => j.promise));
       }
     } finally {
       this.stopLead();

@@ -1606,3 +1606,51 @@ test('T10c: кандидат, уже входящий в target, — явный 
     'reviewer вызван только для кандидата',
   );
 });
+
+// P13-4: `drain` ждал, пока закончатся все идущие попытки, и только потом
+// выдавал свободную работу: в пилоте 13a готовая работа ждала самой долгой.
+test('P13-4: drain занимает освободившийся слот, не дожидаясь самой долгой попытки', async () => {
+  const ctx = setup({
+    scenario: { writer: implement(), reviewer: approve() },
+    policy: (p) => {
+      p.concurrency = 2;
+    },
+    graph: (g) => {
+      const orders = g.orders as Record<string, unknown>[];
+      for (const id of ['second', 'third'])
+        orders.push({
+          ...orders[0],
+          id,
+          source: { connector: 'files', ref: id, revision: '1' },
+          title: id,
+          dependsOn: [],
+        });
+    },
+  });
+  let releaseSlow!: () => void;
+  const slow = new Promise<void>((r) => (releaseSlow = r));
+  const started: string[] = [];
+  let slowId: string | undefined;
+  // Исполнение попытки подменено: первая выданная держится до конца теста,
+  // прочие сразу заканчиваются отказом.
+  (ctx.runner as unknown as { execute: (a: AttemptState) => Promise<void> }).execute = async (
+    a: AttemptState,
+  ) => {
+    started.push(a.workId);
+    if (!slowId) {
+      slowId = a.workId;
+      await slow;
+    } else await new Promise((r) => setTimeout(r, 20));
+    ctx.engine.fail(a.id, a.token, 'fixture', { kind: 'unknown' });
+  };
+  const timer = setTimeout(releaseSlow, 10_000);
+  const drained = runAll(ctx);
+  for (const end = Date.now() + 5000; started.length < 3 && Date.now() < end;)
+    await new Promise((r) => setTimeout(r, 20));
+  const whileSlowRuns = [...started];
+  releaseSlow();
+  clearTimeout(timer);
+  await drained;
+  assert.equal(whileSlowRuns.length, 3, 'третья работа выдана, пока первая ещё идёт');
+  ctx.store.close();
+});

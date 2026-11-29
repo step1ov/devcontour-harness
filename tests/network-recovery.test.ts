@@ -226,6 +226,72 @@ test('NET08: writer exit 1 с EPROTO — environment, один repair:environmen
   h.close();
 });
 
+// P13-4: две работы упали в одном цикле, и повтор получала одна: вторая ждала
+// всего повтора первой (в пилоте 13a — 24 мин на критическом пути).
+test('P13-4: две работы упали в одном цикле — обе получают повтор в нём, до вызова writer повтора', async () => {
+  const ctx = hsetup({
+    scenario: {
+      writer: [networkDown, networkDown, implement(), implement()],
+      reviewer: approve(),
+    },
+    policy: (p: any) => {
+      p.concurrency = 2;
+      p.maxAttempts = 2;
+      p.repairBudget = 2;
+    },
+    graph: (g: any) => {
+      const orders = g.orders as Record<string, unknown>[];
+      orders.push({
+        ...orders[0],
+        id: 'add-farewell',
+        source: { connector: 'files', ref: 'add-farewell', revision: '1' },
+        title: 'Add a farewell function',
+        dependsOn: [],
+      });
+    },
+  });
+  const atWriter: Record<string, string>[] = [];
+  // Счётчик шагов fixture — файл: одновременные вызовы разводятся паузой,
+  // чтобы каждый получил свой шаг сценария.
+  const h: Harness = openWith(ctx, {
+    wrap: (inner) => {
+      let n = 0;
+      return {
+        runtime: inner.runtime,
+        capabilities: () => inner.capabilities(),
+        invoke: async (request, signal) => {
+          if (request.task === 'implement') {
+            atWriter.push(
+              h.engine.read((v) => ({
+                [GREETING]: v.work(GREETING)!.status,
+                'add-farewell': v.work('add-farewell')!.status,
+              })),
+            );
+            if (n++ % 2) await new Promise((r) => setTimeout(r, 500));
+          }
+          return inner.invoke(request, signal);
+        },
+      };
+    },
+  });
+  const data = await h.run({ graph: ctx.graph, author: 'claude' });
+  assert.deepEqual(repairEvents(h, data), ['repair:environment', 'repair:environment']);
+  assert.equal(atWriter.length, 4, JSON.stringify(atWriter));
+  // Первый вызов writer после отказов: обе работы уже повторены — ни одна не `failed`.
+  assert.ok(
+    !Object.values(atWriter[2]!).includes('failed'),
+    'вторая упавшая работа не ждёт повтора первой: ' + JSON.stringify(atWriter[2]),
+  );
+  assert.deepEqual(
+    data.works.map((w) => [w.id, w.status]),
+    [
+      [GREETING, 'done'],
+      ['add-farewell', 'done'],
+    ],
+  );
+  h.close();
+});
+
 test('NET09: два одинаковых EPROTO при запасе maxAttempts=3/repairBudget=2 — две попытки, один repair, stop RUNTIME_UNAVAILABLE', async () => {
   const ctx = hsetup({
     scenario: { writer: networkDown, reviewer: approve() },

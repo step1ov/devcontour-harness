@@ -1477,28 +1477,54 @@ export class Harness {
    * Возвращает true, когда повтор назначен; остановка — исключение с причиной.
    */
   private repair(job: WorkflowJob, graphId: string) {
-    const decision = this.store.transact('task.retry', (tx) => {
-      const decided = repairDecision(tx, tx.works(graphId), {
-        budgetLeft: this.policy.repairBudget - (job.repairs ?? 0),
-        maxAttempts: this.policy.maxAttempts,
-        leadHold: (w) => this.engine.leadHoldOf(w, tx),
-        // Удержание gate снято исправлением (alpha.71, E2): повтор без ведущего.
-        holdFixed: (w) => this.engine.holdLifted(w, tx),
-        thin: harnessModeOf(this.policy) === 'thin',
-      });
-      if (!decided || decided.action === 'stop') return decided;
-      this.workflows.repair(job, `repair:${decided.kind}`, () => {
-        this.engine.retry(decided.workId, undefined, 'recovery');
+    // Все упавшие работы — в одном цикле (P13-4, alpha.78): прежде повтор
+    // получала одна работа за цикл, и вторая ждала всего повтора первой.
+    // Остановка одной работы не мешает повтору другой; её причина —
+    // исключением, только когда повторов в цикле нет (следующий цикл увидит
+    // её снова).
+    const decided = new Set<string>();
+    let retried = 0;
+    let stop: string | undefined;
+    for (;;) {
+      const decision = this.repairOne(job, graphId, decided);
+      if (!decision) break;
+      if (decision.workId) decided.add(decision.workId);
+      if (decision.action === 'retry') retried++;
+      else {
+        stop ??= decision.reason;
+        // Отмена человеком останавливает цикл до любых повторов (как прежде):
+        // бюджет на прочие работы не тратится.
+        if (!decision.workId || decision.kind === 'cancelled') break;
+      }
+    }
+    if (retried) return true;
+    if (stop) throw new Error(stop);
+    return false;
+  }
+  private repairOne(job: WorkflowJob, graphId: string, decided: ReadonlySet<string>) {
+    return this.store.transact('task.retry', (tx) => {
+      const decision = repairDecision(
+        tx,
+        tx.works(graphId).filter((w) => !decided.has(w.id)),
+        {
+          budgetLeft: this.policy.repairBudget - (this.workflows.guard(job, tx).repairs ?? 0),
+          maxAttempts: this.policy.maxAttempts,
+          leadHold: (w) => this.engine.leadHoldOf(w, tx),
+          // Удержание gate снято исправлением (alpha.71, E2): повтор без ведущего.
+          holdFixed: (w) => this.engine.holdLifted(w, tx),
+          thin: harnessModeOf(this.policy) === 'thin',
+        },
+      );
+      if (!decision || decision.action === 'stop') return decision;
+      this.workflows.repair(job, `repair:${decision.kind}`, () => {
+        this.engine.retry(decision.workId, undefined, 'recovery');
         // Повтор признал причину разовой: своя причина паузы снимается. Выдача
         // возвращается, только когда не осталось ни одной; пауза человека
         // не снимается вовсе.
-        if (decided.blocksQueue) this.engine.clearFailure([decided.kind]);
+        if (decision.blocksQueue) this.engine.clearFailure([decision.kind]);
       });
-      return decided;
+      return decision;
     });
-    if (!decision) return false;
-    if (decision.action === 'stop') throw new Error(decision.reason);
-    return true;
   }
 
   /**
