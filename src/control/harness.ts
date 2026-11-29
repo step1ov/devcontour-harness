@@ -1485,7 +1485,16 @@ export class Harness {
     const decided = new Set<string>();
     let retried = 0;
     for (;;) {
-      const decision = this.repairOne(job, graphId, decided);
+      let decision: ReturnType<typeof this.repairOne>;
+      try {
+        decision = this.repairOne(job, graphId, decided);
+      } catch (error) {
+        // Повтор, уже записанный в этом цикле, исполняется (ревью alpha.78
+        // L3): отказ следующего решения не роняет задание графа — он
+        // повторится в следующем цикле, когда очередь снова простаивает.
+        if (retried) return true;
+        throw error;
+      }
       if (!decision) return retried > 0;
       if (decision.action === 'stop') {
         if (retried) return true;

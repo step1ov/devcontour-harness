@@ -292,6 +292,71 @@ test('P13-4: две работы упали в одном цикле — обе 
   h.close();
 });
 
+// Ревью alpha.78 L3: второе решение цикла упало после записанного повтора
+// первого — задание графа не падает, повтор исполняется, второе решение
+// принимается следующим циклом.
+test('ревью alpha.78 R-L3: отказ второго решения восстановления после записанного повтора — задание продолжается, обе работы приняты', async () => {
+  const ctx = hsetup({
+    scenario: {
+      // Повторы идут в разных циклах: у каждого свой файл (иначе второй,
+      // застав принятый первый, дал бы пустой результат).
+      writer: [
+        networkDown,
+        networkDown,
+        implement({ 'src/greet.js': greet, 'src/one.js': '1;\n' }),
+        implement({ 'src/greet.js': greet, 'src/two.js': '2;\n' }),
+      ],
+      reviewer: approve(),
+    },
+    policy: (p: any) => {
+      p.concurrency = 2;
+      p.maxAttempts = 2;
+      p.repairBudget = 2;
+    },
+    graph: (g: any) => {
+      const orders = g.orders as Record<string, unknown>[];
+      orders.push({
+        ...orders[0],
+        id: 'add-farewell',
+        source: { connector: 'files', ref: 'add-farewell', revision: '1' },
+        title: 'Add a farewell function',
+        dependsOn: [],
+      });
+    },
+  });
+  const h: Harness = openWith(ctx, {
+    wrap: (inner) => {
+      let n = 0;
+      return {
+        runtime: inner.runtime,
+        capabilities: () => inner.capabilities(),
+        invoke: async (request, signal) => {
+          if (request.task === 'implement' && n++ % 2) await new Promise((r) => setTimeout(r, 500));
+          return inner.invoke(request, signal);
+        },
+      };
+    },
+  });
+  const harness = h as unknown as { repairOne: (...args: unknown[]) => unknown };
+  const original = harness.repairOne.bind(h);
+  let calls = 0;
+  harness.repairOne = (...args: unknown[]) => {
+    if (++calls === 2) throw new Error('fixture: transient store failure');
+    return original(...args);
+  };
+  const data = await h.run({ graph: ctx.graph, author: 'claude' });
+  assert.ok(calls > 2, 'решение повторено следующим циклом');
+  assert.equal(data.workflow?.status, 'completed', data.workflow?.error);
+  assert.deepEqual(
+    data.works.map((w) => [w.id, w.status]),
+    [
+      [GREETING, 'done'],
+      ['add-farewell', 'done'],
+    ],
+  );
+  h.close();
+});
+
 test('NET09: два одинаковых EPROTO при запасе maxAttempts=3/repairBudget=2 — две попытки, один repair, stop RUNTIME_UNAVAILABLE', async () => {
   const ctx = hsetup({
     scenario: { writer: networkDown, reviewer: approve() },
