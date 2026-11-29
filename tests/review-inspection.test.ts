@@ -11,7 +11,7 @@
  * (происхождение и преобразования — в manifest.json).
  */
 import './temp-scope.ts';
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
@@ -40,6 +40,7 @@ import {
   probeLedger,
   readProbeJournal,
   recoverProbeLog,
+  resetProbeReap,
   reserveProbe,
   type ProbeGate,
   type ProbeJournal,
@@ -59,6 +60,10 @@ import {
 import { redactor } from '../src/environment/redaction.ts';
 import { SqliteExecutionStore } from '../src/storage/sqlite.ts';
 import { isolationBackend } from '../src/verification/gates.ts';
+
+// Отказ перечня процессов помнится процессом минуту (ревью alpha.78):
+// настоящий таймаут ps одного теста не переносится в другие.
+beforeEach(() => resetProbeReap());
 
 type Inspection = NonNullable<EvidenceRecord['inspection']>;
 

@@ -8,7 +8,7 @@
  * останавливает его пережившие процессы.
  */
 import './temp-scope.ts';
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -32,11 +32,16 @@ import {
   probeLedger,
   probeRecords,
   recoverProbeLog,
+  resetProbeReap,
   type ProbeSpec,
 } from '../src/agents/review-probe.ts';
 import { bin, implement } from './runner-fixture.ts';
 import { fixtureCalls, verdict } from './review-fixture.ts';
 import { saveEvidence } from './probe-fixture.ts';
+
+// Отказ перечня процессов помнится процессом минуту (ревью alpha.78):
+// настоящий таймаут ps одного теста не переносится в другие.
+beforeEach(() => resetProbeReap());
 
 const alive = (pid: number) => {
   try {
@@ -529,6 +534,9 @@ test('alpha.78 R4/M2: отказ перечня общий для журнало
   await recover('host-1', shared);
   await recover('host-1', shared);
   assert.equal(calls, 6);
+  // Окно памяти отказа прошло — перечень запрашивается снова.
+  await recover('host-1', { down: 'старый отказ', at: Date.now() - 61_000 });
+  assert.equal(calls, 7, 'после окна — новый перечень');
   // Второй и третий controller: всего их PROBE_REAP_TRIES.
   await recover('host-2', {});
   const last = await recover('host-3', {});
@@ -537,4 +545,24 @@ test('alpha.78 R4/M2: отказ перечня общий для журнало
     assert.match(readFileSync(log, 'utf8'), /"type":"abandoned".*возможно, ещё живы/);
     assert.deepEqual((await probeLedger(log)).unfinished, [], 'списан — больше не ищется');
   }
+});
+
+// Ревью alpha.78: отметки прежнего формата (без хоста) — один общий controller,
+// а не по controller на строку.
+test('alpha.78: отметки reap-failed без хоста считаются одним controller', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-probe-reap-'));
+  const log = join(dir, 'probes.jsonl');
+  const at = new Date().toISOString();
+  writeFileSync(
+    log,
+    [
+      { type: 'start', runId: 'r1', reservedMs: 100, startedAt: at },
+      { type: 'reap-failed', runId: 'r1', at, inventory: 'x' },
+      { type: 'reap-failed', runId: 'r1', at, inventory: 'x' },
+      { type: 'reap-failed', runId: 'r1', at, inventory: 'x' },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join('\n') + '\n',
+  );
+  assert.deepEqual((await probeLedger(log)).unfinished[0]!.reapHosts, ['legacy']);
 });

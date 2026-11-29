@@ -1329,9 +1329,7 @@ export async function probeLedger(log: string) {
   // Хосты, чей досмотр запуска не удался (ревью alpha.78 M2): считаются
   // разные controller, а не вызовы reviewer одного.
   const reapHosts = new Map<string, Set<string>>();
-  let lineNo = 0;
   for (const line of text.split('\n')) {
-    lineNo++;
     if (!line.trim()) continue;
     let p: Record<string, unknown>;
     try {
@@ -1352,7 +1350,8 @@ export async function probeLedger(log: string) {
       reapHosts.set(
         runId,
         (reapHosts.get(runId) ?? new Set()).add(
-          typeof p.host === 'string' ? p.host : `line-${lineNo}`,
+          // Отметки без хоста (прежний формат) — один общий controller.
+          typeof p.host === 'string' ? p.host : 'legacy',
         ),
       );
     else ended.set(runId, Number(p.durationMs) || 0);
@@ -1437,6 +1436,11 @@ export const PROBE_REAP_TRIES = 3;
 const PROBE_REAP_DOWN_MS = 60_000;
 /** Отказ перечня этого процесса (общий для всех восстановлений в окне). */
 const processReap: { down?: string; at?: number } = {};
+/** Забыть отказ перечня этого процесса (тесты: настоящий таймаут ps не переносится). */
+export function resetProbeReap() {
+  delete processReap.down;
+  delete processReap.at;
+}
 
 export async function recoverProbeLog(
   log: string,
