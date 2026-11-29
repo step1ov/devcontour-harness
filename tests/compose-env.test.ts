@@ -28,6 +28,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   composeDown,
+  composeProjectDown,
   composeSweep,
   composeUp,
   ownedComposeProjects,
@@ -413,4 +414,134 @@ test('ревью 3: env-up пишет запись владения своего
     owned.map((o) => [o.repositoryId, o.project]),
     [['api', project]],
   );
+});
+
+/**
+ * Подставной docker с состоянием (P13-4): контейнеры compose и «мосты»
+ * `docker run --label com.docker.compose.project=<проект>`, которые compose
+ * не снимает, и сеть проекта, которая остаётся, пока к ней подключён
+ * контейнер.
+ */
+function dockerWithBridges(projects: string[]) {
+  let n = 0;
+  const id = () => (0xabc000 + n++).toString(16).padStart(12, '0');
+  const containers = projects.flatMap((project) => [
+    { id: id(), project, compose: true },
+    { id: id(), project, compose: false },
+    { id: id(), project, compose: false },
+  ]);
+  const networks = projects.map((project) => ({ id: id(), project }));
+  const calls: string[][] = [];
+  const labelled = (args: string[]) => {
+    const f = args[args.indexOf('--filter') + 1] ?? '';
+    return f.replace(/^label=com\.docker\.compose\.project=/, '');
+  };
+  const ok = (stdout = '') => Promise.resolve({ code: 0, stdout, stderr: '' });
+  const docker: DockerRun = (args) => {
+    calls.push(args);
+    if (args[0] === 'compose' && args.includes('down')) {
+      const project = args[2]!;
+      for (let i = containers.length - 1; i >= 0; i--)
+        if (containers[i]!.project === project && containers[i]!.compose) containers.splice(i, 1);
+      if (!containers.some((c) => c.project === project))
+        for (let i = networks.length - 1; i >= 0; i--)
+          if (networks[i]!.project === project) networks.splice(i, 1);
+      return ok();
+    }
+    if (args[0] === 'ps') {
+      const project = labelled(args);
+      return ok(
+        containers
+          .filter((c) => c.project === project)
+          .map((c) => c.id + '\n')
+          .join(''),
+      );
+    }
+    if (args[0] === 'rm') {
+      for (const x of args.slice(1)) {
+        const i = containers.findIndex((c) => c.id === x);
+        if (i >= 0) containers.splice(i, 1);
+      }
+      return ok();
+    }
+    if (args[0] === 'network' && args[1] === 'ls') {
+      const project = labelled(args);
+      return ok(
+        networks
+          .filter((c) => c.project === project)
+          .map((c) => c.id + '\n')
+          .join(''),
+      );
+    }
+    if (args[0] === 'network' && args[1] === 'rm') {
+      for (const x of args.slice(2)) {
+        if (containers.some((c) => networks.find((w) => w.id === x)?.project === c.project))
+          return Promise.resolve({ code: 1, stdout: '', stderr: 'network has active endpoints' });
+        const i = networks.findIndex((w) => w.id === x);
+        if (i >= 0) networks.splice(i, 1);
+      }
+      return ok();
+    }
+    return ok();
+  };
+  const left = (project: string) => ({
+    containers: containers.filter((c) => c.project === project).length,
+    networks: networks.filter((w) => w.project === project).length,
+  });
+  return { docker, calls, left };
+}
+
+// P13-4: контейнеры-мосты тестового помощника продукта (`docker run --rm
+// --label com.docker.compose.project=…`) переживали env-down, сеть проекта
+// оставалась, и cleanup-proof отклонял сдачу; ведущий убирал их `docker rm -f`.
+test('P13-4: env-down, снятие проекта прогона и env-sweep убирают контейнеры и сети с меткой проекта hx-*; чужой проект не трогают', async () => {
+  const attempt = 'hx-app-62e3d52674cb';
+  const d = dockerWithBridges([attempt, 'myapp']);
+  const down = await composeDown({
+    env: { COMPOSE_PROJECT_NAME: attempt },
+    cwd: '/',
+    docker: d.docker,
+  });
+  assert.equal(down.ok, true, down.error);
+  assert.deepEqual(down.leftovers, { containers: 2, networks: 1 });
+  assert.deepEqual(d.left(attempt), { containers: 0, networks: 0 });
+  // Проект не hx-*: только compose down, остатки по метке не трогаются.
+  const other = await composeDown({
+    env: { COMPOSE_PROJECT_NAME: 'myapp' },
+    cwd: '/',
+    docker: d.docker,
+  });
+  assert.equal(other.leftovers, undefined);
+  assert.deepEqual(d.left('myapp'), { containers: 2, networks: 1 });
+  assert.ok(
+    !d.calls.some((c) => c.includes('label=com.docker.compose.project=myapp')),
+    'проект не hx-* по метке не перечисляется',
+  );
+
+  // Проект прогона вне попытки (gates --sha).
+  const run = 'hx-gates-1a2b3c';
+  const g = dockerWithBridges([run]);
+  const projectDown = await composeProjectDown(run, { env: {}, cwd: '/', docker: g.docker });
+  assert.equal(projectDown.ok, true, projectDown.error);
+  assert.deepEqual(projectDown.leftovers, { containers: 2, networks: 1 });
+  assert.deepEqual(g.left(run), { containers: 0, networks: 0 });
+
+  // env-sweep --yes: стек мёртвой попытки целиком.
+  const dead = composeProjectName('r-dead', 'app');
+  const w = dockerWithBridges([dead]);
+  const list: DockerRun = (args, options) =>
+    args[0] === 'ps' && args.includes('--format')
+      ? Promise.resolve({ code: 0, stdout: dead + '\n', stderr: '' })
+      : w.docker(args, options);
+  const swept = await composeSweep({
+    env: {},
+    cwd: '/',
+    owned: [{ project: dead, attemptId: 'r-dead', repositoryId: 'app', file: '/x' }],
+    alive: () => false,
+    confirm: true,
+    docker: list,
+  });
+  assert.deepEqual(swept.removed, [dead]);
+  assert.deepEqual('leftovers' in swept && swept.leftovers, { containers: 2, networks: 1 });
+  assert.deepEqual(w.left(dead), { containers: 0, networks: 0 });
 });
