@@ -879,11 +879,14 @@ test('ревью M5: фоновый процесс сессии пишет в st
   const { dir, promise } = driveOf(env, { mode: 'background-writer' }, { idleSessions: 1, logDir });
   const data = await promise;
   assert.equal(data.sessions.length, 1);
+  // Фоновый процесс ждёт late.go: сессия кончилась, пока он ещё жив, — по
+  // состоянию, а не по времени (под нагрузкой порог 650 мс не держался).
   assert.ok(
-    data.sessions[0]!.ms < 650,
+    !existsSync(join(dir, 'late.done')),
     'конец сессии — выход ведущего, не конец фонового процесса',
   );
-  const until = Date.now() + 5000;
+  writeFileSync(join(dir, 'late.go'), '');
+  const until = Date.now() + 10000;
   while (!existsSync(join(dir, 'late.done')) && Date.now() < until)
     await new Promise((r) => setTimeout(r, 50));
   assert.ok(existsSync(join(dir, 'late.done')), 'фоновый процесс пережил запись в stdout');

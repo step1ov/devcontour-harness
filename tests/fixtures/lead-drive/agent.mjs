@@ -5,8 +5,8 @@
 // работает»), затем выходит с кодом из аргумента. Режим `exit` не ждёт;
 // `hang` не выходит сам и не уходит по SIGTERM (снимает только SIGKILL);
 // `grandchild-hang` — то же, с внуком в той же группе (pid в grandchild.pid);
-// `background-writer` — выходит сразу, а внук через 700 мс пишет в
-// унаследованный stdout и оставляет late.done (как фоновый `harness run`).
+// `background-writer` — выходит сразу, а внук, когда тест создаст late.go,
+// пишет в унаследованный stdout и оставляет late.done (как фоновый `harness run`).
 // `provider-limit` — как codex при исчерпанном лимите: событие `error` в
 // JSONL stdout и выход с кодом из аргумента.
 import { spawn } from 'node:child_process';
@@ -49,7 +49,9 @@ if (mode === 'background-writer') {
     process.execPath,
     [
       '-e',
-      `setTimeout(() => { process.stdout.write('late line\\n'); require('fs').writeFileSync(${JSON.stringify(join(dir, 'late.done'))}, 'ok'); }, 700);`,
+      // Пишет, когда тест создаст late.go (после конца сессии), — по
+      // состоянию, а не по таймеру: под нагрузкой сессия дольше 700 мс.
+      `const fs = require('fs'); const end = Date.now() + 30000; const t = setInterval(() => { if (!fs.existsSync(${JSON.stringify(join(dir, 'late.go'))}) && Date.now() < end) return; clearInterval(t); process.stdout.write('late line\\n'); fs.writeFileSync(${JSON.stringify(join(dir, 'late.done'))}, 'ok'); }, 20);`,
     ],
     { stdio: ['ignore', 'inherit', 'inherit'] },
   );
