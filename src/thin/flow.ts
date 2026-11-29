@@ -428,9 +428,18 @@ async function verify(
         : [];
       const run = (gate: Gates[number]) =>
         thinGate(kit, { attempt: at, cwd, sha, gate, artifacts, signal, execution });
+      // Порядок профиля сохраняется (P13b-5): регрессионный gate, который
+      // профиль ставит раньше своего, исполняется до ревью на своём месте.
+      // Иначе он шёл после своих и мог отменить их результат (генерация SDK
+      // удаляла собранный своим gate `dist`, и сборка после одобренного ревью
+      // падала). После ревью — только регрессионные gates за последним своим.
+      const lastOwn = applicable.findLastIndex((g) => !regression.has(g.id));
+      const late = new Set(
+        applicable.filter((g, i) => regression.has(g.id) && i > lastOwn).map((g) => g.id),
+      );
       await kit.verifyGenerated(
         at,
-        applicable.filter((g) => !regression.has(g.id)),
+        applicable.filter((g) => !late.has(g.id)),
         gates,
         generators,
         cwd,
@@ -446,7 +455,7 @@ async function verify(
       // Регрессионные gates (alpha.76, R3) — после одобренного ревью, в том же
       // дереве и окружении, до CAS. Провал — обычный провал gate: writer
       // получает хвост, следующая сдача — свои gates и новое ревью.
-      const after = applicable.filter((g) => regression.has(g.id));
+      const after = applicable.filter((g) => late.has(g.id));
       if (after.length) h.rearm();
       for (const gate of after) await run(gate);
     },

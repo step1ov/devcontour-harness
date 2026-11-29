@@ -747,6 +747,52 @@ test('R3: свои gates → ревью → регрессионные gates →
   );
 });
 
+// P13b-5: регрессионный gate генерации (по профилю — раньше сборки) шёл после
+// своих gates и удалял собранный ими `dist`; регрессионная сборка после
+// одобренного ревью падала — засчитанный отказ (≈ 35 мин в пилоте 13b).
+test('P13b-5: порядок профиля сохраняется — регрессионный gate раньше своего исполняется до ревью; генерация не стирает сборку', async () => {
+  const sh = (script: string) => ['/bin/sh', '-c', script];
+  // Как в пилоте: у сборок пустой dependsOn — неявных предпосылок нет, и
+  // генерация может быть регрессионной.
+  const ctx = thin({
+    files: { '.gitignore': 'dist/\n' },
+    scenario: { writer: rec(implement()), reviewer: approve() },
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates = [
+        ...p.repositories[0].gates,
+        { id: 'sdk-generation', kind: 'check', command: sh('rm -rf dist') },
+        {
+          id: 'sdk-build',
+          kind: 'check',
+          command: sh('mkdir -p dist && echo ok > dist/sdk.js'),
+          dependsOn: [],
+        },
+        {
+          id: 'web-build',
+          kind: 'check',
+          dependsOn: [],
+          command: sh(
+            'test -f dist/sdk.js || { echo "module-not-found: dist/sdk.js" >&2; exit 1; }',
+          ),
+        },
+      ];
+    },
+    graph: (g: Record<string, any>) => {
+      g.orders[0].gates = ['unit', 'sdk-build'];
+      g.orders[0].regressionGates = ['sdk-generation', 'web-build'];
+    },
+  });
+  await ctx.run();
+  const [a] = ctx.attempts();
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.deepEqual(a!.regressionGates, ['sdk-generation', 'web-build']);
+  const at = (gate: string) => positions(a!, gate).gate;
+  const review = positions(a!, 'unit').review;
+  assert.ok(at('sdk-generation')[0]! < at('sdk-build')[0]!, 'генерация — до сборки, как в профиле');
+  assert.ok(at('sdk-generation')[0]! < review, 'регрессионный gate раньше своего — до ревью');
+  assert.ok(at('web-build')[0]! > review, 'регрессионный gate за последним своим — после ревью');
+});
+
 test('R3: отказ ревью — регрессионные gates не исполнялись; следующая сдача — заново', async () => {
   const ctx = withRegression({
     scenario: {
