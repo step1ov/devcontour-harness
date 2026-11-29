@@ -3,12 +3,19 @@ import { silentGateOnSha } from '../verification/gates-at.ts';
 import { controllerTemp } from '../environment/controller-temp.ts';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  realpathSync,
+  writeFileSync,
+  type Stats,
+} from 'node:fs';
 import { toolchainBaseline } from '../environment/toolchain-pin.ts';
 import {
-  copyFile,
   lstat,
   mkdir,
+  open,
   mkdtemp,
   readFile,
   readdir,
@@ -403,6 +410,46 @@ const artifactOnly = (patch: string) =>
  * каталог состояния задач pnpm и кэши сборщиков. В копии проверок reviewer —
  * свой пустой каталог, не ссылка на кандидата.
  */
+/** Почему элемент рабочего каталога не перенесён в копию проверок. */
+type ProbeCopyDropReason =
+  'emptied-dir' | 'symlink' | 'special' | 'too-large' | 'budget' | 'changed';
+/** Не перенесённое в рабочие каталоги копии: сколько, байт и первые 50 путей. */
+interface ProbeCopyDropped {
+  count: number;
+  bytes: number;
+  entries: { path: string; reason: ProbeCopyDropReason }[];
+}
+/** Предел копии рабочих каталогов на вызов ревью (ревью alpha.78 L1). */
+const SCRATCH_TOTAL_BYTES = 64 * 1024 * 1024;
+const SCRATCH_TOTAL_FILES = 2000;
+
+/**
+ * Копия файла без перехода по ссылке (ревью alpha.78 L2): источник открыт с
+ * O_NOFOLLOW и сверен fstat с прежним lstat (тот же inode, обычный файл);
+ * подменённый между lstat и открытием — не копируется (false).
+ */
+export async function copyNoFollow(from: string, to: string, seen: Stats): Promise<boolean> {
+  const source = await open(from, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW).catch(
+    () => undefined,
+  );
+  if (!source) return false;
+  try {
+    const st = await source.stat();
+    if (!st.isFile() || st.ino !== seen.ino || st.dev !== seen.dev) return false;
+    const target = await open(to, 'wx', 0o600);
+    try {
+      await target.writeFile(await source.readFile());
+    } finally {
+      await target.close();
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await source.close();
+  }
+}
+
 /** Каталог выходов проекта, рабочий в копии проверок reviewer (P13b-4). */
 const SCRATCH_DIR = '.artifacts';
 /** Файлы рабочего каталога выходов больше этого в копию не переносятся. */
@@ -4015,7 +4062,10 @@ export class Runner {
      * настоящие, файлы до 1 МБ — копии, ссылок на кандидата нет.
      */
     outputs: string[] = [],
-  ): Promise<{ cwd: string; links: string[]; dispose: () => Promise<void> } | { skipped: string }> {
+  ): Promise<
+    | { cwd: string; links: string[]; dropped?: ProbeCopyDropped; dispose: () => Promise<void> }
+    | { skipped: string }
+  > {
     let tree: string | undefined;
     const dispose = async () => {
       // Каталог создан этим вызовом (mkdtemp под временным каталогом controller).
@@ -4080,11 +4130,33 @@ export class Runner {
         reportPaths.some((r) => r === m || r.startsWith(m + '/')) ||
         scratchPaths.some((p) => p.startsWith(m + '/'));
       /** Элемент рабочего каталога: каталог — пустой свой, файл — копия, ссылка — нет. */
+      // Предел копии рабочих каталогов на вызов (ревью alpha.78 L1): диск
+      // машины мал; не перенесённое записано в probe-copy.json и review.json.
+      const budget = { files: 0, bytes: 0 };
+      const dropped: ProbeCopyDropped = { count: 0, bytes: 0, entries: [] };
+      const drop = (path: string, reason: ProbeCopyDropReason, bytes = 0) => {
+        dropped.count++;
+        dropped.bytes += bytes;
+        if (dropped.entries.length < 50) dropped.entries.push({ path, reason });
+      };
       const scratch = async (m: string) => {
         const st = await lstat(join(cwd, m)).catch(() => undefined);
-        if (st?.isDirectory()) await mkdir(join(checkout, m));
-        else if (st?.isFile() && st.size <= SCRATCH_FILE_LIMIT)
-          await copyFile(join(cwd, m), join(checkout, m)).catch(() => undefined);
+        if (!st) return;
+        if (st.isDirectory()) {
+          await mkdir(join(checkout, m));
+          if ((await readdir(join(cwd, m)).catch(() => [])).length) drop(m, 'emptied-dir');
+        } else if (st.isSymbolicLink()) drop(m, 'symlink');
+        else if (!st.isFile()) drop(m, 'special');
+        else if (st.size > SCRATCH_FILE_LIMIT) drop(m, 'too-large', st.size);
+        else if (
+          budget.files >= SCRATCH_TOTAL_FILES ||
+          budget.bytes + st.size > SCRATCH_TOTAL_BYTES
+        )
+          drop(m, 'budget', st.size);
+        else if (await copyNoFollow(join(cwd, m), join(checkout, m), st)) {
+          budget.files++;
+          budget.bytes += st.size;
+        } else drop(m, 'changed', st.size);
       };
       const place = async (m: string): Promise<boolean> => {
         if (reportPaths.includes(m)) return false;
@@ -4150,9 +4222,13 @@ export class Runner {
         throw new Error('ссылки на игнорируемые файлы видны git status копии');
       await writeFile(
         join(dir, 'probe-copy.json'),
-        JSON.stringify({ sha, cwd: checkout, links: linked }, null, 2),
+        JSON.stringify(
+          { sha, cwd: checkout, links: linked, ...(dropped.count ? { dropped } : {}) },
+          null,
+          2,
+        ),
       ).catch(() => undefined);
-      return { cwd: checkout, links: linked, dispose };
+      return { cwd: checkout, links: linked, ...(dropped.count ? { dropped } : {}), dispose };
     } catch (error) {
       return skipped('copy-failed: ' + ((error as Error)?.message ?? String(error)).slice(0, 500));
     }
@@ -4732,7 +4808,11 @@ export class Runner {
       const copy = made && 'cwd' in made ? made : undefined;
       const probeCopyNote = made
         ? 'cwd' in made
-          ? { status: 'copy' as const, links: made.links.slice(0, 50) }
+          ? {
+              status: 'copy' as const,
+              links: made.links.slice(0, 50),
+              ...(made.dropped ? { dropped: made.dropped } : {}),
+            }
           : { status: 'read-only' as const, reason: made.skipped }
         : undefined;
       let probe: Awaited<ReturnType<Runner['reviewProbe']>>;

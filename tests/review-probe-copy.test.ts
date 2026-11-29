@@ -8,8 +8,10 @@ import {
   mkdtempSync,
   readdirSync,
   realpathSync,
+  rmSync,
   symlinkSync,
   utimesSync,
+  writeFileSync,
 } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -18,11 +20,17 @@ import { ReviewProbes, type ProbeSpec } from '../src/agents/review-probe.ts';
 import { isolationSupport } from '../src/environment/isolation.ts';
 import { controllerTemp } from '../src/environment/controller-temp.ts';
 import { approve, implement, setup } from './runner-fixture.ts';
+import { copyNoFollow } from '../src/engine/runner.ts';
 import { write } from './git-fixture.ts';
 
 const probeDirs = () => readdirSync(controllerTemp.dir()).filter((n) => n.startsWith('hx-probe-'));
 
-type Copy = { cwd: string; links: string[]; dispose: () => Promise<void> };
+type Copy = {
+  cwd: string;
+  links: string[];
+  dropped?: { count: number };
+  dispose: () => Promise<void>;
+};
 const made = (c: Awaited<ReturnType<ReturnType<typeof setup>['runner']['probeCopy']>>): Copy => {
   assert.ok('cwd' in c, 'копия создана: ' + JSON.stringify(c));
   return c;
@@ -256,6 +264,47 @@ test('P13b-4: .artifacts и объявленные выходы gates — раб
     assert.equal(await readFile(join(ctx.repo.dir, m), 'utf8'), text, `${m} кандидата не тронут`);
   assert.ok(!existsSync(join(ctx.repo.dir, '.artifacts/acceptance/a2')));
   await copy.dispose();
+  ctx.store.close();
+});
+
+// Ревью alpha.78 L1, L2, L3: копия рабочих каталогов ограничена на вызов (диск
+// мал), не перенесённое записано; копия файла не идёт по ссылке.
+test('ревью alpha.78 L1–L3: предел копии рабочих каталогов, не перенесённое — в probe-copy.json; копия без перехода по ссылке', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  const files: Record<string, string> = { '.gitignore': '.artifacts/\n' };
+  for (let i = 0; i < 2001; i++) files[`.artifacts/many-${String(i).padStart(4, '0')}.txt`] = 'x';
+  files['.artifacts/sub/inner.txt'] = 'inner';
+  write(ctx.repo.dir, files);
+  writeFileSync(join(ctx.repo.dir, '.artifacts/big.bin'), Buffer.alloc(1024 * 1024 + 1));
+  symlinkSync('/etc/hosts', join(ctx.repo.dir, '.artifacts/link'));
+  ctx.repo.git('add', '.gitignore');
+  ctx.repo.git('commit', '-q', '-m', 'ignore');
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-copy-')));
+  const copy = made(await ctx.runner.probeCopy(ctx.repo.dir, sha, dir));
+  const copied = readdirSync(join(copy.cwd, '.artifacts')).filter((f) => f.startsWith('many-'));
+  assert.equal(copied.length, 2000, 'не больше 2000 файлов');
+  assert.ok(!existsSync(join(copy.cwd, '.artifacts/big.bin')));
+  assert.ok(!existsSync(join(copy.cwd, '.artifacts/link')));
+  const saved = JSON.parse(await readFile(join(dir, 'probe-copy.json'), 'utf8')) as {
+    dropped: { count: number; bytes: number; entries: { path: string; reason: string }[] };
+  };
+  assert.equal(saved.dropped.count, 4, JSON.stringify(saved.dropped));
+  const reasons = Object.fromEntries(saved.dropped.entries.map((e) => [e.path, e.reason]));
+  assert.equal(reasons['.artifacts/big.bin'], 'too-large');
+  assert.equal(reasons['.artifacts/link'], 'symlink');
+  assert.equal(reasons['.artifacts/sub'], 'emptied-dir');
+  assert.ok(Object.values(reasons).includes('budget'));
+  assert.deepEqual(copy.dropped?.count, 4);
+  await copy.dispose();
+  // Подмена файла ссылкой после lstat: копия не идёт по ссылке.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'harness-nofollow-')));
+  writeFileSync(join(root, 'a.txt'), 'file');
+  const seen = lstatSync(join(root, 'a.txt'));
+  rmSync(join(root, 'a.txt'));
+  symlinkSync('/etc/hosts', join(root, 'a.txt'));
+  assert.equal(await copyNoFollow(join(root, 'a.txt'), join(root, 'out.txt'), seen), false);
+  assert.ok(!existsSync(join(root, 'out.txt')));
   ctx.store.close();
 });
 
