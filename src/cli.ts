@@ -315,6 +315,29 @@ const runExit = (h: Harness, works: { id: string }[]) =>
     ? exitCodes[errorCodes.REVIEW_PROTOCOL_INVALID]
     : exitCodes.refused;
 
+/**
+ * `run --once` под драйвером ведущего (P13-2, alpha.78): один шаг очереди
+ * без задания графа — упавшая работа не получает автоматического повтора, и
+ * очередь стоит до следующей сессии ведущего. В режиме agent с автором
+ * codex|claude при `HARNESS_LEAD_DRIVE=1` — отказ до запуска.
+ */
+const refuseOnceUnderDrive = (
+  policy: Binding['policy'],
+  v: { once?: boolean; author?: string },
+) => {
+  if (
+    v.once &&
+    process.env.HARNESS_LEAD_DRIVE === '1' &&
+    policy.approvalMode === 'agent' &&
+    (v.author === 'codex' || v.author === 'claude')
+  )
+    throw new HarnessError(
+      'INVALID_INPUT',
+      '--once под драйвером ведущего (HARNESS_LEAD_DRIVE=1) не используется: один шаг очереди идёт без задания графа, упавшая работа не получает автоматического повтора. Запустите `harness run --detach --log <журнал> …` без --once: run работает до простоя и сам повторяет отказы в пределах бюджета, драйвер разбудит вас на отказе, который harness не чинит сам, и когда очередь останется без run',
+      [{ path: ['--once'], message: 'HARNESS_LEAD_DRIVE=1' }],
+    );
+};
+
 /** Result SHA предпосылки доступен в target ref её репозитория (как при регистрации в run). */
 const reachableIn = (b: Binding, repositoryId: string, sha: string) => {
   const repo = b.policy.repositories.find((r) => r.id === repositoryId);
@@ -1452,6 +1475,7 @@ async function run(
         configSource: resolve(need('policy')),
         protectedRoots: [resolve(need('state'))],
       });
+      refuseOnceUnderDrive(loaded.policy, v);
       const b = binding(need('state'), need('policy'), true);
       if (v.source) {
         // Источник — коннектор задач: свежая сверка снимка и eligibility до runtime.
@@ -1573,7 +1597,7 @@ async function run(
     case 'run-detach': {
       // Run отдельным процессом (alpha.72): pid и журнал, без ожидания конца.
       const state = need('state');
-      need('policy');
+      refuseOnceUnderDrive(loadPolicy(need('policy')).policy, v);
       const log = need('log');
       const args: string[] = [];
       for (let i = 0; i < rest.length; i++) {

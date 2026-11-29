@@ -264,6 +264,8 @@ const ADDITIVE_REFUSALS = new Set([
   'retry:DIAGNOSIS_REQUIRED',
   // pause: --by вне lead/operator (0.1.0-alpha.72).
   'pause:INVALID_INPUT',
+  // run: --once под драйвером ведущего в режиме agent (0.1.0-alpha.78, P13-2).
+  'run:INVALID_INPUT',
 ]);
 /** Аддитивные значения перечней после H2. */
 const ADDITIVE_ENUM_VALUES = new Set([
@@ -313,6 +315,8 @@ const H2_CANCEL_IDEMPOTENCY = 'Повтор для отменённого нич
 /** alpha.67: cleanup принимает и ID запуска smoke (`LS-…`). */
 const H2_CLEANUP_DESCRIPTION =
   'Довести незавершённую очистку закончившейся попытки: повторить teardown по сохранённым receipt окружений и убрать её рабочие деревья; модели, gates и Git-приёмка не вызываются';
+/** Прежнее описание `run --once` (до alpha.78: отказ под драйвером ведущего, P13-2). */
+const H2_RUN_ONCE = 'Один шаг очереди вместо работы до простоя';
 const H2_CLEANUP_RUN = 'ID попытки (runId)';
 /** Единственная намеренная правка текста прежней команды в L0: порядок записи init. */
 const H2_INIT_DESCRIPTION =
@@ -467,6 +471,7 @@ test('H3-01: прежние команды и схемы их данных не 
               delete copy.multiple;
               if (c === 'init' && arg.name === '--writer') copy.description = H2_INIT_WRITER;
               if (c === 'cleanup' && arg.name === '--run') copy.description = H2_CLEANUP_RUN;
+              if (c === 'run' && arg.name === '--once') copy.description = H2_RUN_ONCE;
               // alpha.65: --state у status заменим --repository — прежний обязательный аргумент.
               if (c === 'status' && arg.name === '--state')
                 Object.assign(copy, {

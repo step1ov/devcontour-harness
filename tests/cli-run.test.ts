@@ -59,12 +59,14 @@ function project() {
   git('init', '-q', '-b', 'main');
   git('add', '-A');
   git('commit', '-qm', 'init');
-  const harness = (...args: string[]) => {
+  const harness = (...args: string[]) => harnessWith({}, ...args);
+  const harnessWith = (extra: Record<string, string>, ...args: string[]) => {
     const r = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), cli, ...args], {
       cwd: app,
       encoding: 'utf8',
       env: {
         ...process.env,
+        ...extra,
         NODE_OPTIONS: '',
         HARNESS_CLAUDE_BIN: bin('fake-claude'),
         HARNESS_CODEX_BIN: bin('fake-codex'),
@@ -76,7 +78,15 @@ function project() {
       json: JSON.parse(r.stdout) as { ok: boolean; data: any; error?: { code: string } },
     };
   };
-  return { root, app, git, harness, state: join(root, 'state'), results: join(root, 'results') };
+  return {
+    root,
+    app,
+    git,
+    harness,
+    harnessWith,
+    state: join(root, 'state'),
+    results: join(root, 'results'),
+  };
 }
 
 test('S1.1/T33: файл → ревью плана → кандидат → интеграция → принято → результат JSON; повтор, пауза и доставка', () => {
@@ -300,6 +310,26 @@ test('S1-R2-03: run при действующей чужой роли controller
   );
   other.release('occupied-controller');
   other.host.store.close();
+});
+
+// P13-2: ведущий под драйвером запускал `run --detach … --author codex --once`:
+// один шаг без задания графа, упавшая работа не получала автоматического
+// повтора, и очередь стояла до следующей сессии ведущего.
+test('P13-2: run --once под HARNESS_LEAD_DRIVE=1 в режиме agent с автором codex|claude — отказ INVALID_INPUT до запуска; без драйвера и с автором external — прежний шаг', () => {
+  const p = project();
+  const args = ['run', '--graph', 'graph.json', '--policy', 'policy.json', '--state', p.state];
+  const drive = { HARNESS_LEAD_DRIVE: '1' };
+  for (const extra of [[], ['--detach', '--log', join(p.root, 'run.log')]]) {
+    const refused = p.harnessWith(drive, ...args, ...extra, '--author', 'codex', '--once');
+    assert.equal(refused.status, exitCodes.input, refused.stderr);
+    assert.equal(refused.json.error?.code, 'INVALID_INPUT');
+    assert.match(JSON.stringify(refused.json.error), /run --detach --log <журнал> …` без --once/);
+  }
+  assert.ok(!existsSync(join(p.root, 'run.log')), 'отдельный процесс не запускался');
+  assert.ok(!existsSync(join(p.state, 'state.sqlite')), 'состояние не открывалось');
+  // Без драйвера `--once` — прежний один шаг (оператор, тесты).
+  const once = p.harnessWith({}, ...args, '--author', 'claude', '--once');
+  assert.equal(once.status, 0, once.stderr);
 });
 
 test('T14: --once выполняет только выданный шаг; новый процесс продолжает очередь с того же состояния', () => {

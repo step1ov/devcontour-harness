@@ -449,7 +449,8 @@ export const cliCommands = {
         name: '--once',
         value: 'flag',
         required: false,
-        description: 'Один шаг очереди вместо работы до простоя',
+        description:
+          'Один шаг очереди вместо работы до простоя: без задания графа и без автоматических повторов упавшей работы (их решает только run до простоя). Под драйвером ведущего (HARNESS_LEAD_DRIVE=1) в режиме agent с --author codex|claude — отказ INVALID_INPUT: ведущий запускает run --detach без --once',
       },
       {
         name: '--author',
@@ -472,6 +473,7 @@ export const cliCommands = {
       'ATTEMPTS_EXHAUSTED',
       'CONTEXT_EXHAUSTED',
       'INPUT_REQUIRED',
+      'INVALID_INPUT',
     ],
   },
   status: {
