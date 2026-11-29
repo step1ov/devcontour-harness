@@ -6465,9 +6465,11 @@ export class Engine {
   ) {
     const attempts = tx.attempts(w.id);
     if (reset.diagnosis && !w.leadRecovery?.diagnoses.some((d) => d.id === reset.diagnosis))
-      throw new HarnessError('NOT_FOUND', `Разбора ${reset.diagnosis} у поручения ${w.id} нет`, [
-        { path: ['--diagnosis'], message: reset.diagnosis },
-      ]);
+      throw new HarnessError(
+        'NOT_FOUND',
+        `Разбора ${reset.diagnosis} у поручения ${w.id} нет: разбор создаёт harness diagnose --work ${w.id} --cause … (отказы среды — --cause environment --evidence "…"), его ID — в ответе`,
+        [{ path: ['--diagnosis'], message: reset.diagnosis }],
+      );
     const budget = this.budgetBlockOf(w.id, tx);
     const step = exhaustedStep(w, attempts, rp, Boolean(budget));
     if (step.actor === 'user') {
@@ -6488,11 +6490,17 @@ export class Engine {
         }[step.why],
       );
     }
-    if (step.step === 'diagnose')
+    if (step.step === 'diagnose') {
+      // Предел незасчитанных отказов среды (P13b-2): разбор `environment` с
+      // доказательством исправления, его сброс — ход ведущего.
+      const env = !pendingFailures(w, attempts).length;
       throw new HarnessError(
         'DIAGNOSIS_REQUIRED',
-        `Нужен свежий разбор последнего засчитанного отказа (${step.failures.at(-1)}): harness diagnose --work ${w.id} --cause … --hypothesis "…"`,
+        env
+          ? `Предел незасчитанных отказов среды исчерпан (попытки ${step.failures.join(', ')}): проверьте среду (harness smoke --writer-probe), затем harness diagnose --work ${w.id} --cause environment --evidence "…" и retry --reset --by lead --diagnosis <его ID>`
+          : `Нужен свежий разбор последнего засчитанного отказа (${step.failures.at(-1)}): harness diagnose --work ${w.id} --cause … --hypothesis "…"`,
       );
+    }
     if (step.step === 'replan')
       throw new HarnessError(
         'NOT_READY',

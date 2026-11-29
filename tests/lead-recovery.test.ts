@@ -761,3 +761,80 @@ test('ревью C MEDIUM-2: засчитанные дефекты gate исче
     action: 'reset-attempts',
   });
 });
+
+/** Выдать попытку и дать ей истечь (сон машины: controller не продлил владение). */
+function expireOnce(e: Engine, policy: ExecutionPolicy) {
+  const a = e.claim('c1');
+  assert.ok(a, 'попытка выдана');
+  assert.deepEqual(e.expire(Date.now() + policy.leaseMs * 10), [a.id]);
+  return a;
+}
+
+// P13b-2: три истёкших владения (сон macOS) исчерпали предел незасчитанных
+// отказов; ведущий не мог ни разобрать их (истёкшая попытка — не `failed`),
+// ни сбросить по прежнему разбору засчитанного отказа — решал человек.
+test('P13b-2: предел незасчитанных отказов съели истёкшие владения — ведущий разбирает environment с доказательством и сбрасывает сам; попытка выдаётся', () => {
+  const ctx = setup({ mode: 'lead', leadResets: 1 });
+  const e = ctx.engine;
+  for (let i = 0; i < 3; i++) {
+    expireOnce(e, ctx.policy);
+    if (i < 2) retryAuto(e);
+  }
+  assert.equal(work(e).neutralFailures, 3);
+  assert.deepEqual((({ actor, action }) => ({ actor, action }))(explain(ctx)), {
+    actor: 'lead',
+    action: 'diagnose',
+  });
+  refused(
+    () => e.retry('a', { reason: 'среда в порядке' }, 'lead'),
+    'DIAGNOSIS_REQUIRED',
+    /--cause environment --evidence/,
+  );
+  refused(
+    () => e.retry('a', { reason: 'среда в порядке', diagnosis: 'D9' }, 'lead'),
+    'NOT_FOUND',
+    /harness diagnose --work a/,
+  );
+  const d = e.diagnose('a', {
+    cause: 'environment',
+    evidence: ['harness smoke --writer-probe прошёл после пробуждения машины'],
+  });
+  assert.equal(d.next, 'lead-reset');
+  const r = e.retry('a', { reason: 'сон машины', diagnosis: d.diagnosis.id }, 'lead');
+  assert.equal(r.reset?.performed, true);
+  assert.ok(e.claim('c1'), 'следующая попытка выдана');
+});
+
+test('P13b-2: прежний разбор засчитанного отказа не закрывает новые отказы среды — новый разбор environment, сброс ведущего; противоречие по-прежнему решает человек', () => {
+  const ctx = setup({ mode: 'lead', diagnoseAfter: 1, leadResets: 2 });
+  const e = ctx.engine;
+  failOnce(e);
+  const d1 = e.diagnose('a', { cause: 'approach', hypothesis: 'другая строка приветствия' });
+  e.retry('a', undefined, 'lead');
+  for (let i = 0; i < 3; i++) {
+    if (i === 2) {
+      // Остановка тонкого режима «сбой среды дважды подряд» — тоже отказ среды.
+      const a = e.claim('c1')!;
+      e.fail(a.id, a.token, 'gate e2e: сбой среды дважды подряд', {
+        kind: 'needs-lead',
+        cause: 'gate-environment',
+      });
+    } else expireOnce(e, ctx.policy);
+    if (i < 2) retryAuto(e);
+  }
+  assert.equal(work(e).neutralFailures, 3);
+  refused(
+    () => e.retry('a', { reason: 'r', diagnosis: d1.diagnosis.id }, 'lead'),
+    'DIAGNOSIS_REQUIRED',
+    /--cause environment/,
+  );
+  // Не окружение без засчитанных отказов разбирать нечего.
+  refused(() => e.diagnose('a', { cause: 'contradiction' }), 'NOT_READY');
+  const d2 = e.diagnose('a', { cause: 'environment', evidence: ['smoke зелёный'] });
+  assert.equal(d2.next, 'lead-reset');
+  assert.equal(
+    e.retry('a', { reason: 'среда', diagnosis: d2.diagnosis.id }, 'lead').reset?.performed,
+    true,
+  );
+  assert.ok(e.claim('c1'));
+});

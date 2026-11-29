@@ -59,7 +59,8 @@ export const epochOf = (w: Pick<WorkState, 'rework'>) => w.rework?.budgets ?? 0;
 export const technicalCause = (
   d: Pick<LeadDiagnosis, 'cause' | 'hypothesis'> &
     Partial<Pick<LeadDiagnosis, 'evidence' | 'failures'>>,
-  attempts: readonly Pick<AttemptState, 'id' | 'failureKind'>[] = [],
+  attempts: readonly (Pick<AttemptState, 'id' | 'failureKind' | 'status'> &
+    Partial<Pick<AttemptState, 'interrupted' | 'leadCause'>>)[] = [],
 ) =>
   d.cause === 'coverage' ||
   d.cause === 'approach' ||
@@ -67,7 +68,10 @@ export const technicalCause = (
   (d.cause === 'environment' &&
     (d.evidence?.length ?? 0) > 0 &&
     (d.failures?.length ?? 0) > 0 &&
-    d.failures!.every((id) => attempts.find((a) => a.id === id)?.failureKind === 'environment'));
+    d.failures!.every((id) => {
+      const a = attempts.find((x) => x.id === id);
+      return !!a && environmentStop(a);
+    }));
 
 /** Предел незасчитанных отказов работы исчерпан (`MAX_NEUTRAL_FAILURES`). */
 export const neutralFailuresExhausted = (w: Pick<WorkState, 'neutralFailures'>) =>
@@ -93,12 +97,27 @@ function sinceAccepted(work: WorkFacts, attempts: readonly AttemptFacts[]) {
  * незасчитанных отказов (alpha.71, P8-4(b)). Последний из них — отказ без
  * повтора (`environmentCause`) — пусто: это правка gate, решает человек.
  */
+/**
+ * Отказ среды, который тратит предел незасчитанных отказов и разбирается
+ * ведущим причиной `environment` (P13b-2, alpha.78): отказ класса
+ * `environment`, в том числе истёкшее владение (`status: expired` — сон
+ * машины, остановленный controller), и остановка тонкого режима
+ * `gate-environment` (проверка дважды упала средой).
+ */
+export const environmentStop = (
+  a: Pick<AttemptFacts, 'status' | 'failureKind' | 'interrupted'> &
+    Partial<Pick<AttemptFacts, 'leadCause'>>,
+) =>
+  !a.interrupted &&
+  ((a.failureKind === 'environment' && (a.status === 'failed' || a.status === 'expired')) ||
+    (a.status === 'failed' &&
+      a.failureKind === 'needs-lead' &&
+      a.leadCause === 'gate-environment'));
+
 export function environmentFailures(work: WorkFacts, attempts: readonly AttemptFacts[]) {
   const own = sinceAccepted(work, attempts);
   const lastCounted = own.findLastIndex(countedFailure);
-  const env = own
-    .slice(lastCounted + 1)
-    .filter((a) => a.status === 'failed' && a.failureKind === 'environment' && !a.interrupted);
+  const env = own.slice(lastCounted + 1).filter(environmentStop);
   // Отказ без повтора (gate зовёт ps в песочнице, gate-definition) — правка
   // gate, а не сбой среды: его исчерпание по-прежнему решает человек.
   if (env.at(-1)?.environmentCause) return [];
@@ -315,6 +334,12 @@ export function exhaustedStep(
       ? { actor: 'lead', step: 'diagnose', failures: env }
       : { actor: 'user', why: 'nothing' };
   }
+  // Предел незасчитанных отказов съели отказы среды ПОСЛЕ разбора, который
+  // их не разбирал (P13b-2): ход ведущего — новый разбор `environment` с
+  // доказательством исправления, а не человек по прежнему разбору.
+  const env = neutralFailuresExhausted(work) ? environmentFailures(work, attempts) : [];
+  if (env.length && !env.some((id) => fresh.failures.includes(id)))
+    return { actor: 'lead', step: 'diagnose', failures: env };
   if ((work.leadRecovery?.resets ?? []).some((r) => r.diagnosis === fresh.id))
     return { actor: 'user', why: 'repeated', diagnosis: fresh };
   if (fresh.cause === 'split' && fresh.approvedDigest === work.approvedDigest)
