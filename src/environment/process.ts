@@ -138,6 +138,14 @@ export async function command(
      * `command` с именем исполняемого файла.
      */
     activity?: Activity;
+    /**
+     * stderr — движение для обхода зависших попыток (по умолчанию да).
+     * Вызов агента передаёт `false` (P13-3, P13-5): codex пишет в stderr
+     * служебный шум (`failed to refresh available models`) и молчащий writer
+     * выглядел живым; движение агента — события stdout и команды его
+     * инструментов. stderr записывается как прежде.
+     */
+    stderrMoves?: boolean;
   } = {},
 ): Promise<CommandResult> {
   const [file, ...args] = argv;
@@ -175,6 +183,7 @@ export async function command(
       },
       options.redact,
     );
+    const stderrMoves = options.stderrMoves ?? true;
     let stdout = '',
       stderr = '',
       timedOut = false,
@@ -188,7 +197,7 @@ export async function command(
       if (!text) return;
       if (stream === 'stdout') stdout = (stdout + text).slice(-2_000_000);
       else stderr = (stderr + text).slice(-2_000_000);
-      if (tracked) scope!.output(tracked, text);
+      if (tracked) scope!.output(tracked, text, stream === 'stdout' || stderrMoves);
       try {
         options.onOutput?.(stream, text);
       } catch (error) {
@@ -208,7 +217,7 @@ export async function command(
     child.stderr.on('data', (d: Buffer) => {
       pipeBytes += d.length;
       lastOutputAt = new Date().toISOString();
-      if (tracked) scope!.moved();
+      if (tracked && stderrMoves) scope!.moved();
       const raw = stderrDecoder.write(d);
       append('stderr', maskErr(options.rawStderr ? options.rawStderr(raw, false) : raw));
     });

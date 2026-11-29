@@ -591,6 +591,8 @@ export function cliAdapter(
         }
         result = await command(launch, r.cwd, {
           activity: { kind: 'agent', label: `${runtime} ${r.task}`.slice(0, 300) },
+          // Движение агента — события stdout и его инструменты, не шум stderr (P13-3).
+          stderrMoves: false,
           contain: { dirs: review ? [] : r.sandbox.writable },
           onRawStdout: (text: string) => {
             telemetry.push(text);

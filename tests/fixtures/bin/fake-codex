@@ -170,6 +170,20 @@ if (step.reconnectPulses) {
   }
   process.exit(1);
 }
+// Молчащий writer (P13-3, P13-5): сессия начата, затем раз в `everyMs` —
+// только служебная строка codex в stderr, до `forMs`, и отказ.
+if (step.stderrPulses) {
+  const { everyMs, forMs } = step.stderrPulses;
+  if (runtime === 'codex')
+    process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: sessionId }) + '\n');
+  for (let end = Date.now() + forMs; Date.now() < end;) {
+    await new Promise((r) => setTimeout(r, everyMs));
+    process.stderr.write(
+      'ERROR codex_models_manager::manager: failed to refresh available models: request timed out\n',
+    );
+  }
+  process.exit(1);
+}
 if (step.sleepMs) await new Promise((r) => setTimeout(r, step.sleepMs));
 // Шаг держится, пока тест не создаст файл: событие вместо подобранной паузы.
 // Предел — на случай, если тест умер и файла не будет.

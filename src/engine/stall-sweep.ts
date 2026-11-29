@@ -177,6 +177,12 @@ interface Memo {
   retries: number;
   /** Эпизод `episode` начат и не закрыт записанным выходом из `stalled`. */
   stallOpen?: boolean;
+  /**
+   * Простой (мс), с которого продолжающееся зависание вызова writer —
+   * следующий эпизод (P13-5): writer, молчащий без перерыва, иначе давал бы
+   * один эпизод и не останавливался по `writerStallEpisodes`.
+   */
+  renewAt?: number;
 }
 
 const SNAPSHOT_PROCESSES = 100;
@@ -303,12 +309,21 @@ export class StallSweep {
         // Без данных о процессах молчание не отличить от счёта: не выше quiet.
         if (!known && state === 'stalled') state = 'quiet';
       }
-      if (state === memo.state) continue;
+      const current = scope.current();
+      // Зависший вызов writer, молчащий дальше, — новый эпизод каждые
+      // `stalledMs` простоя (P13-5); прочие команды — один эпизод на зависание.
+      const renew =
+        state === 'stalled' &&
+        memo.state === 'stalled' &&
+        memo.renewAt !== undefined &&
+        idleMs >= memo.renewAt &&
+        isWriterCall(current?.activity);
+      if (state === memo.state && !renew) continue;
       const previous = memo.state;
       memo.state = state;
       // Повтор незаписанного перехода — тот же эпизод.
-      const episode = state === 'stalled' && !memo.stallOpen ? memo.episode + 1 : memo.episode;
-      const current = scope.current();
+      const episode =
+        state === 'stalled' && (!memo.stallOpen || renew) ? memo.episode + 1 : memo.episode;
       const change: LivenessChange = {
         subject,
         previous,
@@ -334,6 +349,10 @@ export class StallSweep {
         memo.episode = episode;
         memo.stallOpen = true;
       }
+      // Незаписанное продолжение — тот же эпизод в следующем обходе.
+      if (renew && outcome === 'retry') memo.episode = episode - 1;
+      else if (state === 'stalled') memo.renewAt = idleMs + policy.stalledMs;
+      else memo.renewAt = undefined;
       if (outcome === 'retry' && memo.retries < MAX_CHANGE_RETRIES) {
         // Переход не записан: следующий обход повторит его (ограниченно —
         // устойчивый отказ записи не повторяется бесконечно).

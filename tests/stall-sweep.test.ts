@@ -729,6 +729,69 @@ test('Обход: эпизоды зависания нумеруются зан�
   );
 });
 
+// P13-5: молчащий без перерыва writer давал один эпизод и не останавливался
+// по writerStallEpisodes; продолжение молчания вызова writer — новый эпизод
+// каждые stalledMs. Gate и прочие команды — по-прежнему один эпизод.
+test('P13-5: продолжающееся зависание вызова writer — новый эпизод каждые stalledMs; gate — один эпизод', async () => {
+  for (const [activity, expected] of [
+    [{ kind: 'agent', label: 'codex implement' }, ['stalled:1', 'stalled:2', 'stalled:3']],
+    [{ kind: 'gate', label: 'unit' }, ['stalled:1']],
+    [{ kind: 'agent', label: 'claude review-code' }, ['stalled:1']],
+  ] as const) {
+    const h = harness();
+    h.scope.begin(10, activity);
+    h.setRows([{ pid: 10, parentPid: 1, cpuMs: 0, command: 'node' }]);
+    await h.sweep.tick();
+    for (let i = 0; i < 6; i++) {
+      h.advance(150);
+      await h.sweep.tick();
+    }
+    assert.deepEqual(
+      h.changes.filter((c) => c.state === 'stalled').map((c) => `${c.state}:${c.episode}`),
+      expected,
+      activity.label,
+    );
+  }
+});
+
+// P13-3, P13-5: служебный stderr codex («failed to refresh available models»)
+// возвращал молчащего writer в active. stderr вызова агента — не движение,
+// но в выводе и хвосте остаётся.
+test('P13-3: command со stderrMoves false — stderr записан, но не движение; stdout — движение', async () => {
+  let now = 1_000_000;
+  const scope = new ActivityScope(() => now);
+  const script = (stream: string) =>
+    `setTimeout(() => process.${stream}.write('failed to refresh available models\\n'), 50)`;
+  for (const [stderrMoves, stream, moves] of [
+    [false, 'stderr', false],
+    [true, 'stderr', true],
+    [false, 'stdout', true],
+  ] as const) {
+    let seen: number | undefined;
+    let tail = '';
+    const before = now;
+    const r = await activityScope.run(scope, () => {
+      const pending = command([process.execPath, '-e', script(stream)], process.cwd(), {
+        activity: { kind: 'agent', label: 'codex implement' },
+        stderrMoves,
+        onOutput: () => {
+          seen = scope.lastMovementAt;
+          tail = scope.current()?.tail ?? '';
+        },
+      });
+      // Начало команды — движение в `before`; вывод придёт позже по часам.
+      now += 1000;
+      return pending;
+    });
+    now += 1000;
+    const label = `${stream} stderrMoves=${stderrMoves}`;
+    assert.equal(r.code, 0, label);
+    assert.match(r[stream], /failed to refresh/, label);
+    assert.match(tail, /failed to refresh/, label + ': вывод в хвосте снимка');
+    assert.equal(seen, moves ? before + 1000 : before, label);
+  }
+});
+
 test('Таблица процессов общая для одновременных обходов в пределах окна', () => {
   const a = sharedSample(60_000);
   const b = sharedSample(60_000);
