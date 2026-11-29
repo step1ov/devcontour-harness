@@ -31,7 +31,11 @@ const PROBE_RETRY_TIMEOUT_MS = 15000;
 const probeCache = new Map<string, string | undefined>();
 
 /** Запуск пробы версии; объект — чтобы тест мог подменить его. */
-export const toolchainProbe = { exec: execFileSync };
+export const toolchainProbe = {
+  exec: execFileSync,
+  /** Забыть временные сбои (тест). */
+  reset: () => transientUntil.clear(),
+};
 
 type Probe = { version: string } | { definite: true } | { transient: true };
 
@@ -48,6 +52,22 @@ function probeVersion(
   env: NodeJS.ProcessEnv,
   pattern: RegExp,
 ): Probe {
+  // Недавний временный сбой (ревью alpha.78): зависшая проба не стоит 20 с
+  // синхронного ожидания на каждом вызове — исход помнится минуту.
+  const key = file + '\0' + args.join('\0');
+  const until = transientUntil.get(key);
+  if (until !== undefined && Date.now() < until) return { transient: true };
+  const probe = probeOnce(file, args, env, pattern);
+  if ('transient' in probe) transientUntil.set(key, Date.now() + PROBE_TRANSIENT_TTL_MS);
+  else transientUntil.delete(key);
+  return probe;
+}
+
+/** Сколько помнится временный сбой пробы версии. */
+const PROBE_TRANSIENT_TTL_MS = 60_000;
+const transientUntil = new Map<string, number>();
+
+function probeOnce(file: string, args: string[], env: NodeJS.ProcessEnv, pattern: RegExp): Probe {
   for (const timeout of [PROBE_TIMEOUT_MS, PROBE_RETRY_TIMEOUT_MS]) {
     try {
       const out = toolchainProbe.exec(file, args, {
@@ -60,8 +80,10 @@ function probeVersion(
       const version = pattern.exec(String(out))?.[1];
       return version ? { version } : { definite: true };
     } catch (error) {
-      const e = error as NodeJS.ErrnoException & { signal?: string };
+      const e = error as NodeJS.ErrnoException & { signal?: string; status?: number | null };
       if (e.code === 'ENOENT' || e.code === 'EACCES') return { definite: true };
+      // Вышла с ненулевым кодом — ответ исполняемого файла, а не сбой.
+      if (typeof e.status === 'number') return { definite: true };
       const timedOut = e.code === 'ETIMEDOUT' || e.signal === 'SIGTERM';
       if (!timedOut) return { transient: true };
     }

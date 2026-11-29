@@ -398,6 +398,10 @@ test('alpha.78 T: таймаут пробы node не кешируется — �
   try {
     assert.equal(nodeVersionAt(node), undefined, 'обе пробы не уложились');
     assert.deepEqual(timeouts, [5000, 15000], 'повтор — с большим пределом');
+    // Временный сбой помнится минуту: зависшая проба не стоит 20 с на каждом вызове.
+    assert.equal(nodeVersionAt(node), undefined);
+    assert.deepEqual(timeouts, [5000, 15000], 'в окне — без новой пробы');
+    toolchainProbe.reset();
     assert.equal(nodeVersionAt(node), process.versions.node, 'неудача не закеширована');
     timeouts.length = 0;
     assert.equal(nodeVersionAt(node), process.versions.node);
@@ -407,7 +411,20 @@ test('alpha.78 T: таймаут пробы node не кешируется — �
     const calls = timeouts.length;
     assert.equal(nodeVersionAt(missing), undefined);
     assert.equal(timeouts.length, calls, 'отказ запуска закеширован');
+    // Ненулевой код выхода — ответ исполняемого файла, а не сбой: кешируется.
+    const broken = join(dir, 'broken-node');
+    symlinkSync(process.execPath, broken);
+    toolchainProbe.exec = ((_f: string, _a: string[], options: { timeout?: number }) => {
+      (timeouts as number[]).push(options.timeout ?? 0);
+      throw Object.assign(new Error('Command failed'), { status: 1 });
+    }) as unknown as typeof toolchainProbe.exec;
+    const before = timeouts.length;
+    assert.equal(nodeVersionAt(broken), undefined);
+    toolchainProbe.reset();
+    assert.equal(nodeVersionAt(broken), undefined);
+    assert.equal(timeouts.length, before + 1, 'одна проба: ненулевой код — определённый исход');
   } finally {
     toolchainProbe.exec = real;
+    toolchainProbe.reset();
   }
 });
