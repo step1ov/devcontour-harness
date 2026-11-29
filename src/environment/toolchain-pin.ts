@@ -26,25 +26,63 @@ export interface ResolvedNodePin {
 }
 
 const PROBE_TIMEOUT_MS = 5000;
+/** Повтор пробы, не уложившейся в предел: под нагрузкой хоста `node -v` бывает дольше 5 с. */
+const PROBE_RETRY_TIMEOUT_MS = 15000;
 const probeCache = new Map<string, string | undefined>();
 
-/** `node -v` исполняемого файла (без «v»); не запускается — undefined. Кешируется на процесс. */
+/** Запуск пробы версии; объект — чтобы тест мог подменить его. */
+export const toolchainProbe = { exec: execFileSync };
+
+type Probe = { version: string } | { definite: true } | { transient: true };
+
+/**
+ * Версия из вывода исполняемого файла. Определённый исход — версия или
+ * отказ запуска (ENOENT, EACCES); таймаут и прочий сбой — временный: его не
+ * кешируют (P13 toolchain: одна медленная проба под нагрузкой отравляла кеш
+ * на весь процесс, и закреплённый node «не установлен» до конца прогона).
+ * Пробу, не уложившуюся в предел, повторяют раз с большим пределом.
+ */
+function probeVersion(
+  file: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  pattern: RegExp,
+): Probe {
+  for (const timeout of [PROBE_TIMEOUT_MS, PROBE_RETRY_TIMEOUT_MS]) {
+    try {
+      const out = toolchainProbe.exec(file, args, {
+        cwd: tmpdir(),
+        encoding: 'utf8',
+        timeout,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env,
+      });
+      const version = pattern.exec(String(out))?.[1];
+      return version ? { version } : { definite: true };
+    } catch (error) {
+      const e = error as NodeJS.ErrnoException & { signal?: string };
+      if (e.code === 'ENOENT' || e.code === 'EACCES') return { definite: true };
+      const timedOut = e.code === 'ETIMEDOUT' || e.signal === 'SIGTERM';
+      if (!timedOut) return { transient: true };
+    }
+  }
+  return { transient: true };
+}
+
+/**
+ * `node -v` исполняемого файла (без «v»); не запускается — undefined.
+ * Кешируется на процесс только определённый исход.
+ */
 export function nodeVersionAt(node: string): string | undefined {
   if (probeCache.has(node)) return probeCache.get(node);
-  let version: string | undefined;
-  try {
-    const out = execFileSync(node, ['-v'], {
-      cwd: tmpdir(),
-      encoding: 'utf8',
-      timeout: PROBE_TIMEOUT_MS,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      env: { PATH: dirname(node), HOME: tmpdir() },
-    });
-    version = /v?(\d+\.\d+\.\d+)/.exec(out)?.[1];
-  } catch {
-    version = undefined;
-  }
-  probeCache.set(node, version);
+  const probe = probeVersion(
+    node,
+    ['-v'],
+    { PATH: dirname(node), HOME: tmpdir() },
+    /v?(\d+\.\d+\.\d+)/,
+  );
+  const version = 'version' in probe ? probe.version : undefined;
+  if (!('transient' in probe)) probeCache.set(node, version);
   return version;
 }
 
@@ -209,29 +247,28 @@ export function toolchainFacts(
   const hit = factsCache.get(key);
   if (hit) return hit;
   const facts: ToolchainFacts = {};
+  // Сведения с временным сбоем пробы не кешируются: следующий вызов спросит снова.
+  let transient = false;
   const node = resolveExecutable('node', path);
   if (node) {
     const version = nodeVersionAt(node);
     if (version) facts.node = { version, path: node };
+    else if (!probeCache.has(node)) transient = true;
   }
   if (options.pnpm) {
     const pnpm = resolveExecutable('pnpm', path);
-    if (pnpm)
-      try {
-        const out = execFileSync(pnpm, ['--version'], {
-          cwd: tmpdir(),
-          encoding: 'utf8',
-          timeout: PROBE_TIMEOUT_MS,
-          stdio: ['ignore', 'pipe', 'ignore'],
-          env: { PATH: path ?? '', HOME: tmpdir(), COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' },
-        });
-        const version = /(\d+\.\d+\.\d+)/.exec(out)?.[1];
-        if (version) facts.pnpm = { version, path: pnpm };
-      } catch {
-        /* pnpm не отвечает — версия неизвестна */
-      }
+    if (pnpm) {
+      const probe = probeVersion(
+        pnpm,
+        ['--version'],
+        { PATH: path ?? '', HOME: tmpdir(), COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' },
+        /(\d+\.\d+\.\d+)/,
+      );
+      if ('version' in probe) facts.pnpm = { version: probe.version, path: pnpm };
+      else if ('transient' in probe) transient = true;
+    }
   }
-  factsCache.set(key, facts);
+  if (!transient) factsCache.set(key, facts);
   return facts;
 }
 

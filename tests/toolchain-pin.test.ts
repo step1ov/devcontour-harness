@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   cpSync,
+  symlinkSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -17,7 +18,13 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { executionPolicySchema, type EvidenceRecord } from '../src/contracts/index.ts';
 import { executionEnvironment } from '../src/environment/lifecycle.ts';
-import { ToolchainPinError, pinnedPath, resolveNodePin } from '../src/environment/toolchain-pin.ts';
+import {
+  ToolchainPinError,
+  nodeVersionAt,
+  pinnedPath,
+  resolveNodePin,
+  toolchainProbe,
+} from '../src/environment/toolchain-pin.ts';
 import { runGatesAt, type GatesAtContext } from '../src/verification/gates-at.ts';
 import { doctor } from '../src/control/doctor.ts';
 import { planProject } from '../src/init/project.ts';
@@ -370,4 +377,37 @@ test('init: предлагает policy.toolchain.node — версию .nvmrc, 
   const current = process.version.slice(1);
   assert.deepEqual(fallback.policy.toolchain, { node: current });
   assert.equal(fallback.toolchainPin?.source, 'node, запустивший init');
+});
+
+// Ревью alpha.78 T: одна медленная проба `node -v` под нагрузкой кешировалась
+// неудачей на весь процесс — закреплённый node «не установлен» до конца
+// прогона (4 теста init-lead падали вместе). Таймаут — временный сбой: повтор
+// с большим пределом, неудача не кешируется; отказ запуска — кешируется.
+test('alpha.78 T: таймаут пробы node не кешируется — повтор с большим пределом, следующий вызов узнаёт версию; ENOENT кешируется', () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-node-')));
+  const node = join(dir, 'node');
+  symlinkSync(process.execPath, node);
+  const real = toolchainProbe.exec;
+  const timeouts: number[] = [];
+  let slow = 2;
+  toolchainProbe.exec = ((file: string, args: string[], options: { timeout?: number }) => {
+    timeouts.push(options.timeout ?? 0);
+    if (slow-- > 0) throw Object.assign(new Error('spawnSync ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    return (real as (...a: unknown[]) => unknown)(file, args, options);
+  }) as typeof toolchainProbe.exec;
+  try {
+    assert.equal(nodeVersionAt(node), undefined, 'обе пробы не уложились');
+    assert.deepEqual(timeouts, [5000, 15000], 'повтор — с большим пределом');
+    assert.equal(nodeVersionAt(node), process.versions.node, 'неудача не закеширована');
+    timeouts.length = 0;
+    assert.equal(nodeVersionAt(node), process.versions.node);
+    assert.deepEqual(timeouts, [], 'успех закеширован');
+    const missing = join(dir, 'missing-node');
+    assert.equal(nodeVersionAt(missing), undefined);
+    const calls = timeouts.length;
+    assert.equal(nodeVersionAt(missing), undefined);
+    assert.equal(timeouts.length, calls, 'отказ запуска закеширован');
+  } finally {
+    toolchainProbe.exec = real;
+  }
 });
