@@ -396,6 +396,14 @@ const listed = (dirs: readonly string[]) =>
 const artifactOnly = (patch: string) =>
   `изменения попытки сохранены только файлом ${patch} (автоматически не применяются: потомки могли ещё писать в дерево)`;
 
+/**
+ * Элемент `node_modules`, в который инструменты пишут состояние (P13-1):
+ * каталог состояния задач pnpm и кэши сборщиков. В копии проверок reviewer —
+ * свой пустой каталог, не ссылка на кандидата.
+ */
+export const toolStateEntry = (entry: string) =>
+  /^\.pnpm-task-run-state/.test(entry) || ['.cache', '.vite', '.vite-temp'].includes(entry);
+
 export class Runner {
   /** Предел git update-ref приёмки внутри транзакции; конечный и короче lease. */
   static refTimeoutMs = 15000;
@@ -3969,7 +3977,8 @@ export class Runner {
    * detached на `sha` и сверенный (HEAD — `sha`, чистое дерево). Каждый
    * игнорируемый элемент проверяемого дерева (`node_modules`, `.env`,
    * `vendor/`, `dist/` …) — ссылка на него (`node_modules` — настоящий
-   * каталог со ссылками на каждый элемент, alpha.77; каталог на пути отчёта
+   * каталог со ссылками на каждый элемент, alpha.77, кроме каталогов
+   * состояния инструментов — свои пустые, alpha.78; каталог на пути отчёта
    * gate — тоже настоящий, без прежнего отчёта), и ссылка записана в
    * `.git/info/exclude` копии: `git status` копии чист, как у кандидата.
    * Подмодули копия не повторяет — тогда копии нет, проверки идут в
@@ -4049,8 +4058,21 @@ export class Runner {
         // состояния проверки пишет в копию, не в кандидата.
         if (st.isDirectory() && (holds(m) || basename(m) === 'node_modules')) {
           await mkdir(join(checkout, m));
+          const modules = basename(m) === 'node_modules';
           for (const entry of await readdir(join(cwd, m))) {
             const child = m + '/' + entry;
+            // Каталоги состояния инструментов внутри `node_modules` (P13-1):
+            // pnpm 11 пишет `.pnpm-task-run-state-v1` и отказывается от
+            // ссылки на него (ERR_PNPM_UNSAFE_TASK_RUN_STATE_PATH); кэши
+            // сборщиков (`.cache`, `.vite`) запись увела бы в кандидата. В
+            // копии — свой пустой каталог.
+            if (modules && toolStateEntry(entry)) {
+              const st = await lstat(join(cwd, child)).catch(() => undefined);
+              if (st?.isDirectory()) {
+                await mkdir(join(checkout, child));
+                continue;
+              }
+            }
             if (holds(child)) await place(child);
             else await link(join(cwd, child), join(checkout, child));
           }

@@ -207,6 +207,63 @@ const lightSpec = (
   gates,
 });
 
+// P13-1: в пилоте 13a 6 из 14 ревью не смогли запустить `pnpm run`: каталог
+// состояния задач pnpm (`node_modules/.pnpm-task-run-state-v1`, его оставил
+// writer) в копии был ссылкой на кандидата, и pnpm отказывался от него.
+test('P13-1: каталоги состояния инструментов в node_modules (pnpm task-run-state, .cache) — в копии свои пустые каталоги; запись не уходит в кандидата', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  write(ctx.repo.dir, {
+    '.gitignore': 'node_modules/\npackages/a/node_modules/\n',
+    'node_modules/dep/index.js': 'module.exports = 1;\n',
+    'node_modules/.pnpm-task-run-state-v1/state.json': '{"writer":true}\n',
+    'node_modules/.cache/tool/x.json': '{}\n',
+    'packages/a/package.json': '{}\n',
+    'packages/a/node_modules/.pnpm-task-run-state-v1/state.json': '{}\n',
+  });
+  ctx.repo.git('add', '-A');
+  ctx.repo.git('commit', '-q', '-m', 'workspace');
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-copy-')));
+  const copy = made(await ctx.runner.probeCopy(ctx.repo.dir, sha, dir));
+  for (const m of [
+    'node_modules/.pnpm-task-run-state-v1',
+    'node_modules/.cache',
+    'packages/a/node_modules/.pnpm-task-run-state-v1',
+  ]) {
+    const st = lstatSync(join(copy.cwd, m));
+    assert.ok(st.isDirectory() && !st.isSymbolicLink(), `${m} — настоящий каталог, не ссылка`);
+    assert.deepEqual(readdirSync(join(copy.cwd, m)), [], `${m} — пустой`);
+  }
+  assert.ok(lstatSync(join(copy.cwd, 'node_modules/dep')).isSymbolicLink());
+  assert.equal(ctx.repo.git('-C', copy.cwd, 'status', '--porcelain', '--untracked-files=all'), '');
+  // Проверка pnpm (`ERR_PNPM_UNSAFE_TASK_RUN_STATE_PATH`): каталог состояния —
+  // не ссылка и каталог; затем pnpm пишет в него своё состояние.
+  const script = [
+    "const fs = require('fs');",
+    "const d = 'node_modules/.pnpm-task-run-state-v1';",
+    'const st = fs.lstatSync(d);',
+    "if (st.isSymbolicLink() || !st.isDirectory()) { console.error('[ERR_PNPM_UNSAFE_TASK_RUN_STATE_PATH] Refusing'); process.exit(1); }",
+    "fs.writeFileSync(d + '/state.json', '{\"probe\":true}');",
+    "fs.mkdirSync('node_modules/.cache/tool', { recursive: true });",
+    "fs.writeFileSync('node_modules/.cache/tool/x.json', 'probe');",
+  ].join('\n');
+  const r = await new ReviewProbes(lightSpec(copy.cwd, ctx.repo.dir, dir, [])).run({
+    argv: [process.execPath, '-e', script],
+  });
+  assert.equal(r.status, 'passed', `${r.note}\n${r.stdout}\n${r.stderr}`);
+  assert.equal(
+    await readFile(join(ctx.repo.dir, 'node_modules/.pnpm-task-run-state-v1/state.json'), 'utf8'),
+    '{"writer":true}\n',
+    'состояние writer в кандидате не тронуто',
+  );
+  assert.equal(
+    await readFile(join(ctx.repo.dir, 'node_modules/.cache/tool/x.json'), 'utf8'),
+    '{}\n',
+  );
+  await copy.dispose();
+  ctx.store.close();
+});
+
 test('ревью alpha.77 H1: существующий игнорируемый reports/ кандидата — в копии настоящий каталог; отчёт gate пишется в копию, кандидат не тронут', async () => {
   const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
   write(ctx.repo.dir, {
