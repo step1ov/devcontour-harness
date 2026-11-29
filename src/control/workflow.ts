@@ -280,6 +280,20 @@ export class WorkflowQueue {
     return view ? check(view) : this.store.read(check);
   }
 
+  /** Запись в истории задания без смены стадии (отказ, отложенный до следующего цикла). */
+  note(job: WorkflowJob, event: string) {
+    this.store.transact('workflow.updated', (tx) => {
+      const current = this.guard(job, tx);
+      tx.putLocal('workflow-jobs', WorkflowQueue.owner(job.owner), job.key, {
+        ...current,
+        history: [
+          ...current.history,
+          { at: iso(this.now()), stage: job.stage, event: event.slice(0, 500) },
+        ],
+      });
+    });
+  }
+
   heartbeat(job: WorkflowJob) {
     this.store.transact('workflow.updated', (tx) => {
       const current = this.guard(job, tx);

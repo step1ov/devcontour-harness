@@ -347,6 +347,12 @@ test('ревью alpha.78 R-L3: отказ второго решения вос�
   const data = await h.run({ graph: ctx.graph, author: 'claude' });
   assert.ok(calls > 2, 'решение повторено следующим циклом');
   assert.equal(data.workflow?.status, 'completed', data.workflow?.error);
+  assert.ok(
+    (data.workflow?.history ?? []).some((e) =>
+      e.event.startsWith('repair-deferred: fixture: transient store failure'),
+    ),
+    'отложенный отказ записан в истории задания',
+  );
   assert.deepEqual(
     data.works.map((w) => [w.id, w.status]),
     [

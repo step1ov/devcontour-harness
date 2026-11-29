@@ -1492,7 +1492,16 @@ export class Harness {
         // Повтор, уже записанный в этом цикле, исполняется (ревью alpha.78
         // L3): отказ следующего решения не роняет задание графа — он
         // повторится в следующем цикле, когда очередь снова простаивает.
-        if (retried) return true;
+        if (retried) {
+          // Отказ не теряется (ревью alpha.78 LOW): запись в истории задания.
+          const message = error instanceof Error ? error.message : String(error);
+          try {
+            this.workflows.note(job, 'repair-deferred: ' + message);
+          } catch {
+            /* Запись не удалась: следующий цикл увидит тот же отказ. */
+          }
+          return true;
+        }
         throw error;
       }
       if (!decision) return retried > 0;
