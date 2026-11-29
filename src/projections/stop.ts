@@ -891,7 +891,29 @@ function workOutcome(input: Extract<StopInput, { kind: 'work' }>, retry: boolean
           actor: 'user',
           action: 'fix-environment',
         };
-      case 'needs-lead':
+      case 'needs-lead': {
+        // Остановка `gate-environment`, исчерпавшая предел незасчитанных
+        // отказов (ревью alpha.78 LOW-1): простой повтор ведущего движок
+        // отклонит — ход по исчерпанию, как у отказа окружения.
+        const route = work.leadCause === 'gate-environment' ? work.retryRoute : undefined;
+        if (route?.limit)
+          return {
+            ...ruleOutcome(
+              route.step === 'user-reset'
+                ? 'exhausted-user'
+                : route.step === 'reset'
+                  ? 'exhausted-lead-reset'
+                  : route.step === 'replan'
+                    ? 'diagnosis-split'
+                    : 'exhausted-diagnose',
+            ),
+            ...(route.step === 'replan' ? {} : { code: 'ATTEMPTS_EXHAUSTED' as const }),
+            cause: kind,
+            phase: 'claim',
+            note:
+              `Попытки работы съели отказы среды; после исправления среды ведущий разбирает их причиной environment с доказательством (harness diagnose --cause environment --evidence …) и сбрасывает попытки сам. У работы ${route.limit.ru}: ` +
+              `${route.actor === 'user' ? 'сброс — решение человека с причиной' : 'ход ведущего'} — ${route.command}.`,
+          };
         return {
           code: stopCodeOf(kind),
           cause: kind,
@@ -911,6 +933,7 @@ function workOutcome(input: Extract<StopInput, { kind: 'work' }>, retry: boolean
                   ? { text: preflightNeedsLeadText, note: preflightNeedsLeadSteps }
                   : {}),
         };
+      }
       case 'review-protocol':
       case 'unknown':
         return {

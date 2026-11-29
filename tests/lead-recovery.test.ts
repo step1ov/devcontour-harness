@@ -763,9 +763,11 @@ test('ревью C MEDIUM-2: засчитанные дефекты gate исче
 });
 
 /** Выдать попытку и дать ей истечь (сон машины: controller не продлил владение). */
-function expireOnce(e: Engine, policy: ExecutionPolicy) {
+function expireOnce(e: Engine, policy: ExecutionPolicy, clock?: { now: number }) {
   const a = e.claim('c1');
   assert.ok(a, 'попытка выдана');
+  // Часы движка идут: отказ среды заканчивается позже прежних записей.
+  if (clock) clock.now += 10;
   assert.deepEqual(e.expire(Date.now() + policy.leaseMs * 10), [a.id]);
   return a;
 }
@@ -777,7 +779,7 @@ test('P13b-2: предел незасчитанных отказов съели 
   const ctx = setup({ mode: 'lead', leadResets: 1 });
   const e = ctx.engine;
   for (let i = 0; i < 3; i++) {
-    expireOnce(e, ctx.policy);
+    expireOnce(e, ctx.policy, ctx.clock);
     if (i < 2) retryAuto(e);
   }
   assert.equal(work(e).neutralFailures, 3);
@@ -815,14 +817,19 @@ test('P13b-2: прежний разбор засчитанного отказа 
     if (i === 2) {
       // Остановка тонкого режима «сбой среды дважды подряд» — тоже отказ среды.
       const a = e.claim('c1')!;
+      ctx.clock.now += 10;
       e.fail(a.id, a.token, 'gate e2e: сбой среды дважды подряд', {
         kind: 'needs-lead',
         cause: 'gate-environment',
       });
-    } else expireOnce(e, ctx.policy);
+    } else expireOnce(e, ctx.policy, ctx.clock);
     if (i < 2) retryAuto(e);
   }
   assert.equal(work(e).neutralFailures, 3);
+  // Ревью alpha.78 LOW-1: explain у исчерпавшей предел остановки
+  // gate-environment — ход по исчерпанию (разбор), а не простой retry.
+  const x = explain(ctx);
+  assert.deepEqual([x.code, x.actor, x.action], ['ATTEMPTS_EXHAUSTED', 'lead', 'diagnose']);
   refused(
     () => e.retry('a', { reason: 'r', diagnosis: d1.diagnosis.id }, 'lead'),
     'DIAGNOSIS_REQUIRED',
@@ -837,4 +844,79 @@ test('P13b-2: прежний разбор засчитанного отказа 
     true,
   );
   assert.ok(e.claim('c1'));
+});
+
+/** Три отказа среды подряд (истёкшие владения), предел незасчитанных отказов исчерпан. */
+function exhaustByEnvironment(ctx: ReturnType<typeof setup>) {
+  for (let i = 0; i < 3; i++) {
+    expireOnce(ctx.engine, ctx.policy, ctx.clock);
+    if (i < 2) retryAuto(ctx.engine);
+  }
+  assert.equal(work(ctx.engine).neutralFailures, 3);
+}
+
+// Ревью alpha.78 HIGH-1: противоречие, записанное ведущим, держало работу
+// до человека, но новый разбор `environment` его обходил — сброс ведущего
+// снимал удержание без решения человека.
+test('ревью alpha.78 HIGH-1: нерешённое противоречие не обходится разбором environment; решает человек, после сброса оператора — снова ведущий', () => {
+  const ctx = setup({ mode: 'lead', diagnoseAfter: 2, leadResets: 2 });
+  const e = ctx.engine;
+  failOnce(e);
+  retryAuto(e);
+  exhaustByEnvironment(ctx);
+  ctx.clock.now += 10;
+  const d1 = e.diagnose('a', { cause: 'contradiction' });
+  assert.equal(d1.next, 'user-decision');
+  refused(
+    () => e.diagnose('a', { cause: 'environment', evidence: ['smoke зелёный'] }),
+    'NOT_READY',
+    /противоречивое обещание/,
+  );
+  refused(() => e.retry('a', { reason: 'r' }, 'lead'), 'NOT_READY', /ждёт решения человека/);
+  refused(
+    () => e.retry('a', { reason: 'r', diagnosis: d1.diagnosis.id }, 'lead'),
+    'NOT_READY',
+    /ждёт решения человека/,
+  );
+  assert.equal(explain(ctx).actor, 'user');
+  // Решение человека снимает противоречие.
+  e.retry('a', { reason: 'владелец выбрал вариант A' });
+  assert.ok(work(e).leadRecovery?.diagnoses.find((d) => d.id === d1.diagnosis.id)?.resolved);
+  assert.ok(e.claim('c1'), 'попытка после решения человека');
+});
+
+// Ревью alpha.78 MEDIUM-1: технический разбор, записанный ПОСЛЕ отказов
+// среды, сбрасывает сам — его гипотеза не теряется.
+test('ревью alpha.78 MEDIUM-1: разбор approach после отказов среды сбрасывает сам; разбор до них — нужен новый разбор environment', () => {
+  const ctx = setup({ mode: 'lead', diagnoseAfter: 2, leadResets: 2 });
+  const e = ctx.engine;
+  failOnce(e);
+  retryAuto(e);
+  exhaustByEnvironment(ctx);
+  ctx.clock.now += 10;
+  const d1 = e.diagnose('a', { cause: 'approach', hypothesis: 'другой подход к разбору входа' });
+  assert.equal(d1.next, 'lead-reset');
+  const r = e.retry('a', { reason: 'новый подход', diagnosis: d1.diagnosis.id }, 'lead');
+  assert.equal(r.reset?.performed, true);
+  assert.ok(e.claim('c1'));
+});
+
+test('P13b-2: циклы отказов среды — сбросы ведущего до recovery.leadResets, дальше решает человек', () => {
+  const ctx = setup({ mode: 'lead', leadResets: 2 });
+  const e = ctx.engine;
+  for (let n = 1; n <= 2; n++) {
+    exhaustByEnvironment(ctx);
+    ctx.clock.now += 10;
+    const d = e.diagnose('a', { cause: 'environment', evidence: ['smoke зелёный ' + n] });
+    assert.equal(d.next, 'lead-reset', 'цикл ' + n);
+    const r = e.retry('a', { reason: 'среда ' + n, diagnosis: d.diagnosis.id }, 'lead');
+    assert.equal(r.reset?.performed, true, 'цикл ' + n);
+  }
+  exhaustByEnvironment(ctx);
+  assert.equal(explain(ctx).actor, 'user');
+  refused(
+    () => e.retry('a', { reason: 'третий' }, 'lead'),
+    'ATTEMPTS_EXHAUSTED',
+    /Сбросы ведущего этого предела потрачены/,
+  );
 });

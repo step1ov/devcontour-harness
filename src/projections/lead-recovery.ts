@@ -19,7 +19,12 @@ type AttemptFacts = Pick<
   Partial<
     Pick<
       AttemptState,
-      'writerSplit' | 'leadCause' | 'failureFingerprint' | 'evidence' | 'environmentCause'
+      | 'writerSplit'
+      | 'leadCause'
+      | 'failureFingerprint'
+      | 'evidence'
+      | 'environmentCause'
+      | 'finishedAt'
     >
   >;
 type WorkFacts = Pick<
@@ -216,6 +221,26 @@ export const repeatedDefectPending = (work: WorkFacts, attempts: readonly Attemp
 
 export const latestDiagnosis = (work: WorkFacts) => work.leadRecovery?.diagnoses.at(-1);
 
+/**
+ * Нерешённый разбор `contradiction` или `split` текущего предела и текущей
+ * постановки (ревью alpha.78 HIGH-1): он держит работу, пока не решит
+ * человек (сброс оператора) или не согласована другая постановка, — даже
+ * если после него записан другой разбор. Новый разбор его не снимает.
+ */
+export function openDecision(work: WorkFacts): LeadDiagnosis | undefined {
+  const epoch = epochOf(work);
+  const operatorAfter = (at: string) =>
+    (work.leadRecovery?.resets ?? []).some((r) => r.by === 'operator' && r.at >= at);
+  return (work.leadRecovery?.diagnoses ?? []).findLast(
+    (d) =>
+      d.epoch === epoch &&
+      (d.cause === 'contradiction' || d.cause === 'split') &&
+      !d.resolved &&
+      d.approvedDigest === work.approvedDigest &&
+      !operatorAfter(d.at),
+  );
+}
+
 /** Разбор свежий: разбирает последний засчитанный отказ текущей редакции. */
 export function freshDiagnosis(
   work: WorkFacts,
@@ -265,11 +290,11 @@ export function leadHold(
   if (!policy.enabled) return undefined;
   if (work.status === 'done' || work.status === 'cancelled') return undefined;
   if (work.recovery && work.recovery.status !== 'closed') return undefined;
-  const fresh = freshDiagnosis(work, attempts);
-  if (fresh && !fresh.resolved && fresh.approvedDigest === work.approvedDigest) {
-    if (fresh.cause === 'split') return { kind: 'replan', diagnosis: fresh };
-    if (fresh.cause === 'contradiction') return { kind: 'contradiction', diagnosis: fresh };
-  }
+  const open = openDecision(work);
+  if (open)
+    return open.cause === 'split'
+      ? { kind: 'replan', diagnosis: open }
+      : { kind: 'contradiction', diagnosis: open };
   const pending = pendingFailures(work, attempts);
   // Тот же дефект дважды подряд — разбор до следующей попытки при любом
   // `diagnoseAfter` (alpha.71): третье продолжение того же патча не выдаётся.
@@ -323,6 +348,11 @@ export function exhaustedStep(
   if (budgetHeld) return { actor: 'user', why: 'budget' };
   const used = leadResetsUsed(work);
   if (used >= policy.leadResets) return { actor: 'user', why: 'cap' };
+  // Противоречие или разделение, ещё не решённое, — прежде любого разбора
+  // и сброса (ревью alpha.78 HIGH-1).
+  const open = openDecision(work);
+  if (open?.cause === 'contradiction') return { actor: 'user', why: 'cause', diagnosis: open };
+  if (open?.cause === 'split') return { actor: 'lead', step: 'replan', diagnosis: open };
   const fresh = freshDiagnosis(work, attempts);
   if (!fresh) {
     const pending = pendingFailures(work, attempts);
@@ -334,11 +364,18 @@ export function exhaustedStep(
       ? { actor: 'lead', step: 'diagnose', failures: env }
       : { actor: 'user', why: 'nothing' };
   }
-  // Предел незасчитанных отказов съели отказы среды ПОСЛЕ разбора, который
-  // их не разбирал (P13b-2): ход ведущего — новый разбор `environment` с
-  // доказательством исправления, а не человек по прежнему разбору.
+  // Предел незасчитанных отказов съели отказы среды, закончившиеся ПОСЛЕ
+  // разбора, который их не разбирал (P13b-2; ревью alpha.78 MEDIUM-1): ход
+  // ведущего — новый разбор `environment` с доказательством исправления, а
+  // не человек по прежнему разбору. Технический разбор, записанный после
+  // них, сбрасывает сам (его гипотеза доходит до исполнителя).
   const env = neutralFailuresExhausted(work) ? environmentFailures(work, attempts) : [];
-  if (env.length && !env.some((id) => fresh.failures.includes(id)))
+  const lastEnv = env.length ? attempts.find((a) => a.id === env.at(-1)) : undefined;
+  if (
+    env.length &&
+    !env.some((id) => fresh.failures.includes(id)) &&
+    (lastEnv?.finishedAt ?? '') > fresh.at
+  )
     return { actor: 'lead', step: 'diagnose', failures: env };
   if ((work.leadRecovery?.resets ?? []).some((r) => r.diagnosis === fresh.id))
     return { actor: 'user', why: 'repeated', diagnosis: fresh };
