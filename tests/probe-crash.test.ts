@@ -27,7 +27,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  PROBE_REAP_TRIES,
   ReviewProbes,
   probeCommand,
   probeLedger,
@@ -457,7 +456,7 @@ test('alpha.78 M4: отказ перечня при восстановлении
     calls++;
     return Promise.reject(new Error('перечень процессов не получен: ps не ответил за 20 с'));
   };
-  const first = await recoverProbeLog(log, failing);
+  const first = await recoverProbeLog(log, failing, {});
   assert.equal(calls, 1, 'перечень один на машину: после отказа прочие запуски не перебираются');
   assert.deepEqual(
     first.reapFailed.map((r) => r.runId),
@@ -476,7 +475,7 @@ test('alpha.78 M4: отказ перечня при восстановлении
     'запуски остаются незавершёнными',
   );
   assert.equal(ledger.spentMs, 2000, 'резерв засчитан');
-  const second = await recoverProbeLog(log, () => Promise.resolve([]));
+  const second = await recoverProbeLog(log, () => Promise.resolve([]), {});
   assert.deepEqual(second.reapFailed, []);
   const after = readFileSync(log, 'utf8');
   assert.equal((after.match(/"type":"abandoned"/g) ?? []).length, 2);
@@ -490,9 +489,10 @@ test('alpha.78 M4: отказ перечня при восстановлении
   );
 });
 
-// Ревью alpha.78 R4: отказ перечня — один на всё восстановление (не на журнал);
-// после PROBE_REAP_TRIES неудавшихся досмотров запуск списывается с причиной.
-test('alpha.78 R4: отказ перечня общий для журналов одного восстановления; после трёх отказов запуск списан с предупреждением', async () => {
+// Ревью alpha.78 R4, M2: отказ перечня — один на восстановление (не на
+// журнал); запуск списывается, только когда досмотр не удался у трёх разных
+// controller — вызовы reviewer одного controller не копят отметок.
+test('alpha.78 R4/M2: отказ перечня общий для журналов; повторные вызовы одного controller — одна отметка; три разных controller — списан', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'harness-probe-reap-'));
   const logs = ['a', 'b'].map((n) => join(dir, `${n}.jsonl`));
   const at = new Date().toISOString();
@@ -511,20 +511,30 @@ test('alpha.78 R4: отказ перечня общий для журналов 
     calls++;
     return Promise.reject(new Error('перечень процессов не получен'));
   };
-  for (let round = 1; round <= PROBE_REAP_TRIES; round++) {
-    const shared = {};
-    const results = [];
-    for (const log of logs) results.push(await recoverProbeLog(log, failing, shared));
-    assert.equal(calls, round, `раунд ${round}: перечень запрошен один раз на восстановление`);
-    const last = round === PROBE_REAP_TRIES;
-    for (const r of results) {
-      assert.equal(r.reapFailed.length, 1);
-      assert.equal(r.reapFailed[0]!.abandoned, last ? true : undefined);
-    }
-  }
+  const recover = async (host: string, shared: { down?: string; at?: number }) => {
+    const out = [];
+    for (const log of logs) out.push(await recoverProbeLog(log, failing, shared, host));
+    return out;
+  };
+  // Один controller, пять вызовов reviewer (каждый — своё восстановление).
+  for (let i = 0; i < 5; i++) await recover('host-1', {});
+  assert.equal(calls, 5, 'перечень запрошен раз на восстановление, а не на журнал');
   for (const log of logs) {
     const text = readFileSync(log, 'utf8');
-    assert.match(text, /"type":"abandoned".*возможно, ещё живы/);
+    assert.equal((text.match(/"type":"reap-failed"/g) ?? []).length, 1, 'одна отметка');
+    assert.doesNotMatch(text, /"type":"abandoned"/, 'один controller не списывает');
+  }
+  // Отказ помнится процессом: тот же объект состояния — без нового перечня.
+  const shared = {};
+  await recover('host-1', shared);
+  await recover('host-1', shared);
+  assert.equal(calls, 6);
+  // Второй и третий controller: всего их PROBE_REAP_TRIES.
+  await recover('host-2', {});
+  const last = await recover('host-3', {});
+  for (const r of last) assert.equal(r.reapFailed[0]!.abandoned, true);
+  for (const log of logs) {
+    assert.match(readFileSync(log, 'utf8'), /"type":"abandoned".*возможно, ещё живы/);
     assert.deepEqual((await probeLedger(log)).unfinished, [], 'списан — больше не ищется');
   }
 });

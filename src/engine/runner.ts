@@ -4437,7 +4437,6 @@ export class Runner {
 
   private async probeSpent(runs: string[], repositoryId: string, phase: string) {
     let spent = 0;
-    const shared: { down?: string } = {};
     for (const runId of runs) {
       const dir = join(this.dirOf(repositoryId), 'artifacts', runId, phase, 'review');
       const logs = [
@@ -4447,7 +4446,9 @@ export class Runner {
           .map((name) => join(dir, name, 'probes.jsonl')),
       ];
       for (const log of logs) {
-        const recovered = await recoverProbeLog(log, undefined, shared);
+        // Отказ перечня помнится процессом (ревью alpha.78 M2): каждый вызов
+        // reviewer не платит за него снова и не плодит отметок.
+        const recovered = await recoverProbeLog(log);
         spent += recovered.spentMs;
         // Процессы брошенной проверки не пересчитаны (ревью alpha.78 M4):
         // предупреждение хоста; следующее восстановление ищет их снова.

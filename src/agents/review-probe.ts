@@ -46,7 +46,7 @@ import {
   runCheck,
   sandboxBlockedHosts,
 } from '../verification/gates.ts';
-import { ReapFailure } from '../environment/process.ts';
+import { ReapFailure, hostToken } from '../environment/process.ts';
 
 /**
  * Пробные проверки reviewer под пределами harness.
@@ -1326,8 +1326,12 @@ export async function probeLedger(log: string) {
   const starts = new Map<string, { reservedMs: number; startedAt: string; pid?: number }>();
   const ended = new Map<string, number>();
   const abandoned = new Map<string, number>();
-  const reapFailed = new Map<string, number>();
+  // Хосты, чей досмотр запуска не удался (ревью alpha.78 M2): считаются
+  // разные controller, а не вызовы reviewer одного.
+  const reapHosts = new Map<string, Set<string>>();
+  let lineNo = 0;
   for (const line of text.split('\n')) {
+    lineNo++;
     if (!line.trim()) continue;
     let p: Record<string, unknown>;
     try {
@@ -1344,7 +1348,13 @@ export async function probeLedger(log: string) {
       });
     else if (p.type === 'abandoned') abandoned.set(runId, Number(p.chargedMs) || 0);
     // Отметка неудавшегося досмотра — не исход: запуск остаётся незавершённым.
-    else if (p.type === 'reap-failed') reapFailed.set(runId, (reapFailed.get(runId) ?? 0) + 1);
+    else if (p.type === 'reap-failed')
+      reapHosts.set(
+        runId,
+        (reapHosts.get(runId) ?? new Set()).add(
+          typeof p.host === 'string' ? p.host : `line-${lineNo}`,
+        ),
+      );
     else ended.set(runId, Number(p.durationMs) || 0);
   }
   let spentMs = 0;
@@ -1354,14 +1364,14 @@ export async function probeLedger(log: string) {
     reservedMs: number;
     startedAt: string;
     pid?: number;
-    /** Сколько раз досмотр его процессов не удался (`reap-failed`). */
-    reapFailures: number;
+    /** Controller (токены хоста), у которых досмотр его процессов не удался. */
+    reapHosts: string[];
   }[] = [];
   for (const [runId, start] of starts) {
     if (ended.has(runId)) continue;
     spentMs += Math.max(start.reservedMs, abandoned.get(runId) ?? 0);
     if (!abandoned.has(runId))
-      unfinished.push({ runId, ...start, reapFailures: reapFailed.get(runId) ?? 0 });
+      unfinished.push({ runId, ...start, reapHosts: [...(reapHosts.get(runId) ?? [])] });
   }
   return { spentMs, unfinished };
 }
@@ -1417,8 +1427,16 @@ async function probeProcesses(runId: string): Promise<{ pid: number; pgid: numbe
  * Строка исхода, пришедшая позже, заменяет списание фактической
  * длительностью — двойного счёта нет.
  */
-/** После стольких неудавшихся досмотров запуск списывается с предупреждением. */
+/**
+ * Досмотр не удался у стольких разных controller — запуск списывается с
+ * предупреждением (ревью alpha.78 M2: вызовы reviewer одного controller не
+ * считаются по отдельности).
+ */
 export const PROBE_REAP_TRIES = 3;
+/** Сколько помнится отказ перечня в этом процессе: повторные вызовы не платят за него снова. */
+const PROBE_REAP_DOWN_MS = 60_000;
+/** Отказ перечня этого процесса (общий для всех восстановлений в окне). */
+const processReap: { down?: string; at?: number } = {};
 
 export async function recoverProbeLog(
   log: string,
@@ -1427,7 +1445,8 @@ export async function recoverProbeLog(
    * Отказ перечня, общий для всех журналов одного восстановления (ревью
    * alpha.78 R4): нагруженный хост платит за него один раз, а не на журнал.
    */
-  shared: { down?: string } = {},
+  shared: { down?: string; at?: number } = processReap,
+  host = hostToken(),
 ) {
   const ledger = await probeLedger(log);
   if (!ledger.unfinished.length) return { ...ledger, killed: [] as number[], reapFailed: [] };
@@ -1437,6 +1456,8 @@ export async function recoverProbeLog(
   // списываются — следующее восстановление ищет их снова; перечень один на
   // машину, поэтому после отказа прочие запуски этого журнала не перебираются.
   const reapFailed: { runId: string; inventory: string; abandoned?: true }[] = [];
+  const fresh = shared.at === undefined || Date.now() - shared.at < PROBE_REAP_DOWN_MS;
+  if (!fresh) delete shared.down;
   for (const run of ledger.unfinished) {
     let inventory = shared.down;
     for (let attempt = 0; attempt < 10 && !inventory; attempt++) {
@@ -1445,6 +1466,7 @@ export async function recoverProbeLog(
         found = await list(run.runId);
       } catch (error) {
         inventory = shared.down = error instanceof Error ? error.message : String(error);
+        shared.at = Date.now();
         break;
       }
       if (!found.length) break;
@@ -1462,7 +1484,8 @@ export async function recoverProbeLog(
     }
     // Досмотр не удавался уже PROBE_REAP_TRIES раз: запуск списывается, его
     // процессы, возможно, ещё живы — это названо в строке и в результате.
-    if (inventory && run.reapFailures + 1 >= PROBE_REAP_TRIES) {
+    const hosts = new Set([...run.reapHosts, host]);
+    if (inventory && hosts.size >= PROBE_REAP_TRIES) {
       reapFailed.push({ runId: run.runId, inventory, abandoned: true });
       await appendFile(
         log,
@@ -1471,22 +1494,25 @@ export async function recoverProbeLog(
           runId: run.runId,
           chargedMs: run.reservedMs,
           at: new Date().toISOString(),
-          reason: `процессы запуска не пересчитаны ${PROBE_REAP_TRIES} раз подряд (${inventory}): запуск списан, его процессы, возможно, ещё живы`,
+          reason: `процессы запуска не пересчитаны у ${PROBE_REAP_TRIES} controller подряд (${inventory}): запуск списан, его процессы, возможно, ещё живы`,
         }) + '\n',
       );
       continue;
     }
     if (inventory) {
       reapFailed.push({ runId: run.runId, inventory });
-      await appendFile(
-        log,
-        JSON.stringify({
-          type: 'reap-failed',
-          runId: run.runId,
-          at: new Date().toISOString(),
-          inventory,
-        }) + '\n',
-      );
+      // Не больше одной отметки на запуск за жизнь controller.
+      if (!run.reapHosts.includes(host))
+        await appendFile(
+          log,
+          JSON.stringify({
+            type: 'reap-failed',
+            runId: run.runId,
+            at: new Date().toISOString(),
+            host,
+            inventory,
+          }) + '\n',
+        );
       continue;
     }
     await appendFile(
