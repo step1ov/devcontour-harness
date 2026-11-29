@@ -141,7 +141,16 @@ async function sessionRecord(dir: string, n: number): Promise<AgentRecord> {
     if (Date.now() > until) throw new Error('сессия ведущего не началась: ' + n);
     await new Promise((r) => setTimeout(r, 20));
   }
-  return JSON.parse(readFileSync(file, 'utf8')) as AgentRecord;
+  // Файл появляется до конца записи (под нагрузкой — «Unexpected end of JSON
+  // input»): разбор повторяется, пока запись не закончится.
+  for (;;) {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8')) as AgentRecord;
+    } catch (error) {
+      if (!(error instanceof SyntaxError) || Date.now() > until) throw error;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
 }
 const go = (dir: string, n: number) => writeFileSync(join(dir, `session-${n}.go`), '');
 
