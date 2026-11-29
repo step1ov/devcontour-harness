@@ -13,6 +13,7 @@ import {
   type RuntimeName,
   type WorkState,
 } from '../contracts/index.ts';
+import { providerIncomplete } from '../engine/classify.ts';
 import type { ThinKit } from './kit.ts';
 
 /** Продолжение сессии не началось: у CLI её нет (`diagnostics.sessionLost`). */
@@ -92,11 +93,22 @@ export async function planSession(
   attempt: AttemptState,
   work: WorkState,
 ): Promise<SessionPlan> {
-  const previous = kit
-    .history(attempt)
-    .filter((a) => a.id !== attempt.id && a.writerSession)
-    .at(-1)?.writerSession;
+  const sessions = kit.history(attempt).filter((a) => a.id !== attempt.id && a.writerSession);
+  const previous = sessions.at(-1)?.writerSession;
   if (!previous) return { kind: 'fresh' };
+  // Оборванный провайдером ответ (`max_output_tokens`) второй раз подряд в
+  // одной сессии (ревью alpha.78 L7): вырожденный вывод мог остаться в её
+  // истории — новая сессия со сводкой, а не третье продолжение.
+  const cut = (a: AttemptState | undefined) =>
+    a?.status === 'failed' &&
+    a.failureKind === 'environment' &&
+    a.writerSession?.id === previous.id &&
+    providerIncomplete(a.error ?? '');
+  if (cut(sessions.at(-1)) && cut(sessions.at(-2)))
+    return {
+      kind: 'fresh',
+      reason: 'ответ провайдера дважды подряд оборван (max_output_tokens) в этой сессии',
+    };
   const lead = intervention(kit, attempt, work);
   if (lead) return { kind: 'fresh', reason: lead.reason };
   if (previous.runtime !== attempt.runtime)

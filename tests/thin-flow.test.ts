@@ -506,6 +506,27 @@ test('P13-3: max_output_tokens провайдера — отказ окруже�
   assert.match(ctx.prompt(1), /Your previous handover did not complete/);
 });
 
+// Ревью alpha.78 L7: вырожденный вывод мог остаться в истории сессии —
+// второй оборванный ответ подряд в той же сессии ведёт к новой сессии.
+test('ревью alpha.78 L7: max_output_tokens второй раз подряд в одной сессии — следующая сдача в новой сессии со сводкой', async () => {
+  const cut = { providerError: 'Incomplete response returned, reason: max_output_tokens' };
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    scenario: { writer: [cut, cut, rec(implement())], reviewer: approve() },
+  });
+  await ctx.run();
+  const [first, second, third] = ctx.attempts();
+  assert.equal(first!.failureKind, 'environment', first!.error);
+  assert.equal(second!.failureKind, 'environment', second!.error);
+  assert.equal(second!.writerSession?.mode, 'resumed');
+  assert.equal(second!.writerSession?.id, first!.writerSession?.id);
+  assert.equal(third!.status, 'succeeded', third!.error);
+  assert.equal(third!.writerSession?.mode, 'fresh');
+  assert.notEqual(third!.writerSession?.id, first!.writerSession?.id);
+  assert.match(third!.writerSession?.reason ?? '', /max_output_tokens/);
+});
+
 test('P11-3: CLI ревьюера упал без ревью (таймаут провайдера) — отказ окружения, не дефект ревью исполнителя; следующая сдача принята', async () => {
   const ctx = thin({
     scenario: {
