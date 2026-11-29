@@ -4072,8 +4072,10 @@ export class Runner {
             // сборщиков (`.cache`, `.vite`) запись увела бы в кандидата. В
             // копии — свой пустой каталог.
             if (modules && toolStateEntry(entry)) {
+              // Ссылка кандидата (на каталог или в никуда) — тоже свой пустой
+              // каталог (ревью alpha.78 L2): pnpm отказался бы и от неё.
               const st = await lstat(join(cwd, child)).catch(() => undefined);
-              if (st?.isDirectory()) {
+              if (st?.isDirectory() || st?.isSymbolicLink()) {
                 await mkdir(join(checkout, child));
                 continue;
               }

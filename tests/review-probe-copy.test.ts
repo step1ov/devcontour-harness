@@ -164,6 +164,32 @@ test('P11-4: в копии проверок node_modules — настоящий 
   ctx.store.close();
 });
 
+// Ревью alpha.78 L2: каталог состояния инструмента в node_modules кандидата —
+// ссылка (на общий кэш или в никуда); в копии она не повторяется.
+test('ревью alpha.78 L2: элемент состояния инструмента — ссылка в кандидате; в копии свой пустой каталог', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  const shared = realpathSync(mkdtempSync(join(tmpdir(), 'harness-shared-cache-')));
+  write(ctx.repo.dir, {
+    '.gitignore': 'node_modules/\n',
+    'node_modules/dep/index.js': 'module.exports = 1;\n',
+  });
+  symlinkSync(shared, join(ctx.repo.dir, 'node_modules/.cache'));
+  symlinkSync(join(shared, 'missing'), join(ctx.repo.dir, 'node_modules/.pnpm-task-run-state-v1'));
+  ctx.repo.git('add', '-A');
+  ctx.repo.git('commit', '-q', '-m', 'workspace');
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-copy-')));
+  const copy = made(await ctx.runner.probeCopy(ctx.repo.dir, sha, dir));
+  for (const m of ['node_modules/.cache', 'node_modules/.pnpm-task-run-state-v1']) {
+    const st = lstatSync(join(copy.cwd, m));
+    assert.ok(st.isDirectory() && !st.isSymbolicLink(), `${m} — настоящий каталог, не ссылка`);
+    assert.deepEqual(readdirSync(join(copy.cwd, m)), []);
+  }
+  assert.equal(ctx.repo.git('-C', copy.cwd, 'status', '--porcelain', '--untracked-files=all'), '');
+  await copy.dispose();
+  ctx.store.close();
+});
+
 // Ревью alpha.77 H1: writer тонкого режима уже прогнал gates, и `reports/`
 // кандидата существует (игнорируемый). Ссылка на него в копии уводила отчёт
 // gate копии в кандидата: EPERM под write guard (пилот) или перезапись.
