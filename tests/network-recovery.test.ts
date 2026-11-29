@@ -226,6 +226,18 @@ test('NET08: writer exit 1 с EPROTO — environment, один repair:environmen
   h.close();
 });
 
+/**
+ * Вызов writer номер `n` стартует, только когда прежние `n` вызовов fixture
+ * уже взяли свои шаги сценария (счётчик — файл без блокировки: одновременные
+ * процессы под нагрузкой читали один и тот же шаг).
+ */
+async function stepTaken(ctx: Ctx, n: number) {
+  for (const end = Date.now() + 60_000; ctx.calls('claude', 'writer') < n;) {
+    if (Date.now() > end) throw new Error(`fixture: вызов ${n - 1} не взял шаг за 60 с`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
 // P13-4: две работы упали в одном цикле, и повтор получала одна: вторая ждала
 // всего повтора первой (в пилоте 13a — 24 мин на критическом пути).
 test('P13-4: две работы упали в одном цикле — обе получают повтор в нём, до вызова writer повтора', async () => {
@@ -251,8 +263,8 @@ test('P13-4: две работы упали в одном цикле — обе 
     },
   });
   const atWriter: Record<string, string>[] = [];
-  // Счётчик шагов fixture — файл: одновременные вызовы разводятся паузой,
-  // чтобы каждый получил свой шаг сценария.
+  // Счётчик шагов fixture — файл: одновременные вызовы ждут, пока прежний
+  // вызов возьмёт свой шаг (по состоянию, не паузой), — каждый получает свой.
   const h: Harness = openWith(ctx, {
     wrap: (inner) => {
       let n = 0;
@@ -267,7 +279,7 @@ test('P13-4: две работы упали в одном цикле — обе 
                 'add-farewell': v.work('add-farewell')!.status,
               })),
             );
-            if (n++ % 2) await new Promise((r) => setTimeout(r, 500));
+            await stepTaken(ctx, n++);
           }
           return inner.invoke(request, signal);
         },
@@ -331,7 +343,7 @@ test('ревью alpha.78 R-L3: отказ второго решения вос�
         runtime: inner.runtime,
         capabilities: () => inner.capabilities(),
         invoke: async (request, signal) => {
-          if (request.task === 'implement' && n++ % 2) await new Promise((r) => setTimeout(r, 500));
+          if (request.task === 'implement') await stepTaken(ctx, n++);
           return inner.invoke(request, signal);
         },
       };
