@@ -914,6 +914,9 @@ test('P13b-2: циклы отказов среды — сбросы ведуще
   }
   exhaustByEnvironment(ctx);
   assert.equal(explain(ctx).actor, 'user');
+  // Ревью alpha.78 L5: сброс — человека, фразы «ведущий … сбрасывает сам» нет.
+  assert.doesNotMatch(explain(ctx).message, /сбрасывает попытки сам/);
+  assert.match(explain(ctx).message, /сброс — решение человека/);
   refused(
     () => e.retry('a', { reason: 'третий' }, 'lead'),
     'ATTEMPTS_EXHAUSTED',
