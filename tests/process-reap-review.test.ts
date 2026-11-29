@@ -15,6 +15,7 @@ import {
   command,
   hostGone,
   hostToken,
+  processStartToken,
   processInventory,
   reapFrozenGroups,
 } from '../src/environment/process.ts';
@@ -662,19 +663,27 @@ test('alpha.78 M2/R1: reapFrozenGroups снимает остановленную
     HARNESS_PROCESS_MARK: mark(),
     HARNESS_PROCESS_HOST: `${gone}:x`,
   });
+  // Тот же pid, другой процесс (начало не совпадает) — тоже умерший хост.
+  assert.ok(hostGone(`${process.pid}:bogus`), 'pid жив, но начало другое');
+  const reused = start({
+    ...process.env,
+    HARNESS_PROCESS_MARK: mark(),
+    HARNESS_PROCESS_HOST: `${process.pid}:bogus`,
+  });
   const live = start({
     ...process.env,
     HARNESS_PROCESS_MARK: mark(),
     HARNESS_PROCESS_HOST: hostToken(),
   });
   const plain = start({ ...process.env, HARNESS_PROCESS_MARK: '' });
-  const all = [dead, live, plain];
+  const all = [dead, reused, live, plain];
   try {
     for (const pid of all) process.kill(-pid, 'SIGSTOP');
     for (let i = 0; i < 50 && !all.every((p) => state(p).includes('T')); i++)
       await new Promise((r) => setTimeout(r, 20));
     const reaped = await reapFrozenGroups();
     assert.ok(reaped.includes(dead), JSON.stringify(reaped));
+    assert.ok(reaped.includes(reused), 'pid хоста достался другому процессу — снята');
     assert.ok(!reaped.includes(live), 'группа живого хоста не тронута');
     assert.ok(!reaped.includes(plain));
     for (let i = 0; i < 50 && state(dead); i++) await new Promise((r) => setTimeout(r, 50));
@@ -689,5 +698,23 @@ test('alpha.78 M2/R1: reapFrozenGroups снимает остановленную
         } catch {
           /* уже нет */
         }
+  }
+});
+
+// Ревью alpha.78 M1: метка начала хоста на macOS — местное время `ps lstart`;
+// смена TZ между записью и проверкой делала живой хост «умершим», и его
+// замороженную группу снимал другой controller.
+test('alpha.78 M1: метка начала хоста не зависит от TZ — живой хост не «умер» после смены пояса', () => {
+  const saved = process.env.TZ;
+  try {
+    process.env.TZ = 'Asia/Tokyo';
+    const written = processStartToken(process.pid);
+    assert.ok(written, 'метка получена');
+    process.env.TZ = 'America/New_York';
+    assert.equal(processStartToken(process.pid), written);
+    assert.equal(hostGone(`${process.pid}:${written}`), false);
+  } finally {
+    if (saved === undefined) delete process.env.TZ;
+    else process.env.TZ = saved;
   }
 });

@@ -812,6 +812,16 @@ async function frozenDescendants(root: number, known: Map<number, string>, deadl
   throw failure ?? new Error('предел заморозки исчерпан');
 }
 
+/** Процесс существует (сигнал 0). */
+const alivePid = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
+
 /** Предел очередного запуска утилиты перечня в остатке бюджета (не меньше 1 с). */
 const inventoryLimit = (wanted: number, deadline: number) => {
   const left = deadline - Date.now();
@@ -887,20 +897,25 @@ export async function reapFrozenGroups(): Promise<number[]> {
   return [...groups];
 }
 
-/** Метка начала процесса по данным ОС; пустая — узнать нельзя. */
-function startOf(pid: number): string {
+/**
+ * Метка начала процесса по данным ОС; пустая — узнать нельзя. На macOS —
+ * секунды эпохи из `ps -o lstart=` в UTC (ревью alpha.78 M1): местное время
+ * зависело бы от TZ хоста, и смена пояса между записью и проверкой делала
+ * живой хост «умершим».
+ */
+export function processStartToken(pid: number): string {
   try {
     if (process.platform === 'linux') {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
       return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
     }
-    return spawnSync(osTool('ps'), ['-o', 'lstart=', '-p', String(pid)], {
+    const out = spawnSync(osTool('ps'), ['-o', 'lstart=', '-p', String(pid)], {
       encoding: 'utf8',
-      env: osToolEnv(),
+      env: { ...osToolEnv(), TZ: 'UTC' },
       timeout: 2000,
-    })
-      .stdout.trim()
-      .replace(/\s+/g, '_');
+    }).stdout.trim();
+    const at = Date.parse(out + ' UTC');
+    return out && Number.isFinite(at) ? String(Math.floor(at / 1000)) : '';
   } catch {
     return '';
   }
@@ -908,7 +923,7 @@ function startOf(pid: number): string {
 let host: string | undefined;
 /** `<pid>:<начало>` этого процесса — владелец меток его команд. */
 export function hostToken(): string {
-  return (host ??= `${process.pid}:${startOf(process.pid)}`);
+  return (host ??= `${process.pid}:${processStartToken(process.pid)}`);
 }
 /** Хост метки умер: pid не существует или принадлежит другому процессу. */
 export function hostGone(token: string): boolean {
@@ -921,7 +936,7 @@ export function hostGone(token: string): boolean {
     return (error as NodeJS.ErrnoException).code === 'ESRCH';
   }
   if (!m[2]) return false;
-  const now = startOf(pid);
+  const now = processStartToken(pid);
   return !!now && now !== m[2];
 }
 
@@ -1117,7 +1132,11 @@ async function sweep(
     killAll();
     // Возрождающиеся потомки не растягивают остановку сверх бюджета (ревью
     // alpha.78 R3): остаток — пережившие.
-    if (deadline - Date.now() < 1000) return { survivors: left, starts };
+    if (deadline - Date.now() < 1000) {
+      // Только что остановленные — не пережившие: короткая пауза и сверка.
+      await new Promise((r) => setTimeout(r, 200));
+      return { survivors: left.filter(alivePid), starts };
+    }
     await new Promise((r) => setTimeout(r, 100));
   }
   return { survivors: left, starts };
