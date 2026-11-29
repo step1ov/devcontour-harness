@@ -27,6 +27,7 @@ import {
   uncountedStop,
   type AttemptState,
   type RuntimeRequest,
+  regressionAfterReview,
 } from '../contracts/index.ts';
 import { gateFeedback } from '../engine/gate-feedback.ts';
 import { countedFailure } from '../projections/lead-recovery.ts';
@@ -262,12 +263,20 @@ export function regressionDelta(
   return { regressed, ...(counted !== previous ? { regressedEarlier: true } : {}) };
 }
 
-/** Регрессионные gates попытки, чья последняя запись — провал. */
+/**
+ * Регрессионные gates попытки, чья последняя запись — провал ПОСЛЕ
+ * одобренного ревью (ревью alpha.78 M1): регрессионный gate, который
+ * профиль ставит раньше своего, исполняется до ревью, и его провал —
+ * обычный провал gate, а не «ревью одобрило, но…».
+ */
 function failedRegression(a: AttemptState): string[] {
   const regression = new Set(a.regressionGates ?? []);
+  const approved = a.evidence.findIndex((e) => e.kind === 'review' && e.passed);
+  if (approved < 0) return [];
   const last = new Map<string, boolean>();
-  for (const e of a.evidence)
-    if (e.kind === 'test' && !e.consumer && regression.has(e.gate)) last.set(e.gate, e.passed);
+  for (const [i, e] of a.evidence.entries())
+    if (i > approved && e.kind === 'test' && !e.consumer && regression.has(e.gate))
+      last.set(e.gate, e.passed);
   return [...last].filter(([, passed]) => !passed).map(([gate]) => gate);
 }
 
@@ -433,9 +442,11 @@ async function verify(
       // Иначе он шёл после своих и мог отменить их результат (генерация SDK
       // удаляла собранный своим gate `dist`, и сборка после одобренного ревью
       // падала). После ревью — только регрессионные gates за последним своим.
-      const lastOwn = applicable.findLastIndex((g) => !regression.has(g.id));
       const late = new Set(
-        applicable.filter((g, i) => regression.has(g.id) && i > lastOwn).map((g) => g.id),
+        regressionAfterReview(
+          applicable.map((g) => g.id),
+          [...regression],
+        ),
       );
       await kit.verifyGenerated(
         at,

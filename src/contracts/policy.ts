@@ -1602,6 +1602,20 @@ export function orderGateScope(
   };
 }
 
+/**
+ * Регрессионные gates, которые тонкий режим исполняет после одобренного
+ * ревью (alpha.78, P13b-5): стоящие в порядке `ordered` (порядок профиля)
+ * за последним своим gate. Прочие регрессионные идут до ревью на своём месте.
+ */
+export function regressionAfterReview(
+  ordered: readonly string[],
+  regression: readonly string[],
+): string[] {
+  const set = new Set(regression);
+  const lastOwn = ordered.findLastIndex((id) => !set.has(id));
+  return ordered.filter((id, i) => set.has(id) && i > lastOwn);
+}
+
 /** Имена переменных, которые MCP-серверы профиля получают по имени от CLI. */
 export const mcpEnvironment = (profile?: { mcp: Record<string, McpServer> }) => ({
   inherit: [

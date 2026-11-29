@@ -86,6 +86,7 @@ import {
   WRITER_TRIAGE_TEXT,
   researchText,
   type RuntimeRequest,
+  regressionAfterReview,
 } from '../contracts/index.ts';
 import { changedFacts, resolvedHostFiles } from './infra-guard.ts';
 import { git, hostGitArgs } from '../environment/process.ts';
@@ -4637,7 +4638,16 @@ export class Runner {
       ...this.notes(attempt, true, sha),
       ...(await this.hostNotes(work, attempt, true)),
       ...(unchanged ? [ALREADY_SATISFIED_REVIEW_NOTE] : []),
-      ...(after.length ? [regressionReviewText(after)] : []),
+      // Только регрессионные gates за последним своим идут после одобрения
+      // (ревью alpha.78 M1); прочие harness исполняет до ревью.
+      ...((late) => (late.length ? [regressionReviewText(late)] : []))(
+        regressionAfterReview(
+          ordered(repo.gates, attempt.requiredGates ?? repo.gates.map((g) => g.id)).map(
+            (g) => g.id,
+          ),
+          after,
+        ),
+      ),
       // Новые файлы, убранные из кандидата как выходы gates исполнителя (P11-5).
       ...((dropped) => (dropped.length ? [droppedOutputsReviewText(dropped)] : []))(
         await droppedGateOutputs(artifacts),

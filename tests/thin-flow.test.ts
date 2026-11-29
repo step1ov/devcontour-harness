@@ -793,6 +793,58 @@ test('P13b-5: порядок профиля сохраняется — регр�
   assert.ok(at('web-build')[0]! > review, 'регрессионный gate за последним своим — после ревью');
 });
 
+// Ревью alpha.78 M1: регрессионный gate раньше своего упал ДО ревью — writer
+// не должен слышать «ревью одобрило прошлую сдачу», а reviewer — что этот
+// gate исполняется после одобрения.
+test('ревью alpha.78 M1: провал регрессионного gate до ревью — обычный провал gate, без «ревью одобрило»; reviewer слышит только о поздних', async () => {
+  const sh = (script: string) => ['/bin/sh', '-c', script];
+  const ctx = thin({
+    files: { '.gitignore': 'dist/\n' },
+    scenario: {
+      writer: [
+        rec(implement({ 'src/greet.js': greet, 'src/flag.txt': 'x\n' })),
+        rec({ ...implement({}), remove: ['src/flag.txt'] }),
+      ],
+      reviewer: rec(approve()),
+    },
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates = [
+        ...p.repositories[0].gates,
+        {
+          id: 'sdk-generation',
+          kind: 'check',
+          dependsOn: [],
+          command: sh(
+            'if [ -f src/flag.txt ]; then echo "Error: generation drift in src/flag.txt" >&2; exit 1; fi',
+          ),
+        },
+        { id: 'sdk-build', kind: 'check', dependsOn: [], command: sh('true') },
+        { id: 'legacy-suite', kind: 'check', dependsOn: [], command: sh('true') },
+      ];
+    },
+    graph: (g: Record<string, any>) => {
+      g.orders[0].gates = ['unit', 'sdk-build'];
+      g.orders[0].regressionGates = ['sdk-generation', 'legacy-suite'];
+    },
+  });
+  await ctx.run();
+  const [first, second] = ctx.attempts();
+  assert.equal(first!.failureKind, 'gate', first!.error);
+  assert.match(first!.error ?? '', /sdk-generation/);
+  assert.equal(positions(first!, 'unit').review, -1, 'ревью не было');
+  assert.equal(second!.status, 'succeeded', second!.error);
+  const resume = ctx.prompt(1);
+  assert.doesNotMatch(resume, /The review approved/, 'ревью не одобряло');
+  assert.match(resume, /generation drift/, 'обычный хвост провала gate');
+  const own = basename(ctx.scenarioPath) + '.';
+  const review = readdirSync(dirname(ctx.scenarioPath))
+    .filter((f) => f.startsWith(own) && /\.reviewer\.\d+\.prompt$/.test(f))
+    .map((f) => readFileSync(join(dirname(ctx.scenarioPath), f), 'utf8'))
+    .find((r) => r.includes('Review commit:'))!;
+  assert.match(review, /The harness runs the regression gates legacy-suite after approval/);
+  assert.doesNotMatch(review, /regression gates [^.]*sdk-generation[^.]* after approval/);
+});
+
 test('R3: отказ ревью — регрессионные gates не исполнялись; следующая сдача — заново', async () => {
   const ctx = withRegression({
     scenario: {

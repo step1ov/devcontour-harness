@@ -66,7 +66,7 @@ export interface ThinDelta {
  * исполняет их после одобренного ревью; writer их не гоняет.
  */
 export function regressionGatesText(ids: readonly string[]): string {
-  return `Regression gates of this order: ${ids.join(', ')}. They check suites of other works on the target that this work must not break. They are not yours to run: the harness runs them on the merge after the review approves, before accepting; a failure comes back to you with its output.`;
+  return `Regression gates of this order: ${ids.join(', ')}. They check suites of other works on the target that this work must not break. They are not yours to run: the harness runs them on the merge in the profile's gate order — those after your last gate run after the review approves, before accepting; a failure comes back to you with its output.`;
 }
 
 /** Reviewer тонкого режима: регрессионные gates — у harness после одобрения. */
