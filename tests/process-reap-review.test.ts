@@ -14,6 +14,7 @@ import {
   ReapFailure,
   command,
   processInventory,
+  reapFrozenGroups,
 } from '../src/environment/process.ts';
 import { redactor } from '../src/environment/redaction.ts';
 import {
@@ -551,8 +552,120 @@ test('alpha.78: опрос родства не получил ни одной т
     assert.ok(child > 0);
     for (let i = 0; i < 50 && alive(child); i++) await new Promise((r) => setTimeout(r, 100));
     assert.equal(alive(child), false, 'отсоединённый потомок остановлен');
-    assert.deepEqual(timeouts.slice(0, 2), [10000, 20000], 'повтор снимка — с большим пределом');
+    assert.deepEqual(timeouts.slice(0, 2), [5000, 10000], 'повтор снимка — с большим пределом');
   } finally {
+    try {
+      child ||= Number(readFileSync(pidFile, 'utf8').trim());
+    } catch {
+      /* потомок не запускался */
+    }
     if (child && alive(child)) process.kill(child, 'SIGKILL');
+  }
+});
+
+// Ревью alpha.78 M1, L7: ни один снимок замороженной группы не получен —
+// отсоединённого потомка уже не найти, и досмотр после выхода «чист». Исход —
+// отказ остановки (ReapFailure), а не «потомков нет»; родитель не остаётся
+// остановленным (SIGSTOP снят).
+test('alpha.78: все снимки замороженной группы не получены — ReapFailure с причиной; группа не остаётся остановленной', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'harness-reap-frozen-'));
+  const pidFile = join(root, 'child.pid');
+  const selfFile = join(root, 'self.pid');
+  const state = (pid: string) => {
+    try {
+      return execFileSync('ps', ['-o', 'stat=', '-p', pid], { encoding: 'utf8' }).trim();
+    } catch {
+      return '';
+    }
+  };
+  const stopped = () => {
+    try {
+      return state(readFileSync(selfFile, 'utf8').trim()).includes('T');
+    } catch {
+      return false;
+    }
+  };
+  let frozen = false;
+  const flaky = {
+    tool: ((file: string, args: string[], timeout: number, partial?: number) => {
+      if (args.includes('pid=,ppid=,lstart=')) {
+        frozen ||= stopped();
+        // Опрос и все снимки замороженной группы — не получены; досмотр после
+        // выхода (группа уже снята) — как есть.
+        if (!frozen || stopped()) return Promise.resolve({ error: 'ps не ответил за 10 с' });
+      }
+      return inventory.tool(file, args, timeout, partial);
+    }) as typeof processInventory.tool,
+  };
+  const detach = `require('fs').writeFileSync(${JSON.stringify(selfFile)},String(process.pid));const c=require('child_process').spawn('sleep',['600'],{detached:true,stdio:'ignore'});require('fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));c.unref();setInterval(()=>{},1000)`;
+  let child = 0;
+  try {
+    const error = await withInventory(flaky, () =>
+      caught(
+        command([process.execPath, '-e', detach], process.cwd(), {
+          contain: true,
+          timeoutMs: 1500,
+        }),
+      ),
+    );
+    assert.ok(frozen, 'группа замораживалась');
+    assert.ok(error instanceof ReapFailure, String(error));
+    assert.match(error.inventory ?? '', /дерево замороженной группы не снято/);
+    child = Number(readFileSync(pidFile, 'utf8').trim());
+    const self = readFileSync(selfFile, 'utf8').trim();
+    assert.ok(!state(self).includes('T'), 'родитель не остался остановленным');
+  } finally {
+    // Потомок — из файла и при провале утверждений: тест его не оставляет.
+    try {
+      child ||= Number(readFileSync(pidFile, 'utf8').trim());
+      if (child) process.kill(child, 'SIGKILL');
+    } catch {
+      /* уже нет */
+    }
+  }
+});
+
+// Ревью alpha.78 M2: хост погиб посреди заморозки — группа своей сессии
+// осталась остановленной. Новый controller при старте снимает меченые
+// остановленные группы; остановленный процесс без метки не трогается.
+test('alpha.78 M2: reapFrozenGroups снимает остановленную группу с меткой harness, без метки — не трогает', async () => {
+  const { spawn } = await import('node:child_process');
+  const { randomUUID } = await import('node:crypto');
+  const start = (env: NodeJS.ProcessEnv) => {
+    const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      detached: true,
+      stdio: 'ignore',
+      env,
+    });
+    c.unref();
+    return c.pid!;
+  };
+  const state = (pid: number) => {
+    try {
+      return execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+    } catch {
+      return '';
+    }
+  };
+  const marked = start({ ...process.env, HARNESS_PROCESS_MARK: randomUUID() });
+  const plain = start({ ...process.env, HARNESS_PROCESS_MARK: '' });
+  try {
+    for (const pid of [marked, plain]) process.kill(-pid, 'SIGSTOP');
+    for (let i = 0; i < 50 && !state(marked).includes('T'); i++)
+      await new Promise((r) => setTimeout(r, 20));
+    const reaped = await reapFrozenGroups();
+    assert.ok(reaped.includes(marked), JSON.stringify(reaped));
+    assert.ok(!reaped.includes(plain));
+    for (let i = 0; i < 50 && state(marked); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(state(marked), '', 'меченая остановленная группа снята');
+    assert.match(state(plain), /T/, 'без метки — не тронута');
+  } finally {
+    for (const pid of [marked, plain])
+      for (const signal of ['SIGKILL', 'SIGCONT'] as const)
+        try {
+          process.kill(-pid, signal);
+        } catch {
+          /* уже нет */
+        }
   }
 });

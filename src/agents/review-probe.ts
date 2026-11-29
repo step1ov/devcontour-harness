@@ -1342,6 +1342,8 @@ export async function probeLedger(log: string) {
         ...(typeof p.pid === 'number' ? { pid: p.pid } : {}),
       });
     else if (p.type === 'abandoned') abandoned.set(runId, Number(p.chargedMs) || 0);
+    // Отметка неудавшегося досмотра — не исход: запуск остаётся незавершённым.
+    else if (p.type === 'reap-failed') continue;
     else ended.set(runId, Number(p.durationMs) || 0);
   }
   let spentMs = 0;
@@ -1377,7 +1379,7 @@ async function probeProcesses(runId: string): Promise<{ pid: number; pgid: numbe
   // растущим пределом, затем отказ — вызывающий запишет, что досмотра не было.
   let stdout: string | undefined;
   let failure = '';
-  for (let i = 0; i < 3 && stdout === undefined; i++)
+  for (let i = 0; i < 2 && stdout === undefined; i++)
     stdout = await new Promise<string | undefined>((resolve) =>
       execFile(
         'ps',
@@ -1406,19 +1408,24 @@ async function probeProcesses(runId: string): Promise<{ pid: number; pgid: numbe
  * Строка исхода, пришедшая позже, заменяет списание фактической
  * длительностью — двойного счёта нет.
  */
-export async function recoverProbeLog(log: string) {
+export async function recoverProbeLog(log: string, list = probeProcesses) {
   const ledger = await probeLedger(log);
-  if (!ledger.unfinished.length) return { ...ledger, killed: [] as number[] };
+  if (!ledger.unfinished.length) return { ...ledger, killed: [] as number[], reapFailed: [] };
   const ownGroup = process.pid;
   const killed: number[] = [];
-  let inventory: string | undefined;
+  // Запуски, чьи процессы не удалось пересчитать (ревью alpha.78 M4): не
+  // списываются — следующее восстановление ищет их снова; перечень один на
+  // машину, поэтому после отказа прочие запуски этого журнала не перебираются.
+  const reapFailed: { runId: string; inventory: string }[] = [];
+  let down: string | undefined;
   for (const run of ledger.unfinished) {
-    for (let attempt = 0; attempt < 10; attempt++) {
+    let inventory = down;
+    for (let attempt = 0; attempt < 10 && !inventory; attempt++) {
       let found: { pid: number; pgid: number }[];
       try {
-        found = await probeProcesses(run.runId);
+        found = await list(run.runId);
       } catch (error) {
-        inventory = error instanceof Error ? error.message : String(error);
+        inventory = down = error instanceof Error ? error.message : String(error);
         break;
       }
       if (!found.length) break;
@@ -1434,6 +1441,19 @@ export async function recoverProbeLog(log: string) {
       }
       await new Promise((r) => setTimeout(r, 100));
     }
+    if (inventory) {
+      reapFailed.push({ runId: run.runId, inventory });
+      await appendFile(
+        log,
+        JSON.stringify({
+          type: 'reap-failed',
+          runId: run.runId,
+          at: new Date().toISOString(),
+          inventory,
+        }) + '\n',
+      );
+      continue;
+    }
     await appendFile(
       log,
       JSON.stringify({
@@ -1442,11 +1462,10 @@ export async function recoverProbeLog(log: string) {
         chargedMs: run.reservedMs,
         at: new Date().toISOString(),
         reason: 'controller завершился до исхода проверки: засчитан весь резерв',
-        ...(inventory ? { inventory } : {}),
       }) + '\n',
     );
   }
-  return { ...ledger, killed: [...new Set(killed)], ...(inventory ? { inventory } : {}) };
+  return { ...ledger, killed: [...new Set(killed)], reapFailed };
 }
 
 /**

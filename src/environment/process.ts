@@ -237,23 +237,42 @@ export async function command(
       killTimer.unref();
     };
     let freezing: Promise<void> | undefined;
+    // Отказ снимка замороженной группы (ревью alpha.78 M1): без снимка
+    // отсоединённого потомка уже не найти — исход не «потомков нет».
+    let freezeFailure: string | undefined;
+    // Один бюджет остановки на заморозку и досмотр (ревью alpha.78 M3).
+    let stopDeadline: number | undefined;
+    let frozenPending = false;
     const stop = () => {
       processTree ??= captureProcessTree(child.pid);
       if (freezing) return;
+      stopDeadline ??= Date.now() + STOP_BUDGET_MS;
       // Сдерживаемая команда (ревью alpha.78): группа сначала замораживается
       // (SIGSTOP), и дерево её потомков снимается строгим перечнем, пока
       // родители живы. Иначе отсоединённый потомок (своя группа, системный
       // бинарь, чьё окружение `ps -E` не показывает) после гибели родителя
       // уходил к launchd, и его не находили ни родство, ни метка, если опрос
       // под нагрузкой не успел его заметить.
-      if (mark && child.pid && process.platform !== 'win32') {
+      // Уже вышедшую команду не замораживают (ревью alpha.78 L6): досмотр —
+      // за `finish`.
+      const exited = child.exitCode !== null || child.signalCode !== null;
+      if (mark && child.pid && !exited && process.platform !== 'win32') {
+        const group = child.pid;
         signalGroup('SIGSTOP');
-        freezing = frozenDescendants(child.pid, seen)
+        frozenGroups.add(group);
+        frozenPending = true;
+        freezing = frozenDescendants(group, seen, Date.now() + FREEZE_LIMIT_MS)
           .then((found) => {
             for (const [pid, start] of found) seen.set(pid, start);
           })
-          .catch(() => undefined)
-          .finally(terminate);
+          .catch((error: unknown) => {
+            freezeFailure = `дерево замороженной группы не снято: ${error instanceof Error ? error.message : String(error)}`;
+          })
+          .finally(() => {
+            frozenPending = false;
+            terminate();
+            frozenGroups.delete(group);
+          });
         return;
       }
       freezing = Promise.resolve();
@@ -273,7 +292,9 @@ export async function command(
     let polling = false;
     const poll = mark
       ? setInterval(() => {
-          if (polling || !child.pid) return;
+          // Пока снимается замороженная группа, опрос не мешает строгому
+          // перечню (ревью alpha.78 L8).
+          if (polling || frozenPending || !child.pid) return;
           polling = true;
           void descendants(child.pid, seen)
             .then((found) => {
@@ -326,8 +347,15 @@ export async function command(
         ))
           seen.set(pid, start);
       const { starts, ...swept } = mark
-        ? await sweep(mark, seen, dirs, Date.parse(startedAt))
+        ? await sweep(
+            mark,
+            seen,
+            dirs,
+            Date.parse(startedAt),
+            stopDeadline ?? Date.now() + STOP_BUDGET_MS,
+          )
         : { survivors: [] as number[], starts: new Map<number, string>() };
+      if (freezeFailure && !swept.inventory) swept.inventory = freezeFailure;
       if (swept.survivors.length)
         recordSurvivors(
           lease,
@@ -767,15 +795,72 @@ export async function processTable(
  * таблица повторяется с растущим пределом, до `INVENTORY_TRIES` раз; так и не
  * полученная — отказ (досмотр остаётся за `sweep`).
  */
-async function frozenDescendants(root: number, known: Map<number, string>) {
-  let failure: unknown;
-  for (let i = 0; i < INVENTORY_TRIES; i++)
+async function frozenDescendants(root: number, known: Map<number, string>, deadline: number) {
+  let failure: Error | undefined;
+  for (let i = 0; i < INVENTORY_TRIES; i++) {
+    const limit = inventoryLimit(FREEZE_TIMEOUT_MS * 2 ** i, deadline);
+    if (limit <= 0) break;
     try {
-      return descendantsOf(root, known, await processTable(true, INVENTORY_TIMEOUT_MS * 2 ** i));
+      return descendantsOf(root, known, await processTable(true, limit));
     } catch (error) {
-      failure = error;
+      failure = error instanceof Error ? error : new Error(String(error));
     }
-  throw failure instanceof Error ? failure : new Error(String(failure));
+  }
+  throw failure ?? new Error('предел заморозки исчерпан');
+}
+
+/** Предел очередного запуска утилиты перечня в остатке бюджета (не меньше 1 с). */
+const inventoryLimit = (wanted: number, deadline: number) => {
+  const left = deadline - Date.now();
+  return left < 1000 ? 0 : Math.min(wanted, left);
+};
+
+/**
+ * Замороженные группы этого процесса (ревью alpha.78 M2): при выходе хоста
+ * они получают SIGCONT и SIGKILL — иначе группа своей сессии осталась бы
+ * остановленной навсегда (ядро не будит осиротевшую группу).
+ */
+const frozenGroups = new Set<number>();
+process.on('exit', () => {
+  for (const group of frozenGroups)
+    for (const signal of ['SIGKILL', 'SIGCONT'] as const)
+      try {
+        process.kill(-group, signal);
+      } catch {
+        /* уже нет */
+      }
+});
+
+/**
+ * Группы с меткой harness, оставшиеся остановленными (SIGSTOP) после гибели
+ * хоста посреди заморозки (ревью alpha.78 M2): SIGKILL и SIGCONT всей
+ * группе. Остановленной меченую группу держит только остановка harness,
+ * и та — секунды; лучшая попытка, отказ перечня не роняет вызывающего.
+ */
+export async function reapFrozenGroups(): Promise<number[]> {
+  if (process.platform === 'win32') return [];
+  const listed = await processInventory.tool(
+    osTool('ps'),
+    ['-Eww', '-ax', '-o', 'pid=,pgid=,stat=,command='],
+    INVENTORY_TIMEOUT_MS,
+  );
+  if ('error' in listed) return [];
+  const groups = new Set<number>();
+  for (const line of listed.stdout.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+    if (!m || Number(m[1]) === process.pid || !m[3]!.includes('T')) continue;
+    if (!/(?:^|\s)HARNESS_PROCESS_MARK=[0-9a-f-]{36}(?:\s|$)/.test(m[4]!)) continue;
+    const group = Number(m[2]);
+    if (group > 1 && group !== process.pid && !frozenGroups.has(group)) groups.add(group);
+  }
+  for (const group of groups)
+    for (const signal of ['SIGKILL', 'SIGCONT'] as const)
+      try {
+        process.kill(-group, signal);
+      } catch {
+        /* уже нет */
+      }
+  return [...groups];
 }
 /** Потомки процесса и уже замеченных потомков, с временем старта. */
 async function descendants(root: number, known: Map<number, string>) {
@@ -887,8 +972,17 @@ export const processInventory: {
  * и отсоединённый потомок проверки переживал её).
  */
 export const INVENTORY_TRIES = 4;
-/** Предел первого запуска `ps` перечня; повторы — 2×, 4×, 8×. */
+/** Предел первого запуска `ps` перечня; повторы — 2×, 4×, 8× в остатке бюджета. */
 const INVENTORY_TIMEOUT_MS = 10000;
+/**
+ * Бюджет одной остановки: заморозка и досмотр потомков вместе (ревью alpha.78
+ * M3) — не растягивают остановку попытки и `runner.stop()` на минуты.
+ */
+export const STOP_BUDGET_MS = 90_000;
+/** Заморозка группы — не дольше (ревью alpha.78 M2): затем остановка всё равно идёт. */
+const FREEZE_LIMIT_MS = 15_000;
+/** Предел первого снимка замороженной группы; повтор — вдвое, в пределе заморозки. */
+const FREEZE_TIMEOUT_MS = 5000;
 /**
  * Остановить всех потомков команды; вернуть тех, кто пережил попытки, и —
  * если перечень так и не получен — почему. Перечень не получен — не «живых
@@ -899,16 +993,28 @@ async function sweep(
   seen: Map<number, string>,
   dirs: string[],
   since: number,
+  deadline = Date.now() + STOP_BUDGET_MS,
 ): Promise<{ survivors: number[]; inventory?: string; starts: Map<number, string> }> {
   let left: number[] = [];
   let failures = 0;
+  const killAll = () => {
+    for (const pid of left)
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        /* Already gone. */
+      }
+  };
   // Время старта по последней полученной таблице: по нему запись о
   // пережившем процессе отличает его от нового с тем же PID.
   let starts = new Map<number, string>();
   for (let attempt = 0; attempt < 20; attempt++) {
     const scale = 2 ** failures;
+    // Бюджет остановки (ревью alpha.78 M3): каждый предел — в его остатке.
+    const limit = (base: number) => Math.max(1000, inventoryLimit(base * scale, deadline));
     try {
-      const rows = await processTable(true, INVENTORY_TIMEOUT_MS * scale);
+      if (failures && deadline - Date.now() < 1000) throw new Error('бюджет остановки исчерпан');
+      const rows = await processTable(true, limit(INVENTORY_TIMEOUT_MS));
       const table = new Map(rows.map((r) => [r.pid, r.start]));
       starts = table;
       // Замеченный опросом потомок — только если это тот же процесс, а
@@ -920,13 +1026,13 @@ async function sweep(
       // когда другой не получен (тогда попытка повторяется).
       let failed: Error | undefined;
       try {
-        for (const pid of await processInventory.marked(mark, INVENTORY_TIMEOUT_MS * scale))
+        for (const pid of await processInventory.marked(mark, limit(INVENTORY_TIMEOUT_MS)))
           found.add(pid);
       } catch (error) {
         failed = error instanceof Error ? error : new Error(String(error));
       }
       try {
-        for (const pid of await inside(dirs, since, rows, 15000 * scale)) found.add(pid);
+        for (const pid of await inside(dirs, since, rows, limit(15000))) found.add(pid);
       } catch (error) {
         failed ??= error instanceof Error ? error : new Error(String(error));
       }
@@ -937,23 +1043,15 @@ async function sweep(
       // повторяется, а не объявляется отказом с первого раза. Уже известные
       // потомки останавливаются и между попытками.
       const reason = error instanceof Error ? error.message : String(error);
-      if (++failures >= INVENTORY_TRIES) return { survivors: left, inventory: reason, starts };
-      for (const pid of left)
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          /* Already gone. */
-        }
+      // Найденное и в последней попытке останавливается (ревью alpha.78 L5).
+      killAll();
+      if (++failures >= INVENTORY_TRIES || deadline - Date.now() < 1000)
+        return { survivors: left, inventory: reason, starts };
       await new Promise((r) => setTimeout(r, 500 * failures));
       continue;
     }
     if (!left.length) return { survivors: [], starts };
-    for (const pid of left)
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {
-        /* Already gone. */
-      }
+    killAll();
     await new Promise((r) => setTimeout(r, 100));
   }
   return { survivors: left, starts };

@@ -437,3 +437,54 @@ for (const c of restartCases)
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+// Ревью alpha.78 M4: перечень процессов не получен при восстановлении журнала
+// проверок — запуск не списывается (иначе его процессы больше не искали бы),
+// отметка — своя на каждый запуск; следующее восстановление ищет снова.
+test('alpha.78 M4: отказ перечня при восстановлении — reap-failed вместо abandoned на каждый запуск; повтор восстановления списывает', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-probe-reap-'));
+  const log = join(dir, 'probes.jsonl');
+  const at = new Date().toISOString();
+  writeFileSync(
+    log,
+    ['r1', 'r2']
+      .map((runId) => JSON.stringify({ type: 'start', runId, reservedMs: 1000, startedAt: at }))
+      .join('\n') + '\n',
+  );
+  let calls = 0;
+  const failing = () => {
+    calls++;
+    return Promise.reject(new Error('перечень процессов не получен: ps не ответил за 20 с'));
+  };
+  const first = await recoverProbeLog(log, failing);
+  assert.equal(calls, 1, 'перечень один на машину: после отказа прочие запуски не перебираются');
+  assert.deepEqual(
+    first.reapFailed.map((r) => r.runId),
+    ['r1', 'r2'],
+  );
+  const lines = readFileSync(log, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l) as { type: string; runId: string; inventory?: string });
+  assert.ok(!lines.some((l) => l.type === 'abandoned'), 'не списано');
+  assert.equal(lines.filter((l) => l.type === 'reap-failed').length, 2);
+  const ledger = await probeLedger(log);
+  assert.deepEqual(
+    ledger.unfinished.map((u) => u.runId),
+    ['r1', 'r2'],
+    'запуски остаются незавершёнными',
+  );
+  assert.equal(ledger.spentMs, 2000, 'резерв засчитан');
+  const second = await recoverProbeLog(log, () => Promise.resolve([]));
+  assert.deepEqual(second.reapFailed, []);
+  const after = readFileSync(log, 'utf8');
+  assert.equal((after.match(/"type":"abandoned"/g) ?? []).length, 2);
+  assert.doesNotMatch(
+    after
+      .split('\n')
+      .filter((l) => l.includes('abandoned'))
+      .join('\n'),
+    /inventory/,
+    'причина прошлого отказа не переносится в списание',
+  );
+});

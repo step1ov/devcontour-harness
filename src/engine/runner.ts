@@ -96,7 +96,7 @@ import {
   regressionAfterReview,
 } from '../contracts/index.ts';
 import { changedFacts, resolvedHostFiles } from './infra-guard.ts';
-import { git, hostGitArgs } from '../environment/process.ts';
+import { git, hostGitArgs, reapFrozenGroups } from '../environment/process.ts';
 import { codeReviewDiff } from './review-diff.ts';
 import { worktreeKey } from '../environment/git-trust.ts';
 import {
@@ -688,6 +688,9 @@ export class Runner {
     this.sweep.start();
     // Брошенные копии проверок прежнего controller (ревью A1 L4).
     void this.sweepProbeCopies();
+    // Группы, оставшиеся замороженными после гибели прежнего controller
+    // посреди остановки (ревью alpha.78 M2).
+    void reapFrozenGroups().catch(() => undefined);
   }
   private stopLead() {
     if (this.leaseTimer) clearInterval(this.leaseTimer);
@@ -4442,7 +4445,17 @@ export class Runner {
           .filter((name) => name.startsWith('call-'))
           .map((name) => join(dir, name, 'probes.jsonl')),
       ];
-      for (const log of logs) spent += (await recoverProbeLog(log)).spentMs;
+      for (const log of logs) {
+        const recovered = await recoverProbeLog(log);
+        spent += recovered.spentMs;
+        // Процессы брошенной проверки не пересчитаны (ревью alpha.78 M4):
+        // предупреждение хоста; следующее восстановление ищет их снова.
+        if (recovered.reapFailed.length)
+          process.emitWarning(
+            `проверки reviewer ${recovered.reapFailed.map((r) => r.runId).join(', ')}: процессы брошенного запуска не пересчитаны (${recovered.reapFailed[0]!.inventory}); повтор при следующем восстановлении`,
+            { code: 'HARNESS_PROBE_REAP' },
+          );
+      }
     }
     return spent;
   }
