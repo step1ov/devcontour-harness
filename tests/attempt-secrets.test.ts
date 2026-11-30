@@ -17,7 +17,7 @@ import { executionEnvironment } from '../src/environment/lifecycle.ts';
 import { executionPolicySchema } from '../src/contracts/index.ts';
 import { attemptSecretsNote } from '../src/engine/prompt.ts';
 import { example } from './fixtures.ts';
-import { approve, implement, runAll, setup } from './runner-fixture.ts';
+import { approve, greet, implement, runAll, setup } from './runner-fixture.ts';
 
 // alpha.72, P9-1: тестовые секреты попытки (`attemptEnv.secrets`) даёт
 // harness — вопрос исполнителя «откуда взять секреты до env-up» не возникает.
@@ -162,28 +162,84 @@ fs.writeFileSync(process.env.DEVCONTOUR_REPORT_PATH,
 
 // alpha.79, P14a-1: значение харнесса — 64 hex; проверка, отвергшая тестовый
 // секрет попытки по имени, — ход ведущего, а не засчитанный провал gate.
-test('P14a-1: отвергнутый тестовый секрет узнаётся по имени переменной в выводе', () => {
+test('P14a-1: отвергнутый тестовый секрет узнаётся по строке ошибки, а не по названию теста', () => {
   const names = ['IMGPROXY_KEY', 'IMGPROXY_SALT', 'DB_PASSWORD'];
+  // stderr — любая строка, кроме названия теста.
   assert.deepEqual(
-    rejectedAttemptSecrets(
-      'ZodError: Invalid IMGPROXY_KEY: expected 64 hexadecimal characters',
-      names,
-    ),
+    rejectedAttemptSecrets('ZodError: Invalid IMGPROXY_KEY: expected 64 hex characters', '', names),
     ['IMGPROXY_KEY'],
   );
+  assert.deepEqual(rejectedAttemptSecrets('`DB_PASSWORD`: should be set', '', names), [
+    'DB_PASSWORD',
+  ]);
+  // stdout — только строка с признаком ошибки.
   assert.deepEqual(
-    rejectedAttemptSecrets('Error: IMGPROXY_SALT must be 64 hexadecimal characters', names),
+    rejectedAttemptSecrets('', 'Error: IMGPROXY_SALT must be 64 hexadecimal characters', names),
     ['IMGPROXY_SALT'],
   );
-  assert.deepEqual(rejectedAttemptSecrets('`DB_PASSWORD`: should be set', names), ['DB_PASSWORD']);
+  assert.deepEqual(rejectedAttemptSecrets('', 'IMGPROXY_SALT must be 64 hex', names), []);
+  // Названия тестов (прошедших и упавших) — не отказ.
+  for (const title of [
+    'not ok 3 - IMGPROXY_KEY must be 64 hex characters',
+    'ok 2 - rejects Invalid IMGPROXY_KEY',
+    '  ✓ Invalid IMGPROXY_KEY is rejected (2 ms)',
+    '  ✗ IMGPROXY_KEY must be 64 hex',
+    "test('IMGPROXY_KEY must be rotated', () => { throw new Error('x') })",
+  ])
+    assert.deepEqual(rejectedAttemptSecrets(title, title, names), [], title);
   // Имя без отказа, чужая переменная и часть другого имени — не отказ.
-  assert.deepEqual(
-    rejectedAttemptSecrets('using IMGPROXY_KEY from env; 3 tests failed', names),
-    [],
-  );
-  assert.deepEqual(rejectedAttemptSecrets('Invalid OTHER_KEY', names), []);
-  assert.deepEqual(rejectedAttemptSecrets('Invalid IMGPROXY_KEY_ID', names), []);
+  assert.deepEqual(rejectedAttemptSecrets('using IMGPROXY_KEY from env', '', names), []);
+  assert.deepEqual(rejectedAttemptSecrets('Invalid OTHER_KEY', '', names), []);
+  assert.deepEqual(rejectedAttemptSecrets('Invalid IMGPROXY_KEY_ID', '', names), []);
 });
+
+/** Попытка облегчённого режима с gate `test/secret-format.js` и тестовым секретом IMGPROXY_KEY. */
+async function secretGateRun(gate: string, writerFiles?: Record<string, string>) {
+  const ctx = setup({
+    scenario: { writer: implement(writerFiles), reviewer: approve() },
+    files: { 'test/secret-format.js': gate },
+    policy: (p) => {
+      p.harnessMode = 'light';
+      p.maxAttempts = 2;
+      p.attemptEnv = { secrets: ['IMGPROXY_KEY'] };
+      const repo = (p.repositories as Record<string, any>[])[0]!;
+      repo.gates[0].command = [process.execPath, 'test/secret-format.js'];
+    },
+  });
+  await runAll(ctx);
+  const [a] = ctx.engine.read((v) => v.attempts('add-greeting'));
+  const payload = ctx.store
+    .events()
+    .filter((e) => e.type === 'attempt.diagnosed')
+    .at(-1)?.payload as { cause?: string; counted?: boolean } | undefined;
+  return { a: a!, work: ctx.engine.read((v) => v.work('add-greeting')!), payload };
+}
+
+test(
+  'P14a-1: валидатор правки исполнителя отверг тестовый секрет — обычный засчитанный провал с заметкой о формате; название упавшего теста — тоже засчитан',
+  { timeout: 120_000 },
+  async () => {
+    // Свой валидатор исполнителя (файл правки называет переменную): дефект кода.
+    const own = await secretGateRun(`require('../src/config.js');`, {
+      'src/greet.js': greet,
+      'src/config.js': `if (!/^[0-9a-f]{96}$/.test(process.env.IMGPROXY_KEY || '')) { console.error('Error: Invalid IMGPROXY_KEY: expected 96 hex'); process.exit(1); }\n`,
+    });
+    assert.equal(own.a.failureKind, 'gate', own.a.error);
+    assert.equal(own.a.leadCause, undefined);
+    assert.match(
+      own.a.error!,
+      /IMGPROXY_KEY in the attempt env is a harness-generated value \(64 hex characters\)/,
+    );
+    assert.equal(own.payload?.counted, true);
+    // Настоящий упавший тест, в названии которого есть переменная (stdout TAP), — засчитан.
+    const titled = await secretGateRun(
+      `console.log('not ok 1 - IMGPROXY_KEY must be rotated after login'); console.error('AssertionError: expected 2 to equal 3'); process.exit(1);`,
+    );
+    assert.equal(titled.a.failureKind, 'gate', titled.a.error);
+    assert.equal(titled.payload?.counted, true);
+    assert.doesNotMatch(titled.a.error!, /тестовый секрет попытки/);
+  },
+);
 
 test(
   'P14a-1: gate, отвергший тестовый секрет попытки, — gate-environment ведущему, попытка не засчитана',

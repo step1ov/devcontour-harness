@@ -64,6 +64,8 @@ export interface StatusSource {
    * группы по правилу `explain` (`repairJobOf`). Нет — сводка без `repairs`.
    */
   readonly workflows?: StopSource['workflows'];
+  /** Идёт `lead drive` (P14a-2): передачу очереди он доведёт сам. Нет — неизвестно. */
+  leadDriveActive?(): boolean;
 }
 
 /** Попытки всех работ одним проходом по хранилищу (порядок — как у `v.attempts(id)`). */
@@ -163,6 +165,7 @@ export function statusOf(
   // Задания графов — из их адаптера до чтения (как у explain); диагноз,
   // этап и всё остальное — внутри одного чтения: один снимок хранилища.
   const jobs = source.workflows?.list().filter((j) => j.kind === 'graph');
+  const leadDrive = source.leadDriveActive?.() ?? false;
   return engine.read((v) => {
     const summaryOf = attemptSummaries(source, v);
     const now = engine.clock();
@@ -253,6 +256,7 @@ export function statusOf(
             ...(needs ? { needs } : {}),
             ...(active?.status === 'active' ? { active: true } : {}),
             ...(planReview ? { planReview: true } : {}),
+            ...(leadDrive ? { leadDrive: true } : {}),
           };
           const blockers = withSteps(raw.map((b) => ({ ...b, ...plainBlocker(b, plainContext) })));
           // Строка этапа называет блокировку, которую снимают первой

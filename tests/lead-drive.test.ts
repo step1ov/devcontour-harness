@@ -325,6 +325,8 @@ test('lead drive: новое состояние (пауза первого за�
 // оператор снимал собственную паузу ведущего руками.
 test('P14a-3: пауза ведущего — не выход owner: пока попытка идёт, ждём; попыток нет — сессия ведущего «снимите свою паузу»', async () => {
   const env = engineOf();
+  // Сроки попытки и роли — по настоящим часам: драйвер судит по ним.
+  env.clock.now = Date.now();
   ready(env.engine, graphOf({ a: [], b: [] }));
   const a = env.engine.claim('c1')!;
   env.engine.pause('operator', 'lead');
@@ -352,6 +354,17 @@ test('P14a-3: пауза ведущего — не выход owner: пока п
   const done = await second.promise;
   assert.notEqual(done.outcome, 'owner', done.message);
   idle.store.close();
+
+  // Брошенная попытка: controller умер, срок аренды вышел (часы фикстуры в
+  // прошлом) — пауза ведущего уже слита, драйвер не ждёт её вечно.
+  const orphan = engineOf();
+  ready(orphan.engine, graphOf({ a: [] }));
+  orphan.engine.claim('c1');
+  orphan.engine.pause('operator', 'lead');
+  const third = driveOf(orphan, {}, { idleSessions: 1 });
+  assert.match((await sessionRecord(third.dir, 1)).stdin, /на вашей паузе/);
+  await third.promise;
+  orphan.store.close();
 });
 
 // P14a-2 (alpha.79): прежний controller слил очередь ради новой политики и
@@ -416,6 +429,16 @@ test('P14a-2: передача очереди ждёт нового run — др
   );
   assert.ok(sessionFiles(dir).length <= 1);
   env.store.close();
+});
+
+test('P14a-2: метка идущего lead drive — по ней текст передачи очереди «только ожидание»', async () => {
+  const { leadDriveActive, markLeadDrive } = await import('../src/control/detach.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'harness-drive-mark-'));
+  assert.equal(leadDriveActive(dir), false);
+  const unmark = markLeadDrive(dir);
+  assert.equal(leadDriveActive(dir), true);
+  unmark();
+  assert.equal(leadDriveActive(dir), false);
 });
 
 const ownerPolicy = () =>

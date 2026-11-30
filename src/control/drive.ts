@@ -71,7 +71,13 @@ import { providerLimit, providerRefusal } from '../engine/classify.ts';
 import { diagnoseState } from '../explain/diagnose.ts';
 import { SqliteExecutionStore } from '../storage/sqlite.ts';
 import { LEAD_WAITING_OWNER } from './lead.ts';
-import { activeReleaseReview, detachRun, lastDetachedRun, logTail } from './detach.ts';
+import {
+  activeReleaseReview,
+  detachRun,
+  lastDetachedRun,
+  logTail,
+  markLeadDrive,
+} from './detach.ts';
 import { pendingKind, releaseReady, waitForEvents, waitStatusLine, type WaitData } from './wait.ts';
 
 /** Исходы драйвера и их коды выхода (коды `wait` 10–16 не пересекаются, кроме aborted). */
@@ -398,8 +404,11 @@ export const LEAD_PAUSE_DRAINED =
 const leadPause = (view: ExecutionView) => {
   const control = view.control();
   if (!control.paused || !pausedByLead(control)) return undefined;
-  // Как у `wait`: идущая попытка — активная запись (её срок судит controller).
-  return view.attempts().some((a) => a.status === 'active')
+  // Идущая попытка — активная запись с живым сроком при живом controller:
+  // брошенная попытка (controller умер, срок вышел) не держит ожидание.
+  const now = Date.now();
+  const controller = (view.controller()?.leaseUntil ?? 0) > now;
+  return controller && view.attempts().some((a) => a.status === 'active' && a.leaseUntil > now)
     ? ('running' as const)
     : ('drained' as const);
 };
@@ -828,6 +837,30 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   const steps = new Set<string>();
   /** Передачи очереди, для которых драйвер уже перезапускал run (P14a-2). */
   const handovers = new Set<string>();
+  /** Перезапуски, исход которых ещё не известен: ключ передачи → digest её политики. */
+  const relaunched = new Map<string, string>();
+  /** Передача, которую перезапущенный run применил или снял (P14a-2): одна строка журнала. */
+  const settleRelaunched = () => {
+    if (!relaunched.size) return;
+    const state = readState(input.stateDir, (view) => ({
+      request: view.control().reconfigure,
+      applied: view.control().appliedPolicy?.digest,
+    }));
+    if (!state) return;
+    for (const [key, digest] of relaunched) {
+      const pending =
+        state.request?.operation === POLICY_HANDOVER_OPERATION &&
+        `${state.request.digest}|${state.request.requestedAt}` === key &&
+        !state.request.appliedAt;
+      if (pending) continue;
+      relaunched.delete(key);
+      log(
+        state.applied === digest
+          ? 'передача очереди применена: run работает с новой политикой'
+          : 'передача очереди снята: перезапущенный run запущен с другой политикой (файл политики изменился) — выдача идёт под ней',
+      );
+    }
+  };
   /** Новые вопросы владельца, которые ведущий ещё не получил (будят его один раз). */
   let relay: InputRequest[] = [];
   /** Ведущий сказал «жду владельца» (`lead end --waiting owner`) после последнего решения. */
@@ -965,10 +998,18 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
    * круг начинается с паузы опроса.
    */
   let spun = false;
+  // Метка идущего драйвера (P14a-2): текст передачи очереди — «только ожидание».
+  let unmark: (() => void) | undefined;
+  try {
+    if (existsSync(resolve(input.stateDir))) unmark = markLeadDrive(input.stateDir);
+  } catch {
+    /* метка — подсказка тексту блокировки */
+  }
   try {
     for (;;) {
       if (spun) await sleep(pollMs, input.signal);
       spun = true;
+      settleRelaunched();
       if (input.signal?.aborted) return result('aborted', 'драйвер остановлен сигналом');
       if (readState(input.stateDir, releaseDone))
         return result('release-done', 'выпуск закончен: release done записан, весь код принят');
@@ -1099,6 +1140,7 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
                 cwd: previousRun.cwd,
                 invocation: previousRun.invocation,
               });
+              relaunched.set(handover, handover.split('|')[0]!);
               log(
                 `передача очереди новой политике: прежний run вышел, драйвер запустил run --detach (pid ${started.pid}, журнал ${started.log}) — сессии ведущего не нужно`,
               );
@@ -1339,6 +1381,7 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
         );
     }
   } finally {
+    unmark?.();
     if (!input.logDir) rmSync(promptDir, { recursive: true, force: true });
     if (wrapperDir !== promptDir) rmSync(wrapperDir, { recursive: true, force: true });
   }

@@ -153,6 +153,11 @@ export interface LivenessChange {
    */
   cpuGrowthMs?: number;
   /**
+   * Окно `cpuGrowthMs` (мс): от последнего движения по процессору (или
+   * начала замеров после перерыва обходов) до обхода.
+   */
+  cpuWindowMs?: number;
+  /**
    * Номер эпизода зависания субъекта (с 1): растёт при каждом новом входе в
    * `stalled`, повтор незаписанного перехода сохраняет номер — по нему снимок
    * пишется один раз на эпизод.
@@ -340,7 +345,7 @@ export class StallSweep {
         episode: state === 'stalled' ? episode : memo.episode,
         ...(current ? { activity: current.activity, command: current } : {}),
         ...(tracked.length && !known ? { cpuUnavailable: true } : {}),
-        ...(known ? { cpuGrowthMs: memo.pending } : {}),
+        ...(known ? { cpuGrowthMs: memo.pending, cpuWindowMs: Math.max(0, now - memo.cpuAt) } : {}),
       };
       if (state === 'stalled') {
         change.snapshot = snapshotOf(tracked, trees, rows, current);
@@ -497,9 +502,13 @@ export function agentHasToolChild(change: LivenessChange): boolean {
 
 /**
  * Предел расхода процессора молчащего writer, ниже которого он простаивает
- * (P14a-4, alpha.79): меньше секунды процессора на минуту молчания.
+ * (P14a-4, alpha.79): меньше 250 мс процессора на минуту окна замера (0,4 %
+ * — ниже порога движения `CPU_ACTIVE_SHARE`, 600 мс в минуту). В пилоте 14a
+ * зависший codex расходовал около 170 мс в минуту.
  */
-export const WRITER_IDLE_CPU_MS_PER_MIN = 1000;
+export const WRITER_IDLE_CPU_MS_PER_MIN = 250;
+/** Окно замера процессора покрывает не меньше этой доли молчания. */
+export const WRITER_IDLE_WINDOW_SHARE = 0.9;
 
 /** Последний вывод агента — переподключение или ошибка потока провайдера (P12-3). */
 const reconnectLine = (line: string | undefined) =>
@@ -511,7 +520,8 @@ const reconnectLine = (line: string | undefined) =>
  * вывода в stdout (эпизод — это и есть молчание stdout; служебный stderr
  * движением не считается), без живой команды инструмента у агента и почти
  * без расхода процессора (меньше `WRITER_IDLE_CPU_MS_PER_MIN` на минуту
- * молчания). Такой вызов controller останавливает на первом эпизоде, а не
+ * окна замера, которое покрывает не меньше 90 % молчания; иначе — прежний
+ * предел эпизодов). Такой вызов controller останавливает на первом эпизоде, а не
  * через `writerStallEpisodes` эпизодов: в пилоте 14a codex 30 минут ждал
  * провайдера (1,7 с процессора за 20 минут) и потратил засчитанную попытку.
  * Последний вывод — строка переподключения провайдера (P12-3: «короткий
@@ -519,11 +529,13 @@ const reconnectLine = (line: string | undefined) =>
  * эпизодов.
  */
 export function writerIdleHang(change: LivenessChange): boolean {
-  if (change.cpuGrowthMs === undefined || change.cpuUnavailable) return false;
+  const { cpuGrowthMs: growth, cpuWindowMs: window } = change;
+  if (growth === undefined || window === undefined || change.cpuUnavailable) return false;
+  // Замер после перерыва обходов покрывает лишь часть молчания: не судить.
+  if (window <= 0 || window < WRITER_IDLE_WINDOW_SHARE * change.idleMs) return false;
   if (agentHasToolChild(change)) return false;
   if (reconnectLine(change.command?.lastMove)) return false;
-  const minutes = Math.max(change.idleMs, 1) / 60_000;
-  return change.cpuGrowthMs / minutes < WRITER_IDLE_CPU_MS_PER_MIN;
+  return (growth / window) * 60_000 < WRITER_IDLE_CPU_MS_PER_MIN;
 }
 
 /** Текст остановки молчащего writer на первом эпизоде (`writerIdleHang`). */
@@ -535,7 +547,8 @@ export function writerIdleMessage(
   const what = change.activity
     ? `${change.activity.kind} ${change.activity.label}`
     : 'вызов writer';
-  const perMin = (change.cpuGrowthMs ?? 0) / Math.max(change.idleMs / 60_000, 1 / 60) / 1000;
+  const perMin =
+    ((change.cpuGrowthMs ?? 0) / Math.max(change.cpuWindowMs ?? change.idleMs, 1)) * 60;
   return (
     `Зависание: ${what} молчал ${Math.round(change.idleMs / 1000)} с ` +
     `(порог stallSweep.stalledMs ${Math.round(policy.stalledMs / 1000)} с): нет вывода в stdout, ` +

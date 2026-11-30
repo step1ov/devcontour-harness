@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import { toolchainBaseline } from '../environment/toolchain-pin.ts';
 import {
+  cp,
   lstat,
   mkdir,
   open,
@@ -460,7 +461,29 @@ const SCRATCH_DIR = '.artifacts';
 /** Файлы рабочего каталога выходов больше этого в копию не переносятся. */
 const SCRATCH_FILE_LIMIT = 1024 * 1024;
 
-/** Каталоги выходов сборки: в копии проверок reviewer — свои пустые (P14a-8). */
+/**
+ * Число файлов и байт дерева без перехода по ссылкам; сверх предела обхода
+ * (SCRATCH_TOTAL_FILES + 1 файл) — `undefined` (копия не поместится).
+ */
+async function treeSize(root: string): Promise<{ files: number; bytes: number } | undefined> {
+  const total = { files: 0, bytes: 0 };
+  const walk = async (dir: string): Promise<boolean> => {
+    for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!(await walk(path))) return false;
+      } else if (entry.isFile()) {
+        total.files++;
+        total.bytes += (await lstat(path).catch(() => undefined))?.size ?? 0;
+        if (total.files > SCRATCH_TOTAL_FILES) return false;
+      }
+    }
+    return true;
+  };
+  return (await walk(root)) ? total : undefined;
+}
+
+/** Каталоги выходов сборки: в копии проверок reviewer — свои записываемые (P14a-8). */
 const BUILD_OUTPUT_DIRS = new Set(['dist', '.next', 'build']);
 
 export const toolStateEntry = (entry: string) =>
@@ -4223,6 +4246,41 @@ export class Runner {
         dropped.bytes += bytes;
         if (dropped.entries.length < 50) dropped.entries.push({ path, reason });
       };
+      /**
+       * Каталог выходов сборки или генерации (P14a-8): записываемая копия в
+       * пределе копии рабочих каталогов — клоном APFS/reflink, где ФС умеет
+       * (`COPYFILE_FICLONE`, иначе обычная копия), ссылки внутри — как есть.
+       * Сверх предела или при отказе копии — свой пустой каталог, причина в
+       * `dropped` (`budget`, `emptied-dir`).
+       */
+      const outputCopy = async (m: string) => {
+        const size = await treeSize(join(cwd, m));
+        const fits =
+          size &&
+          budget.files + size.files <= SCRATCH_TOTAL_FILES &&
+          budget.bytes + size.bytes <= SCRATCH_TOTAL_BYTES;
+        if (fits) {
+          const copied = await cp(join(cwd, m), join(checkout, m), {
+            recursive: true,
+            verbatimSymlinks: true,
+            errorOnExist: true,
+            force: false,
+            mode: fsConstants.COPYFILE_FICLONE,
+          }).then(
+            () => true,
+            () => false,
+          );
+          if (copied) {
+            budget.files += size.files;
+            budget.bytes += size.bytes;
+            return;
+          }
+          await rm(join(checkout, m), { recursive: true, force: true });
+        }
+        await mkdir(join(checkout, m));
+        if (!size) drop(m, 'budget');
+        else if (size.files) drop(m, fits ? 'emptied-dir' : 'budget', size.bytes);
+      };
       const scratch = async (m: string) => {
         const st = await lstat(join(cwd, m)).catch(() => undefined);
         if (!st) return;
@@ -4247,8 +4305,7 @@ export class Runner {
         const st = await lstat(join(cwd, m)).catch(() => undefined);
         if (!st) return false;
         if (st.isDirectory() && fresh(m) && !underScratch(m)) {
-          await mkdir(join(checkout, m));
-          if ((await readdir(join(cwd, m)).catch(() => [])).length) drop(m, 'emptied-dir');
+          await outputCopy(m);
           return true;
         }
         if (!st.isDirectory() && underScratch(m)) {

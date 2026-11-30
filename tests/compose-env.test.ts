@@ -690,7 +690,7 @@ test('P14a-7: env-down убирает с сетей проекта контей�
   assert.deepEqual(networks, []);
 });
 
-test('P14a-7: CLI env-down с неудавшейся уборкой — код 1; шаг teardown, скрывший код, падает по data.ok: false', async () => {
+test('P14a-7: env-down с остатками — data.ok false и код 0; шаг teardown проходит, остатки — заметка очистки в замерах, не отказ', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'compose-down-')));
   const bin = join(dir, 'bin');
   mkdirSync(bin);
@@ -710,36 +710,67 @@ exit 0
     encoding: 'utf8',
     env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, COMPOSE_PROJECT_NAME: 'hx-app-x' },
   });
-  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
   const envelope = JSON.parse(r.stdout) as { ok: boolean; data: { ok: boolean } };
   assert.deepEqual([envelope.ok, envelope.data.ok], [true, false]);
   assert.match(r.stderr, /env-down: стек hx-app-x не убран/);
 
-  // Шаг teardown, обёртка которого скрыла код выхода (`|| true`): провал по конверту.
-  const { envDownRefusal, executionEnvironment, runSteps } =
+  const { envDownRefusal, executionEnvironment, withEnvironment } =
     await import('../src/environment/lifecycle.ts');
   assert.match(envDownRefusal(r.stdout) ?? '', /стек hx-app-x не убран \(data\.ok: false\)/);
-  assert.equal(
-    envDownRefusal(JSON.stringify({ command: 'env-down', ok: true, data: { ok: true } })),
-    undefined,
-  );
+  // Решает последний конверт env-down шага.
+  const ok = JSON.stringify({ command: 'env-down', ok: true, data: { ok: true } });
+  assert.equal(envDownRefusal(r.stdout.trim() + '\n' + ok), undefined);
+  assert.match(envDownRefusal(ok + '\n' + r.stdout) ?? '', /не убран/);
   assert.equal(envDownRefusal('{"command":"env-up","ok":true,"data":{"ok":false}}'), undefined);
   writeFileSync(join(dir, 'out.json'), r.stdout);
+  // Фаза с проверенным действием: teardown оставил остатки — фаза не падает,
+  // в замерах — стадия cleanup-leftovers с исходом failed, в receipt — заметка.
   const execution = executionEnvironment([], {}, { PATH: process.env.PATH ?? '' });
-  await assert.rejects(
-    runSteps(
-      [
+  const stages: [string, 'passed' | 'failed'][] = [];
+  const env = join(dir, 'env');
+  const value = await withEnvironment(
+    {
+      setup: [],
+      ready: [],
+      teardown: [
         {
           id: 'services-down',
-          command: ['sh', '-c', `cat ${join(dir, 'out.json')} || true`],
+          command: ['sh', '-c', `cat ${join(dir, 'out.json')}`],
           timeoutMs: 30_000,
         },
       ],
-      dir,
-      join(dir, 'teardown'),
-      execution,
-      new AbortController().signal,
-    ),
-    /Шаг services-down: exit=1.*стек hx-app-x не убран/s,
+    },
+    dir,
+    env,
+    execution,
+    new AbortController().signal,
+    () => Promise.resolve('gates passed'),
+    async (stage, run) => {
+      try {
+        const v = await run();
+        stages.push([stage, 'passed']);
+        return v;
+      } catch (error) {
+        stages.push([stage, 'failed']);
+        throw error;
+      }
+    },
+  );
+  assert.equal(value, 'gates passed');
+  assert.deepEqual(stages, [
+    ['setup', 'passed'],
+    ['ready', 'passed'],
+    ['cleanup', 'passed'],
+    ['cleanup-leftovers', 'failed'],
+  ]);
+  const receipt = JSON.parse(readFileSync(join(env, 'environment.json'), 'utf8')) as {
+    cleanupWarnings?: string[];
+    status?: string;
+  };
+  assert.equal(receipt.status, 'cleaned');
+  assert.match(
+    receipt.cleanupWarnings?.[0] ?? '',
+    /teardown\/services-down: env-down: стек hx-app-x не убран/,
   );
 });

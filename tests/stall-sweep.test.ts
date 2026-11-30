@@ -931,14 +931,22 @@ test('ревью alpha.77 M1: агент — корень и цепочка об
 
 // P14a-4 (alpha.79): молчащий writer без команды инструмента и почти без
 // процессора останавливается на первом эпизоде; после строки переподключения
-// провайдера (P12-3) и при расходе процессора — прежний предел эпизодов.
-test('P14a-4: writerIdleHang — первый эпизод: нет stdout, нет инструмента, < 1 с процессора в минуту молчания', () => {
-  const change = (o: { cpu?: number; idleMs?: number; lastMove?: string; tool?: boolean }) =>
+// провайдера (P12-3), при расходе процессора и при окне замера короче
+// молчания (перерыв обходов) — прежний предел эпизодов. Значения — те, что
+// даёт обход: в `stalled` прирост меньше 1 % окна (порог движения).
+test('P14a-4: writerIdleHang — первый эпизод: нет инструмента, < 250 мс процессора в минуту окна, окно ≥ 90 % молчания', () => {
+  const change = (o: {
+    cpu?: number;
+    window?: number;
+    idleMs?: number;
+    lastMove?: string;
+    tool?: boolean;
+  }) =>
     ({
       command: { pid: 10, ...(o.lastMove ? { lastMove: o.lastMove } : {}) },
       activity: { kind: 'agent', label: 'codex implement' },
       idleMs: o.idleMs ?? 600_000,
-      ...(o.cpu === undefined ? {} : { cpuGrowthMs: o.cpu }),
+      ...(o.cpu === undefined ? {} : { cpuGrowthMs: o.cpu, cpuWindowMs: o.window ?? 600_000 }),
       snapshot: {
         processes: [
           { pid: 10, parentPid: 1, command: 'codex exec' },
@@ -947,10 +955,14 @@ test('P14a-4: writerIdleHang — первый эпизод: нет stdout, не�
         tail: '',
       },
     }) as unknown as Parameters<typeof writerIdleHang>[0];
-  // Пилот 14a: 1,7 с процессора за 10 минут молчания — простой.
+  // Пилот 14a: 1,71 с за 10 минут (≈ 170 мс в минуту) — простой.
   assert.equal(writerIdleHang(change({ cpu: 1710, lastMove: '{"type":"item.completed"}' })), true);
-  // 1 с в минуту и больше — не простой.
-  assert.equal(writerIdleHang(change({ cpu: 10_000 })), false);
+  // 5 с за 10 минут (500 мс в минуту, ещё ниже порога движения 1 %) — не простой.
+  assert.equal(writerIdleHang(change({ cpu: 5000 })), false);
+  // Окно замера — половина молчания (замеры начались заново после перерыва).
+  assert.equal(writerIdleHang(change({ cpu: 0, window: 300_000 })), false);
+  // Окно длиннее молчания (вывод после последнего движения процессора) — судим по окну.
+  assert.equal(writerIdleHang(change({ cpu: 1000, window: 900_000 })), true);
   // Без данных о процессоре — не судить.
   assert.equal(writerIdleHang(change({})), false);
   // Команда инструмента у агента — ожидание работы.
