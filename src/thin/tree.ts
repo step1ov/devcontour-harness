@@ -15,6 +15,13 @@ import {
   type GateOutputs,
 } from '../verification/gate-outputs.ts';
 
+/** Идёт ли в дереве слияние (MERGE_HEAD). */
+const inMerge = (dir: string) =>
+  git(dir, 'rev-parse', '-q', '--verify', 'MERGE_HEAD').then(
+    () => true,
+    () => false,
+  );
+
 /** Ветка дерева работы. */
 export const workBranch = (workId: string) => `harness/work-${workId}`;
 
@@ -69,7 +76,21 @@ export async function ensureThreadTree(
     .then(() => true)
     .catch(() => false);
   // Слияние прерванной сдачи (MERGE_HEAD) не переносится на другую ветку.
-  await git(dir, 'merge', '--abort').catch(() => undefined);
+  // Его правки (исполнитель разрешал конфликт, а завершает слияние harness)
+  // — коммитом слияния в прежнюю ветку, как `commitWork`, а не
+  // `merge --abort`, который выбросил бы их (ревью alpha.79 L4). Такая ветка
+  // в цель не вошла и ниже не удаляется. Коммит не вышел — прерывание.
+  if (current && (await inMerge(dir))) {
+    const done = await git(dir, 'add', '-u')
+      .then(() =>
+        git(dir, ...HARNESS_GIT, 'commit', '-q', '--no-gpg-sign', '--no-verify', '--no-edit'),
+      )
+      .then(
+        () => true,
+        () => false,
+      );
+    if (!done) await git(dir, 'merge', '--abort').catch(() => undefined);
+  } else await git(dir, 'merge', '--abort').catch(() => undefined);
   // `checkout -f` выбросил бы отслеживаемые правки: после приёмки их нет, но
   // если есть (сбой между сдачами) — коммитом в прежнюю ветку; такая ветка
   // в цель не вошла и ниже не удаляется.
