@@ -256,7 +256,8 @@ export function gateConfigPaths(gate: { command: readonly string[]; cwd?: string
   argv.forEach((arg, i) => {
     const flag = /^(?:--config(?:-file)?|--configFile|-c)(?:=(.*))?$/.exec(arg);
     if (flag) {
-      const value = flag[1] ?? argv[i + 1];
+      // `--config="x"` (кавычки из script или оболочки) — путь без кавычек.
+      const value = (flag[1] ?? argv[i + 1])?.replace(/^(['"])(.*)\1$/, '$2');
       // `-c` без значения-файла (`-c` у оболочки — команда): только путь с расширением.
       if (value && (arg !== '-c' || /\.[cm]?[jt]s(?:on)?$/.test(value))) {
         explicit = true;
