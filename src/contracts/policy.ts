@@ -1267,6 +1267,13 @@ export function policyIssues(policy: ExecutionPolicy): Issue[] {
   const repos = new Map<string, Repo>();
   if (policy.thinFlow === 'solo' && policy.harnessMode !== 'thin')
     add('INVALID_INPUT', ['thinFlow'], SOLO_OUTSIDE_THIN);
+  // Ревью выпуска в solo — единственное независимое ревью кода (alpha.79).
+  if (soloFlowOn(policy) && policy.release?.review === 'advisory')
+    add(
+      'INVALID_INPUT',
+      ['release', 'review'],
+      'thinFlow: solo требует обязательного ревью выпуска: ревью сдач в нём нет, и release.review: advisory оставил бы код без независимого ревью — уберите поле или задайте required',
+    );
   // Нижняя граница предела gate не длиннее предела вызова: иначе одна
   // проверка законно переживала бы весь срок вызова, который её запустил.
   if (policy.gateTimeoutFloorMs !== undefined && policy.gateTimeoutFloorMs > policy.runTimeoutMs)

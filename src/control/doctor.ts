@@ -6,6 +6,7 @@ import {
   codeReview,
   HarnessError,
   harnessModeOf,
+  policyIssues,
   SOLO_OUTSIDE_THIN,
   soloFlowOn,
   hostEnvironment,
@@ -409,6 +410,13 @@ export async function doctor(
   // Поток solo вне тонкого режима (alpha.79) — отказ, как у validate.
   if (policy?.thinFlow === 'solo' && harnessModeOf(policy) !== 'thin')
     problems.push(SOLO_OUTSIDE_THIN);
+  // В solo ревью выпуска — единственное независимое ревью (те же отказы, что у validate).
+  if (policy && soloFlowOn(policy))
+    problems.push(
+      ...policyIssues(policy)
+        .filter((i) => i.path.join('.') === 'release.review')
+        .map((i) => i.message),
+    );
   if (policy && harnessModeOf(policy) !== 'thin') {
     const r = recoveryPolicyOf(policy);
     if (r.enabled && r.diagnoseAfter >= policy.maxAttempts)

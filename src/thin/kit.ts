@@ -55,6 +55,8 @@ export interface ThinKit {
    * и сессии; `workId` — ещё и ветку этой работы (`--start-over`).
    */
   discardThread: (repositoryId: string, workId?: string) => Promise<void>;
+  /** Задание попытки ещё идёт в этом процессе (сворачивается после отмены). */
+  activeJob: (attemptId: string) => boolean;
   /** Заметки о предложениях исполнителей (отклонённое разделение). */
   proposalNotes: (work: WorkState) => string[];
   /** Имена тестовых секретов попытки (`attemptEnv.secrets`). */

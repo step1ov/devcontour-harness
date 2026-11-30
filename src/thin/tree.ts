@@ -70,6 +70,21 @@ export async function ensureThreadTree(
     .catch(() => false);
   // Слияние прерванной сдачи (MERGE_HEAD) не переносится на другую ветку.
   await git(dir, 'merge', '--abort').catch(() => undefined);
+  // `checkout -f` выбросил бы отслеживаемые правки: после приёмки их нет, но
+  // если есть (сбой между сдачами) — коммитом в прежнюю ветку; такая ветка
+  // в цель не вошла и ниже не удаляется.
+  if (current && (await git(dir, 'status', '--porcelain', '--untracked-files=no')))
+    await git(
+      dir,
+      ...HARNESS_GIT,
+      'commit',
+      '-q',
+      '-a',
+      '--no-gpg-sign',
+      '--no-verify',
+      '-m',
+      'work in progress before the thread switched work',
+    );
   if (exists) await git(dir, 'checkout', '-q', '-f', branch);
   else await git(dir, 'checkout', '-q', '-f', '-B', branch, base);
   if (current.startsWith('harness/work-')) {
@@ -81,6 +96,17 @@ export async function ensureThreadTree(
   return { created: !exists, switched: current || 'detached' };
 }
 
+/**
+ * Отпустить ветку, которую держит оставшееся дерево (`dir`, своё дерево
+ * работы после попытки, упавшей до записи фазы): незакоммиченные правки —
+ * коммитом в его ветку, затем дерево убрано. Нет дерева — ничего.
+ */
+export async function releaseTree(repoPath: string, dir: string, outputs: GateOutputs) {
+  if (!(existsSync(dir) && (await registered(repoPath, dir)))) return;
+  await commitWork(dir, 'work in progress', outputs).catch(() => undefined);
+  await removeTree(repoPath, dir);
+}
+
 /** Дерево, ветка текущей работы и сессии нити solo — итог выпуска, отмена, `--start-over`. */
 export async function discardThread(
   repoPath: string,
@@ -88,10 +114,12 @@ export async function discardThread(
   sessions: string,
   /** Ещё и ветка этой работы (`--start-over`: работа заново от цели). */
   workId?: string,
+  /** Ветка дерева, прочитанная до того, как дерево убрали (уборка деревьев). */
+  known?: string,
 ) {
   const branch = existsSync(dir)
     ? await git(dir, 'symbolic-ref', '-q', '--short', 'HEAD').catch(() => '')
-    : '';
+    : (known ?? '');
   await removeTree(repoPath, dir).catch(() => undefined);
   for (const b of new Set([branch, workId ? workBranch(workId) : '']))
     if (b.startsWith('harness/work-'))

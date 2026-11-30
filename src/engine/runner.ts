@@ -1975,7 +1975,7 @@ export class Runner {
     // Нить solo (alpha.79) держится и после приёмки работы — до итога выпуска
     // или отмены её последней работы.
     const thread = this.soloThreadOf(attempt.repositoryId, dir);
-    if (thread) return this.engine.read((v) => threadLive(v, attempt.repositoryId, thread));
+    if (thread) return this.engine.read((v) => threadLive(v, attempt.repositoryId));
     const status = this.engine.read((v) => v.work(attempt.workId)?.status);
     if (status === 'done' || status === 'cancelled') return false;
     return key(dir) === key(attempt.worktree);
@@ -1990,9 +1990,9 @@ export class Runner {
   }
 
   /** Убрать нить solo репозитория: дерево, ветку текущей работы и сессии (alpha.79). */
-  private soloDiscard(repositoryId: string, workId?: string) {
+  private soloDiscard(repositoryId: string, workId?: string, branch?: string) {
     const t = threadTree({ checkout: this.checkout.bind(this) }, repositoryId);
-    return discardThread(this.repoPath(this.repo(repositoryId)), t.dir, t.sessions, workId);
+    return discardThread(this.repoPath(this.repo(repositoryId)), t.dir, t.sessions, workId, branch);
   }
 
   /**
@@ -2047,6 +2047,7 @@ export class Runner {
       serialize: (attempt, fn) => this.serialized(attempt, fn),
       discard: (repositoryId, workId) => this.thinDiscard(repositoryId, workId),
       discardThread: (repositoryId, workId) => this.soloDiscard(repositoryId, workId),
+      activeJob: (attemptId) => this.jobs.has(attemptId),
       proposalNotes,
       secretNames: (attempt) =>
         Object.keys(this.attemptSecrets.get(attempt.id)?.get(attempt.repositoryId) ?? {}),
@@ -3327,13 +3328,17 @@ export class Runner {
           }
           await recordRemoval(artifacts, entry, 'removing', prior);
           entry.removalStarted = true;
+          // Ветка нити solo — до удаления дерева: потом её уже не прочитать.
+          const threadBranch = this.soloThreadOf(owner.attempt.repositoryId, path)
+            ? await git(path, 'symbolic-ref', '-q', '--short', 'HEAD').catch(() => '')
+            : undefined;
           await removeTree(repoPath, path, Runner.cleanupRemovalMs);
           entry.action = 'removed';
           // Дерево работы тонкого режима (работа принята или отменена): с ним
           // уходят её ветка и сессии.
           // Нить solo (alpha.79) — её сессии и ветка текущей работы.
-          if (this.soloThreadOf(owner.attempt.repositoryId, path))
-            await this.soloDiscard(owner.attempt.repositoryId);
+          if (threadBranch !== undefined)
+            await this.soloDiscard(owner.attempt.repositoryId, undefined, threadBranch);
           else if (
             harnessModeOf(this.policy) === 'thin' &&
             owner.attempt.worktree &&

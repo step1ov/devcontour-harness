@@ -68,7 +68,7 @@ import {
   recordOrder,
   sessionHome,
 } from './session.ts';
-import { chooseTree, threadTree, withTreeLock, type ThinTree } from './thread.ts';
+import { chooseTree, threadTree, withTreeLock, workTree, type ThinTree } from './thread.ts';
 import {
   commitWork,
   ensureThreadTree,
@@ -76,6 +76,7 @@ import {
   integrationTree,
   mergeBase,
   mergeTarget,
+  releaseTree,
 } from './tree.ts';
 
 const text = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -547,6 +548,15 @@ export const thinFlow = {
         if (reset || startOver) await kit.discardThread(repo.id, startOver ? work.id : undefined);
       } else if (startOver) await kit.discard(repo.id, work.id);
       const dir = t.dir;
+      // Своё дерево работы, оставшееся от попытки, упавшей до записи фазы,
+      // держит ветку работы: нить её не переключит (L2). Его правки — в
+      // ветку, дерево убрано; ветка переходит в нить.
+      if (t.thread)
+        await releaseTree(
+          repoPath,
+          workTree(kit, repo.id, work.id).dir,
+          gateOutputPaths(repo.gates),
+        );
       const { created } = t.thread
         ? await ensureThreadTree(repoPath, dir, work.id, base)
         : await ensureWorkTree(repoPath, dir, work.id, base);
@@ -572,7 +582,14 @@ export const thinFlow = {
       // Цель сдвинулась с прошлой сдачи: она сливается в ветку работы; конфликт
       // остаётся в дереве, его разрешает исполнитель (не ход ведущего).
       const merged = created || recheckOnly ? undefined : await mergeTarget(tree, base);
-      kit.engine.phase(h.attempt.id, h.attempt.token, 'running', { baseSha: base, worktree: dir });
+      // Взятие нити — той же записью, что дерево попытки (владелец — по взятию).
+      kit.engine.phase(
+        h.attempt.id,
+        h.attempt.token,
+        'running',
+        { baseSha: base, worktree: dir },
+        t.thread ? { reset: reset || startOver } : undefined,
+      );
       return { t, dir, created, tree, recheckOnly, merged };
     };
     const { t, dir, created, tree, recheckOnly, merged } = soloFlowOn(kit.policy)

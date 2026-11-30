@@ -2410,9 +2410,25 @@ export class Engine {
     data: Partial<
       Pick<AttemptState, 'baseSha' | 'candidateSha' | 'integrationSha' | 'worktree'>
     > = {},
+    /**
+     * Попытка берёт нить solo своего репозитория (alpha.79): запись
+     * `solo-thread` той же транзакцией; `reset` — нить начинается заново.
+     */
+    thread?: { reset: boolean },
   ) {
     this.withAttempt(id, token, 'run.phase', (a, w, tx) => {
       tx.putAttempt({ ...a, ...data, phase });
+      if (thread) {
+        const prev = tx.local('solo-thread', WORKSPACE_OWNER, a.repositoryId);
+        const done = tx.local('lead', WORKSPACE_OWNER, 'log')?.release?.doneAt;
+        const fresh = thread.reset || !prev || (!!done && prev.at < done);
+        tx.putLocal('solo-thread', WORKSPACE_OWNER, a.repositoryId, {
+          workId: w.id,
+          attemptId: a.id,
+          at: new Date(this.now()).toISOString(),
+          since: fresh ? a.startedAt : prev.since,
+        });
+      }
       tx.putWork({ ...w, status: phase });
       tx.emit({
         type: 'attempt.phase',

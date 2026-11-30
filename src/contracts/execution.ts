@@ -1752,6 +1752,20 @@ export const localSchemas = {
       )
       .max(10),
   }),
+  /**
+   * Нить solo тонкого режима (alpha.79, `thinFlow: solo`): запись у
+   * `@workspace` по ID репозитория — кто взял нить последним (работа и
+   * попытка, `at` — когда) и с какого момента идёт её нынешний отрезок
+   * (`since` — начало попытки, начавшей нить заново: новый выпуск, отменённый
+   * владелец, `--start-over`). Пишет запись фазы `running` той же
+   * транзакцией; читает выбор дерева сдачи (`src/thin/thread.ts`).
+   */
+  'solo-thread': z.strictObject({
+    workId: idSchema,
+    attemptId: z.string().min(1).max(200),
+    at: isoTimeSchema,
+    since: isoTimeSchema,
+  }),
   'round-epochs': z.strictObject({
     epochs: z.array(z.strictObject({ at: isoTimeSchema, workId: idSchema })).max(100),
   }),

@@ -6,6 +6,7 @@
 
 import {
   WORKSPACE_OWNER,
+  soloFlowOn,
   type CodeReviewRecord,
   type ExecutionPolicy,
   type ExecutionView,
@@ -60,11 +61,13 @@ export interface ReleaseReviewState {
 
 /** Требование ревью выпуска: `release.review`, иначе `required` (в обоих режимах, alpha.69). */
 export const releaseReviewRequired = (
-  policy: Pick<ExecutionPolicy, 'release' | 'harnessMode'>,
+  policy: Pick<ExecutionPolicy, 'release' | 'harnessMode'> &
+    Partial<Pick<ExecutionPolicy, 'thinFlow'>>,
 ): boolean =>
   // Обязательна в обоих режимах (решение владельца: P7-6 прошёл и в строгом);
-  // совет — только явным `release.review: advisory`.
-  (policy.release?.review ?? 'required') === 'required';
+  // совет — только явным `release.review: advisory`. В потоке solo (alpha.79)
+  // — всегда: другого независимого ревью в нём нет.
+  soloFlowOn(policy) || (policy.release?.review ?? 'required') === 'required';
 
 const rank: Record<ReleaseReviewStatus, number> = {
   'not-run': 0,
