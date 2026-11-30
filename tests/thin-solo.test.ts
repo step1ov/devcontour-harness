@@ -361,7 +361,7 @@ test('guide solo: поток ведущего — одна работа на р�
     /One work per repository/,
     /THIN_SOLO_PLAN_SIZE/,
     /Product questions first/,
-    /wait for the answers before you register/,
+    /record each in the task source.*`lead end --waiting owner`.*register the work after it/s,
     /No `regressionGates`/,
     /resumes the same session/,
     /one fixes work per repository per\s+round/,
@@ -447,4 +447,91 @@ console.log('e2e ok');
   const [b] = ctx.attempts('add-farewell');
   assert.equal(b!.status, 'succeeded', b!.error);
   assert.deepEqual(browser(b!), [], 'правка без конфигурации gate — gate не исполняется');
+});
+
+test('ревью alpha.80 L6: свой gate, пропущенный как неприменимый (when), чью конфигурацию правка задела, исполняется на сдаче', async () => {
+  const ctx = solo({
+    files: {
+      // Раннер `playwright` без --config: его конфигурация по умолчанию в
+      // каталоге gate — не путь команды и потому не неявный вход применимости.
+      'e2e/playwright':
+        "require('fs').readFileSync('playwright.config.ts'); console.log('e2e ok');\n",
+      'playwright.config.ts': 'export default {};\n',
+    },
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates.push({
+        id: 'browser',
+        kind: 'check',
+        command: [process.execPath, 'e2e/playwright'],
+        when: { paths: ['e2e/specs/**'] },
+      });
+    },
+    graph: (g: Record<string, any>) => {
+      for (const o of g.orders) {
+        o.gates = ['unit', 'browser'];
+        o.writeScope = ['src', 'e2e', 'playwright.config.ts'];
+      }
+    },
+    scenario: {
+      writer: [
+        rec(implement({ 'src/greet.js': greet })),
+        rec(
+          implement({
+            'src/bye.js': bye,
+            'playwright.config.ts': 'export default { retries: 1 };\n',
+          }),
+        ),
+      ],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.equal(b!.status, 'succeeded', b!.error);
+  const ran = (x: typeof a) =>
+    x!.evidence.some((e) => e.kind === 'test' && e.gate === 'browser' && e.phase === 'integration');
+  // Первая работа: зелёного SHA ещё нет — gate исполняется как применимый.
+  assert.ok(ran(a));
+  assert.equal(
+    (a!.timings ?? []).some((t) => t.stage.startsWith('integration-gate-config-changed:')),
+    false,
+  );
+  // Вторая: when не задет (неприменим), но правка задела конфигурацию — исполнен.
+  assert.ok(
+    b!.evidence.some((e) => e.kind === 'not-applicable' && e.gate === 'browser'),
+    JSON.stringify(b!.evidence.map((e) => [e.gate, e.kind])),
+  );
+  assert.ok(ran(b), JSON.stringify(b!.evidence.map((e) => [e.gate, e.kind])));
+  assert.ok(
+    (b!.timings ?? []).some((t) => t.stage === 'integration-gate-config-changed:browser'),
+    JSON.stringify(b!.timings?.map((t) => t.stage)),
+  );
+});
+
+test('ревью alpha.80 M1: маркеры конфликта в правке — обратно исполнителю с файлами, без gates', async () => {
+  const marked =
+    "<<<<<<< HEAD\nexports.greet = (name) => 'Hi ' + name;\n=======\n" + greet + '>>>>>>> target\n';
+  const ctx = solo({
+    scenario: {
+      writer: [
+        rec(implement({ 'src/greet.js': marked })),
+        rec(implement()),
+        rec(implement({ 'src/bye.js': bye })),
+      ],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [first, second] = ctx.attempts('add-greeting');
+  assert.equal(first!.failureKind, 'unfinished', first!.error);
+  assert.match(first!.error ?? '', /Маркеры конфликта в правке: src\/greet\.js/);
+  assert.equal(
+    first!.evidence.some((e) => e.kind === 'test'),
+    false,
+    'gates не исполнялись',
+  );
+  assert.match(ctx.prompt(1), /Маркеры конфликта в правке: src\/greet\.js/);
+  assert.equal(second!.status, 'succeeded', second!.error);
 });
