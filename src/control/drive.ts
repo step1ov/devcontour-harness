@@ -999,16 +999,23 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
    */
   let spun = false;
   // Метка идущего драйвера (P14a-2): текст передачи очереди — «только ожидание».
+  // Каталога состояния при старте может ещё не быть (ведущий настраивает
+  // run под драйвером): метка ставится в первом круге, где он появился (N1).
   let unmark: (() => void) | undefined;
-  try {
-    if (existsSync(resolve(input.stateDir))) unmark = markLeadDrive(input.stateDir);
-  } catch {
-    /* метка — подсказка тексту блокировки */
-  }
+  const mark = () => {
+    if (unmark) return;
+    try {
+      if (existsSync(resolve(input.stateDir))) unmark = markLeadDrive(input.stateDir);
+    } catch {
+      /* метка — подсказка тексту блокировки */
+    }
+  };
+  mark();
   try {
     for (;;) {
       if (spun) await sleep(pollMs, input.signal);
       spun = true;
+      mark();
       settleRelaunched();
       if (input.signal?.aborted) return result('aborted', 'драйвер остановлен сигналом');
       if (readState(input.stateDir, releaseDone))

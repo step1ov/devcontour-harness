@@ -364,7 +364,13 @@ export function activeReleaseReviews(
     } catch {
       live = false;
     }
-    if (!live) rmSync(file, { force: true });
+    // Неудавшееся удаление недействующей метки не отменяет найденные живые (N4).
+    if (!live)
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        /* уберёт следующее чтение */
+      }
   }
   return found;
 }
