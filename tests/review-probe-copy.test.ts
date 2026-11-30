@@ -584,6 +584,10 @@ test('ревью alpha.79 N3: ссылки копии каталога выхо�
   symlinkSync(join(ctx.repo.dir, 'src'), join(ctx.repo.dir, 'dist/abs'));
   symlinkSync('../src', join(ctx.repo.dir, 'dist/up'));
   symlinkSync('../keep.js', join(ctx.repo.dir, 'dist/assets/in'));
+  // Ревью alpha.80 L1: ссылка «внутри» через ссылку наружу — по настоящему пути наружу.
+  mkdirSync(join(ctx.repo.dir, 'dist/a'));
+  symlinkSync('../z/main.ts', join(ctx.repo.dir, 'dist/a/via'));
+  symlinkSync(join(ctx.repo.dir, 'src'), join(ctx.repo.dir, 'dist/z'));
   const sha = ctx.repo.git('rev-parse', 'HEAD');
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-links-')));
   const copy = made(await ctx.runner.probeCopy(ctx.repo.dir, sha, dir));
@@ -600,7 +604,7 @@ test('ревью alpha.79 N3: ссылки копии каталога выхо�
         .filter((e) => e.reason === 'symlink')
         .map((e) => e.path)
         .sort(),
-      ['dist/abs', 'dist/up'],
+      ['dist/a/via', 'dist/abs', 'dist/up', 'dist/z'],
     );
     assert.ok(lstatSync(join(ctx.repo.dir, 'dist/abs')).isSymbolicLink(), 'кандидат цел');
   } finally {

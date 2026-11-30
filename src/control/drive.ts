@@ -76,6 +76,7 @@ import {
   detachRun,
   lastDetachedRun,
   logTail,
+  leadDriveActive,
   markLeadDrive,
 } from './detach.ts';
 import { pendingKind, releaseReady, waitForEvents, waitStatusLine, type WaitData } from './wait.ts';
@@ -1002,10 +1003,14 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   // Каталога состояния при старте может ещё не быть (ведущий настраивает
   // run под драйвером): метка ставится в первом круге, где он появился (N1).
   let unmark: (() => void) | undefined;
+  // Каталог состояния пересоздан (метка пропала вместе с ним) — метка заново
+  // (ревью alpha.80 L3); ставится и сразу после сессии ведущего.
   const mark = () => {
-    if (unmark) return;
     try {
-      if (existsSync(resolve(input.stateDir))) unmark = markLeadDrive(input.stateDir);
+      if (!existsSync(resolve(input.stateDir))) return;
+      if (unmark && leadDriveActive(input.stateDir)) return;
+      unmark?.();
+      unmark = markLeadDrive(input.stateDir);
     } catch {
       /* метка — подсказка тексту блокировки */
     }
@@ -1335,6 +1340,8 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
         goalsNew = false;
         rememberDriveGoals(input.stateDir, input.goals);
       }
+      // Ведущий мог создать каталог состояния в этой сессии.
+      mark();
       // Ключ — на момент пробуждения: решение или событие за сессию его меняют.
       previous = { key, failed };
       sessions.push({

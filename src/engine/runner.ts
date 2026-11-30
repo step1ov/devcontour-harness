@@ -431,6 +431,9 @@ export async function dropEscapingLinks(
   onDrop: (path: string) => void,
 ): Promise<void> {
   const root = join(checkout, m);
+  // Только настоящий каталог (ревью alpha.80 L2): не ссылка и не файл.
+  if (!(await lstat(root).catch(() => undefined))?.isDirectory()) return;
+  const realRoot = await realpath(root).catch(() => root);
   const walk = async (dir: string): Promise<void> => {
     for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
       const path = join(dir, entry.name);
@@ -443,13 +446,22 @@ export async function dropEscapingLinks(
           ((r) => r !== '..' && !r.startsWith('..' + sep) && !isAbsolute(r))(
             relative(root, resolve(dirname(path), target)),
           );
-        if (inside) continue;
-        await rm(path, { force: true });
-        onDrop(relative(checkout, path).split(sep).join('/'));
+        // Существующая цель — ещё и по настоящему пути (ревью alpha.80 L1):
+        // ссылка внутри может вести через другую ссылку наружу.
+        const real = inside ? await realpath(path).catch(() => undefined) : undefined;
+        if (inside && (real === undefined || real === realRoot || real.startsWith(realRoot + sep)))
+          continue;
+        doomed.push(path);
       }
     }
   };
+  // Решения — до удалений: настоящий путь ссылки не зависит от порядка обхода.
+  const doomed: string[] = [];
   await walk(root);
+  for (const path of doomed.sort()) {
+    await rm(path, { force: true });
+    onDrop(relative(checkout, path).split(sep).join('/'));
+  }
 }
 
 type ProbeCopyDropReason =

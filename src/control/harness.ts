@@ -1555,6 +1555,9 @@ export class Harness {
    */
   /** Идёт `lead drive` над этим каталогом состояния (метка драйвера, P14a-2). */
   leadDriveActive() {
+    // Команда из сессии ведущего под драйвером (`HARNESS_LEAD_DRIVE=1`) —
+    // драйвер идёт, даже если метки ещё нет (ревью alpha.80 L3).
+    if (process.env.HARNESS_LEAD_DRIVE === '1') return true;
     try {
       return leadDriveActive(this.options.stateDir);
     } catch {
