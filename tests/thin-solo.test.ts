@@ -370,3 +370,80 @@ test('guide solo: поток ведущего — одна работа на р�
     assert.match(s.text, rule);
   assert.match(guideSection('thin').text, /\$H guide solo/);
 });
+
+test('solo (alpha.80): правка конфигурации gate вне поручения — этот gate исполняется на сдаче; провал — исполнителю с хвостом, следующая работа без такой правки его не исполняет', async () => {
+  const e2e = `
+const fs = require('fs');
+const i = process.argv.indexOf('--config');
+const config = fs.readFileSync(process.argv[i + 1], 'utf8');
+if (config.includes('broken')) { console.error('e2e: JUnit report not at the declared report.path'); process.exit(1); }
+console.log('e2e ok');
+`;
+  const ctx = solo({
+    files: { 'e2e/run.js': e2e, 'e2e/e2e.config.js': 'ok\n' },
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates.push({
+        id: 'browser',
+        kind: 'check',
+        command: [process.execPath, 'e2e/run.js', '--config', 'e2e/e2e.config.js'],
+      });
+    },
+    graph: (g: Record<string, any>) => {
+      for (const o of g.orders) {
+        o.gates = ['unit'];
+        o.writeScope = ['src', 'e2e'];
+      }
+    },
+    scenario: {
+      writer: [
+        rec(implement({ 'src/greet.js': greet, 'e2e/e2e.config.js': 'broken\n' })),
+        rec(implement({ 'e2e/e2e.config.js': 'ok, rewritten\n' })),
+        rec(implement({ 'src/bye.js': bye })),
+      ],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [first, second] = ctx.attempts('add-greeting');
+  const browser = (x: typeof first & object) =>
+    x.evidence.filter(
+      (e) => e.kind === 'test' && e.gate === 'browser' && e.phase === 'integration',
+    );
+  assert.equal(first!.failureKind, 'gate', first!.error);
+  assert.equal(browser(first!).at(-1)?.passed, false, 'gate вне поручения исполнен и упал');
+  assert.ok(
+    first!.evidence.some((e) => e.kind === 'test' && e.gate === 'unit' && e.passed),
+    'свои gates — раньше',
+  );
+  // Стадия замеров называет причину; артефакт — пути.
+  assert.ok(
+    (first!.timings ?? []).some((t) => t.stage === 'integration-gate-config-changed:browser'),
+    JSON.stringify(first!.timings?.map((t) => t.stage)),
+  );
+  // Хвост провала — в продолжении той же сессии.
+  assert.equal(second!.writerSession?.id, first!.writerSession?.id);
+  assert.match(ctx.prompt(1), /JUnit report not at the declared report\.path/);
+  assert.match(ctx.prompt(0), /the harness also runs that gate at the handover/);
+  assert.equal(second!.status, 'succeeded', second!.error);
+  assert.equal(
+    browser(second!).at(-1)?.passed,
+    true,
+    'конфигурация всё ещё изменена — gate снова исполнен',
+  );
+  const record = JSON.parse(
+    readFileSync(
+      join(
+        dirname(dirname(second!.worktree!)),
+        'artifacts',
+        second!.id,
+        'integration',
+        'config-gates.json',
+      ),
+      'utf8',
+    ),
+  );
+  assert.deepEqual(record.gates, [{ gate: 'browser', paths: ['e2e/e2e.config.js'] }]);
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(b!.status, 'succeeded', b!.error);
+  assert.deepEqual(browser(b!), [], 'правка без конфигурации gate — gate не исполняется');
+});
