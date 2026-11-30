@@ -10,8 +10,8 @@ order's gates and one independent review against the brief.
 
 - One **work tree** per work (`worktrees/work-<id>`, branch
   `harness/work-<id>`) and one **writer session** per work. A rejected
-  handover goes back into the same session (`codex exec resume` /
-  `claude --resume`) with the reason, gate tails and open finding ids.
+  handover goes back into the same session with the reason, gate tails and
+  open finding ids.
   A rejection only for files outside the write scope names the paths to drop
   and says the gates need not be rerun.
 - A **handover** is one attempt. The harness commits the work tree, merges
@@ -57,8 +57,9 @@ contract: check that dependency), `THIN_SCOPE_OVERLAP`
 headroom. Plan review: `guide review`.
 
 **Product questions first.** When open product questions can change a work,
-register and dispatch only the works the answers cannot change; wait for the
-answers for the rest (the driver wakes you on answers), not provisional ones.
+record each in the task source (it holds only the works it names, `guide
+recovery`), dispatch the rest, then `lead end --waiting owner`; the answer
+arrives as `goals-changed`. No provisional answers.
 
 ### Run and wait
 
@@ -86,7 +87,7 @@ loop). Under the lead driver (`HARNESS_LEAD_DRIVE=1`, `$H lead drive`, see
 - **`gate-environment`** (needs-lead, not counted, no queue pause). A
   handover check failed on the environment twice (an environment-class gate
   failure, a gate timeout with no failing test, a setup failure), each after
-  one rerun. On a tree from
+  one automatic rerun. On a tree from
   earlier handovers a setup failure (a conflicted manifest, say) does not stop
   the handover: the writer gets its output and fixes the files. Read the gate
   output in the failure, fix the environment or the gate command, then run

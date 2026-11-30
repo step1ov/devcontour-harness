@@ -12,9 +12,11 @@ The default flow (`works`, no field) is unchanged.
   a repository as one coherent work; `plan-check` advises
   `THIN_SOLO_PLAN_SIZE` when a repository has more than one work.
 - **Product questions first.** When the outline or the setup raised product
-  questions for the owner, wait for the answers before you register the
-  work if they can change it (the driver wakes you on answers). An answer
-  that arrives later reaches the same session as an order diff.
+  questions that can change a work, record each in the task source (it holds
+  only the works it names, `guide recovery`), dispatch the rest, then
+  `lead end --waiting owner`; the answer arrives as `goals-changed`, and you
+  register the work after it. An answer that arrives later reaches the same
+  session as an order diff.
 - **Fast gates on the order:** types, lint, build, unit and the work's own
   fast acceptance file. No `regressionGates` (validate refuses them). The
   writer is told it owns the release, has real services and must run the
