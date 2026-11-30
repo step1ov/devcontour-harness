@@ -265,7 +265,13 @@ test(
     // Остановка вызова writer — простой провайдера (P14a-4): отказ окружения
     // с причиной stalled, не засчитан.
     assert.equal(first!.failureKind, 'environment', first!.error);
-    assert.match(first!.error!, /codex implement в одном вызове 3 раза молчал/);
+    // Под нагрузкой обход может прийти поздно: окно замера покрывает молчание,
+    // и правило первого эпизода (простой без процессора) срабатывает раньше —
+    // это тоже верная остановка; иначе — предел эпизодов.
+    assert.match(
+      first!.error!,
+      /codex implement в одном вызове 3 раза молчал|остановил вызов на первом эпизоде/,
+    );
     assert.equal(first!.liveness?.action, 'stop');
     assert.ok(Date.now() - started < 35_000, 'остановлен до конца вызова');
     assert.ok(first!.writerSession?.id, 'сессия зависшего вызова записана');
