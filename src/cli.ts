@@ -2057,13 +2057,14 @@ async function run(
             .map(([, value]) => value),
         ),
       };
-      // Неудавшаяся уборка — ненулевой код (P14a-7, alpha.79): шаг teardown
-      // с `harness env-down` иначе проходил, а остатки оставались.
+      // Неудавшаяся уборка (P14a-7, alpha.79) — предупреждение в stderr и
+      // `data.ok: false`, код 0: шаг teardown с остатками не должен ронять
+      // проверенную сдачу; lifecycle сам записывает их заметкой очистки.
       if (command === 'env-down') {
         const data = await composeDown(options);
         if (!data.ok)
           process.stderr.write(`env-down: стек ${data.project} не убран: ${data.error ?? ''}\n`);
-        return { command, data, ...(data.ok ? {} : { code: 1 }) };
+        return { command, data };
       }
       const data = await composeUp(options);
       if (data.readiness)
