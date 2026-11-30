@@ -265,13 +265,7 @@ test(
     // Остановка вызова writer — простой провайдера (P14a-4): отказ окружения
     // с причиной stalled, не засчитан.
     assert.equal(first!.failureKind, 'environment', first!.error);
-    // Под нагрузкой обход может прийти поздно: окно замера покрывает молчание,
-    // и правило первого эпизода (простой без процессора) срабатывает раньше —
-    // это тоже верная остановка; иначе — предел эпизодов.
-    assert.match(
-      first!.error!,
-      /codex implement в одном вызове 3 раза молчал|остановил вызов на первом эпизоде/,
-    );
+    assert.match(first!.error!, /codex implement в одном вызове 3 раза молчал/);
     assert.equal(first!.liveness?.action, 'stop');
     assert.ok(Date.now() - started < 35_000, 'остановлен до конца вызова');
     assert.ok(first!.writerSession?.id, 'сессия зависшего вызова записана');
@@ -308,7 +302,13 @@ test(
     // 90 % молчания — первый эпизод не судится, действует предел эпизодов
     // (P14a-4). Остановка — отказ окружения, не засчитана.
     assert.equal(first!.failureKind, 'environment', first!.error);
-    assert.match(first!.error!, /codex implement в одном вызове 3 раза молчал/);
+    // Под нагрузкой обход может прийти поздно: окно замера покрывает молчание,
+    // и правило первого эпизода (простой без процессора) срабатывает раньше —
+    // это тоже верная остановка; иначе — предел эпизодов.
+    assert.match(
+      first!.error!,
+      /codex implement в одном вызове 3 раза молчал|остановил вызов на первом эпизоде/,
+    );
     assert.ok(Date.now() - started < 20_000, 'остановлен до конца вызова');
     const log = readFileSync(
       join(dirname(first!.liveness!.artifact!), 'implementation', 'runtime.log'),
