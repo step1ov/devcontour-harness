@@ -365,6 +365,7 @@ test('guide solo: поток ведущего — одна работа на р�
     /No `regressionGates`/,
     /resumes the same session/,
     /one fixes work per repository per\s+round/,
+    /definition the work changed.*runs there too/s,
     /release done/,
   ])
     assert.match(s.text, rule);

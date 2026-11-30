@@ -20,7 +20,10 @@ The default flow (`works`, no field) is unchanged.
   writer is told it owns the release, has real services and must run the
   heavy suites its change touches before handing over.
 - **A handover** is the thin handover without the review: own gates on a
-  clean checkout of the merge, consumers, requirements, then the CAS.
+  clean checkout of the merge, consumers, requirements, then the CAS. A gate
+  outside the order whose definition the work changed (its runner config,
+  `--config` file or `package.json` script) runs there too, after the own
+  gates (stage `integration-gate-config-changed:<gate>`).
 - **One thread per repository.** The tree (`worktrees/solo.<repo>`) and the
   sessions stay after acceptance. The next work of that repository in the
   release (your release-fixes work, a rework) switches the tree to its own
