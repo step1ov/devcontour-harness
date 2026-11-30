@@ -1385,7 +1385,7 @@ async function run(
               connector.close();
             }
           } else h.engine.register(graph, { trusted: () => false, reachable: () => true });
-          // Советы тонкого плана (THIN_CHAIN, THIN_SCOPE_OVERLAP, THIN_PLAN_SIZE) —
+          // Советы тонкого плана (THIN_CHAIN, THIN_SCOPE_OVERLAP, THIN_PLAN_SIZE, THIN_GATE_CONFIG) —
           // и для графа из источника задач, а не только для plan-check --draft.
           for (const line of thinAdvice(b.policy, graph.orders))
             process.stderr.write(`harness: совет плана: ${line}\n`);
