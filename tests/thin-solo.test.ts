@@ -1,0 +1,372 @@
+/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-argument --
+ * Тест правит сырой JSON политики и графа до разбора схемой.
+ */
+/**
+ * 0.1.0-alpha.79: поток solo тонкого режима (`thinFlow: solo`) на фейковых
+ * CLI. Сдача — свои gates на чистом checkout и CAS без ревью сдачи; дерево и
+ * сессия writer — одни на репозиторий за выпуск: следующая работа
+ * репозитория продолжает ту же сессию в том же дереве. Поток works прежний.
+ */
+import './temp-scope.ts';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import {
+  executionDigest,
+  executionPolicySchema,
+  policyIssues,
+  workGraphSchema,
+  type WorkGraph,
+} from '../src/contracts/index.ts';
+import { modeReport } from '../src/control/doctor.ts';
+import { guideSection } from '../src/guide/guide.ts';
+import { thinAdvice } from '../src/planning/check.ts';
+import { planningRequest, SOLO_TASK_SIZE_SECTION } from '../src/planning/request.ts';
+import { validationIssues } from '../src/validate.ts';
+import { example } from './fixtures.ts';
+import { hsetup } from './harness-fixture.ts';
+import { approve, greet, implement } from './runner-fixture.ts';
+
+const rec = <T extends object>(step: T) => ({ ...step, recordPrompt: true });
+const wrong = "exports.greet = (name) => 'Hi ' + name;\n";
+const bye = "exports.bye = (name) => 'Bye, ' + name + '!';\n";
+
+/** Вторая работа того же репозитория (`second`), по умолчанию после первой. */
+const secondOrder = (first: Record<string, any>, dependsOn = true) => ({
+  ...structuredClone(first),
+  id: 'add-farewell',
+  source: { ...first.source, ref: 'add-farewell' },
+  title: 'Add a farewell function',
+  goal: "Add bye(name) to src/bye.js returning 'Bye, <name>!'.",
+  acceptance: ["bye('Ada') returns 'Bye, Ada!'"],
+  dependsOn: dependsOn ? [first.id] : [],
+});
+
+function solo(
+  options: Parameters<typeof hsetup>[0] & { maxAttempts?: number; dependsOn?: boolean },
+) {
+  const ctx = hsetup({
+    ...options,
+    policy: (p) => {
+      p.harnessMode = 'thin';
+      p.thinFlow = 'solo';
+      p.maxAttempts = options.maxAttempts ?? 3;
+      options.policy?.(p);
+    },
+    graph: (g: Record<string, any>) => {
+      g.orders.push(secondOrder(g.orders[0], options.dependsOn ?? true));
+      options.graph?.(g);
+    },
+  });
+  let h: ReturnType<typeof ctx.open> | undefined;
+  const run = async () => {
+    h?.close();
+    h = ctx.open();
+    return h.run({ graph: ctx.graph, author: 'claude' });
+  };
+  const attempts = (work: string) => h!.engine.read((v) => v.attempts(work));
+  const prompt = (i: number) => readFileSync(`${ctx.scenarioPath}.writer.${i}.prompt`, 'utf8');
+  const resumed = (i: number) => {
+    const f = `${ctx.scenarioPath}.claude.writer.${i}.resumed`;
+    return existsSync(f) ? readFileSync(f, 'utf8') : undefined;
+  };
+  const head = () => ctx.repo.git('rev-parse', ctx.policy.repositories[0]!.targetRef);
+  return { ...ctx, run, attempts, prompt, resumed, head, h: () => h! };
+}
+
+test('solo: сдача без ревью — свои gates на интеграции и CAS; вторая работа репозитория продолжает ту же сессию в том же дереве', async () => {
+  const ctx = solo({
+    scenario: {
+      writer: [rec(implement()), rec(implement({ 'src/bye.js': bye }))],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.equal(b!.status, 'succeeded', b!.error);
+  for (const x of [a!, b!]) {
+    assert.equal(
+      x.evidence.some((e) => e.kind === 'review'),
+      false,
+      'ревью сдачи в потоке solo нет',
+    );
+    assert.ok(
+      x.evidence.some(
+        (e) => e.kind === 'test' && e.gate === 'unit' && e.phase === 'integration' && e.passed,
+      ),
+      'свой gate — на чистом checkout слияния',
+    );
+  }
+  // Единственный вызов reviewer — ревью плана; сдачи reviewer не видят.
+  assert.equal(ctx.calls('codex', 'reviewer'), 1, 'reviewer сдач не вызывался');
+  assert.equal(ctx.head(), b!.integrationSha, 'цель — вторая принятая работа');
+  // Одно дерево нити на обе работы; после приёмки оно не убрано.
+  assert.equal(basename(a!.worktree!), 'solo.app');
+  assert.equal(b!.worktree, a!.worktree);
+  assert.ok(existsSync(b!.worktree!), 'дерево нити держится до итога выпуска');
+  assert.equal(
+    ctx.repo.git('-C', b!.worktree!, 'symbolic-ref', '--short', 'HEAD'),
+    'harness/work-add-farewell',
+  );
+  // Ветка принятой первой работы (уже в цели) убрана при переключении.
+  assert.throws(() =>
+    ctx.repo.git('rev-parse', '--verify', '-q', 'refs/heads/harness/work-add-greeting'),
+  );
+  const sessions = join(dirname(dirname(a!.worktree!)), 'sessions', 'solo.app', 'claude');
+  assert.ok(existsSync(sessions), 'сессии нити держатся');
+  // Та же сессия CLI продолжена следующей работой.
+  assert.equal(a!.writerSession?.mode, 'fresh');
+  assert.equal(b!.writerSession?.mode, 'resumed');
+  assert.equal(b!.writerSession?.id, a!.writerSession?.id);
+  assert.equal(ctx.resumed(1), a!.writerSession?.id);
+  assert.match(ctx.prompt(0), /Solo flow: you own the whole release in this repository/);
+  assert.match(ctx.prompt(0), /run the heavy suites that your change touches/);
+  assert.doesNotMatch(ctx.prompt(0), /Thin mode: this is the one writer session/);
+  const next = ctx.prompt(1);
+  assert.match(next, /Your previous work order add-greeting was accepted and merged/);
+  assert.match(next, /new branch for the next work order/);
+  assert.match(next, /Add a farewell function/);
+  assert.match(next, /bye\('Ada'\) returns 'Bye, Ada!'/);
+  assert.doesNotMatch(next, /did not pass/);
+  assert.equal(
+    readFileSync(join(ctx.repo.dir, '.git', 'HEAD'), 'utf8').length > 0,
+    true,
+    'основной checkout не тронут',
+  );
+  // Уборка деревьев держит живую нить; итог выпуска её закрывает.
+  const dry = await ctx.h().cleanupWorktrees({ dryRun: true });
+  const entry = dry.worktrees.find((w) => w.path.endsWith('solo.app'));
+  assert.equal(entry?.action, 'refused', JSON.stringify(entry));
+  assert.equal(entry?.reason, 'recoverable');
+  await ctx.h().runner.closeSoloThreads();
+  assert.equal(existsSync(b!.worktree!), false, 'итог выпуска убрал дерево нити');
+  assert.equal(existsSync(sessions), false, 'и её сессии');
+  assert.throws(() =>
+    ctx.repo.git('rev-parse', '--verify', '-q', 'refs/heads/harness/work-add-farewell'),
+  );
+});
+
+test('solo: отказ gate — та же сессия в дереве нити; принятая сдача CAS без ревью', async () => {
+  const ctx = solo({
+    scenario: {
+      writer: [
+        rec(implement({ 'src/greet.js': wrong })),
+        rec(implement()),
+        rec(implement({ 'src/bye.js': bye })),
+      ],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [first, second] = ctx.attempts('add-greeting');
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(first!.failureKind, 'gate');
+  assert.equal(second!.status, 'succeeded', second!.error);
+  assert.equal(second!.writerSession?.id, first!.writerSession?.id);
+  assert.match(ctx.prompt(1), /did not pass/);
+  assert.match(ctx.prompt(1), /got Hi Ada/);
+  assert.equal(b!.status, 'succeeded', b!.error);
+  assert.equal(b!.writerSession?.id, first!.writerSession?.id, 'одна сессия на весь выпуск');
+  assert.equal(ctx.calls('codex', 'reviewer'), 1, 'только ревью плана');
+});
+
+test('solo: две работы репозитория одновременно — нить берёт одна (замок выбора дерева), другая идёт в своём дереве и убирает его после приёмки', async () => {
+  const both = implement({ 'src/greet.js': greet, 'src/bye.js': bye });
+  const ctx = solo({
+    dependsOn: false,
+    policy: (p) => {
+      p.concurrency = 2;
+    },
+    scenario: { writer: [rec(both), rec(both)], reviewer: approve() },
+  });
+  await ctx.run();
+  const all = [...ctx.attempts('add-greeting'), ...ctx.attempts('add-farewell')];
+  assert.equal(all.length, 2, JSON.stringify(all.map((x) => [x.status, x.error])));
+  for (const x of all) assert.equal(x.status, 'succeeded', x.error);
+  const thread = all.filter((x) => basename(x.worktree!) === 'solo.app');
+  const own = all.filter((x) => basename(x.worktree!) === `work-${x.workId}`);
+  assert.equal(thread.length, 1, JSON.stringify(all.map((x) => x.worktree)));
+  assert.equal(own.length, 1);
+  assert.notEqual(own[0]!.writerSession?.id, thread[0]!.writerSession?.id);
+  assert.equal(existsSync(own[0]!.worktree!), false, 'своё дерево убрано после приёмки');
+  assert.ok(existsSync(thread[0]!.worktree!), 'дерево нити цело');
+  const prompts = [ctx.prompt(0), ctx.prompt(1)];
+  assert.ok(
+    prompts.some((t) => /Solo flow: this is the one writer session for this work order/.test(t)),
+  );
+  assert.ok(prompts.some((t) => /Solo flow: you own the whole release/.test(t)));
+});
+
+test('поток works прежний: принятая работа убирает дерево; ревью сдачи есть', async () => {
+  const ctx = solo({
+    policy: (p) => {
+      delete p.thinFlow;
+    },
+    scenario: {
+      writer: [rec(implement()), rec(implement({ 'src/bye.js': bye }))],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(b!.status, 'succeeded', b!.error);
+  assert.equal(basename(a!.worktree!), 'work-add-greeting');
+  assert.ok(a!.evidence.some((e) => e.kind === 'review' && e.passed));
+  assert.equal(existsSync(a!.worktree!), false);
+  assert.equal(b!.writerSession?.mode, 'fresh', 'у каждой работы своя сессия');
+  assert.equal(ctx.calls('codex', 'reviewer'), 3, 'ревью плана и по ревью на сдачу');
+  assert.match(ctx.prompt(0), /Thin mode: this is the one writer session/);
+});
+
+const policy = (edit: (p: Record<string, any>) => void) => {
+  const raw = structuredClone(example('policy')) as Record<string, any>;
+  edit(raw);
+  return executionPolicySchema.parse(raw);
+};
+
+test('solo: политика — только в тонком режиме, вне executionDigest; doctor называет поток', () => {
+  const thin = policy((p) => {
+    p.harnessMode = 'thin';
+  });
+  const s = policy((p) => {
+    p.harnessMode = 'thin';
+    p.thinFlow = 'solo';
+  });
+  assert.deepEqual(policyIssues(s), []);
+  assert.equal(executionDigest(s), executionDigest(thin), 'смена потока — не новое согласование');
+  const outside = policy((p) => {
+    p.thinFlow = 'solo';
+  });
+  assert.ok(
+    policyIssues(outside).some(
+      (i) => i.code === 'INVALID_INPUT' && i.path.join('.') === 'thinFlow',
+    ),
+  );
+  assert.deepEqual(
+    policyIssues(
+      policy((p) => {
+        p.thinFlow = 'works';
+      }),
+    ),
+    [],
+  );
+  assert.match(modeReport(s).line, /поток solo \(harnessMode: thin, thinFlow: solo/);
+  assert.match(modeReport(s).lineEn, /solo flow/);
+  assert.match(
+    modeReport(thin).line,
+    /^режим: тонкий \(harnessMode: thin, alpha\.73, поток works\)/,
+  );
+});
+
+test('solo: validate отклоняет regressionGates; plan-request — по работе на репозиторий; plan-check советует THIN_SOLO_PLAN_SIZE', () => {
+  const s = policy((p) => {
+    p.harnessMode = 'thin';
+    p.thinFlow = 'solo';
+    const unit = p.repositories[0].gates[0];
+    p.repositories[0].gates.push({ ...unit, id: 'e2e', report: { type: 'junit', path: 'e.xml' } });
+  });
+  const raw = structuredClone(example('graph')) as Record<string, any>;
+  raw.orders[0].regressionGates = ['e2e'];
+  const graph: WorkGraph = workGraphSchema.parse(raw);
+  const refused = validationIssues(graph, s).filter((i) =>
+    i.path.join('.').endsWith('regressionGates'),
+  );
+  assert.ok(
+    refused.some((i) => /thinFlow: solo не исполняет regressionGates/.test(i.message)),
+    JSON.stringify(refused),
+  );
+  // В потоке works те же regressionGates допустимы.
+  const works = policy((p) => {
+    p.harnessMode = 'thin';
+    const unit = p.repositories[0].gates[0];
+    p.repositories[0].gates.push({ ...unit, id: 'e2e', report: { type: 'junit', path: 'e.xml' } });
+  });
+  assert.deepEqual(
+    validationIssues(graph, works).filter((i) => /solo/.test(i.message)),
+    [],
+  );
+  // Советы: две работы одного репозитория — THIN_SOLO_PLAN_SIZE; 3–5 не советуется.
+  const orders = (repos: string[]) =>
+    repos.map((repositoryId, i) => ({
+      id: `W-${i}`,
+      repositoryId,
+      writeScope: [`src/w${i}`],
+      dependsOn: [],
+    }));
+  const two = thinAdvice(s, orders(['app', 'app']));
+  assert.equal(two.length, 1);
+  assert.match(two[0]!, /^THIN_SOLO_PLAN_SIZE: у репозитория app работ 2 \(W-0, W-1\)/);
+  assert.deepEqual(thinAdvice(s, orders(['app'])), [], 'одна работа — без совета о 3–5');
+  assert.deepEqual(thinAdvice(s, orders(['app', 'web'])), []);
+  assert.match(thinAdvice(works, orders(['app']))[0] ?? '', /^THIN_PLAN_SIZE/);
+  // Запрос плана: раздел solo вместо 3–5, по работе на репозиторий.
+  const facts = {
+    repositories: [{ id: 'app', name: 'app', kind: 'app', path: '.' }],
+    roles: [{ repositoryId: 'app', roles: [{ id: 'developer' }] }],
+    gates: [],
+    contextPacks: [],
+    resources: [],
+    contracts: [],
+  } as any;
+  const request = planningRequest({ brief: 'Greet', facts, thin: true, solo: true });
+  assert.equal(request.recommendedTasks, 1);
+  assert.ok(request.prompt.includes(SOLO_TASK_SIZE_SECTION));
+  assert.doesNotMatch(request.prompt, /plan 3–5 tasks/);
+  assert.match(SOLO_TASK_SIZE_SECTION, /exactly one task per repository/);
+  assert.match(SOLO_TASK_SIZE_SECTION, /fast handover checks/);
+  assert.match(SOLO_TASK_SIZE_SECTION, /Do not set regressionGates/);
+});
+
+test('solo: retry --start-over в нити — дерево, ветка и сессия нити заново от цели', async () => {
+  const ctx = solo({
+    maxAttempts: 1,
+    scenario: {
+      writer: [
+        rec(implement({ 'src/greet.js': wrong, 'src/extra.js': '//x\n' })),
+        rec({ ...implement(), observe: ['src/extra.js'] }),
+        rec(implement({ 'src/bye.js': bye })),
+      ],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [first] = ctx.attempts('add-greeting');
+  assert.equal(first!.failureKind, 'gate');
+  ctx.h().engine.retry('add-greeting', { reason: 'начать заново', startOver: true });
+  await ctx.run();
+  const [, second] = ctx.attempts('add-greeting');
+  assert.equal(second!.status, 'succeeded', second!.error);
+  assert.equal(second!.worktree, first!.worktree, 'та же нить');
+  assert.equal(second!.writerSession?.mode, 'fresh');
+  assert.notEqual(second!.writerSession?.id, first!.writerSession?.id);
+  const observed = JSON.parse(readFileSync(`${ctx.scenarioPath}.writer.1.observed`, 'utf8'));
+  assert.equal(observed['src/extra.js'], null, 'дерево — заново от цели');
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(b!.status, 'succeeded', b!.error);
+  assert.equal(
+    b!.writerSession?.id,
+    second!.writerSession?.id,
+    'следующая работа — сессия после сброса',
+  );
+});
+
+test('guide solo: поток ведущего — одна работа на репозиторий, вопросы о продукте до регистрации, исправления выпуска в той же сессии', () => {
+  const s = guideSection('solo');
+  assert.ok(s.text.length <= 8000, `${s.text.length} знаков`);
+  for (const rule of [
+    /One work per repository/,
+    /THIN_SOLO_PLAN_SIZE/,
+    /Product questions first/,
+    /wait for the answers before you register/,
+    /No `regressionGates`/,
+    /resumes the same session/,
+    /one fixes work per repository per\s+round/,
+    /release done/,
+  ])
+    assert.match(s.text, rule);
+  assert.match(guideSection('thin').text, /\$H guide solo/);
+});

@@ -78,6 +78,7 @@ import {
   derivedApplicabilityOn,
   gateApplicabilityLimits,
   harnessModeOf,
+  soloFlowOn,
   hostEnvironment,
   integrationReuseOn,
   writeGuardActive,
@@ -293,7 +294,8 @@ import { requestsOf } from './input-requests.ts';
 import { thinFlow } from '../thin/flow.ts';
 import type { ThinKit } from '../thin/kit.ts';
 import { SessionLost } from '../thin/session.ts';
-import { discardWork } from '../thin/tree.ts';
+import { discardThread, discardWork } from '../thin/tree.ts';
+import { threadLive, threadTree } from '../thin/thread.ts';
 import { regressionReviewText } from '../thin/prompt.ts';
 import { evaluateInput, normalizeImplementation, type InputEvaluation } from './input-policy.ts';
 
@@ -1955,10 +1957,38 @@ export class Runner {
    */
   private keepsWorkTree(attempt: AttemptState, dir: string) {
     if (harnessModeOf(this.policy) !== 'thin' || !attempt.worktree) return false;
+    const key = (p: string) => worktreeKey(existsSync(p) ? realpathSync(p) : p);
+    // Нить solo (alpha.79) держится и после приёмки работы — до итога выпуска
+    // или отмены её последней работы.
+    const thread = this.soloThreadOf(attempt.repositoryId, dir);
+    if (thread) return this.engine.read((v) => threadLive(v, attempt.repositoryId, thread));
     const status = this.engine.read((v) => v.work(attempt.workId)?.status);
     if (status === 'done' || status === 'cancelled') return false;
-    const key = (p: string) => worktreeKey(existsSync(p) ? realpathSync(p) : p);
     return key(dir) === key(attempt.worktree);
+  }
+
+  /** Каталог нити solo репозитория, если `dir` — её дерево (alpha.79). */
+  private soloThreadOf(repositoryId: string, dir: string) {
+    if (!soloFlowOn(this.policy)) return undefined;
+    const key = (p: string) => worktreeKey(existsSync(p) ? realpathSync(p) : p);
+    const thread = threadTree({ checkout: this.checkout.bind(this) }, repositoryId).dir;
+    return key(dir) === key(thread) ? thread : undefined;
+  }
+
+  /** Убрать нить solo репозитория: дерево, ветку текущей работы и сессии (alpha.79). */
+  private soloDiscard(repositoryId: string, workId?: string) {
+    const t = threadTree({ checkout: this.checkout.bind(this) }, repositoryId);
+    return discardThread(this.repoPath(this.repo(repositoryId)), t.dir, t.sessions, workId);
+  }
+
+  /**
+   * Итог выпуска (`release done`, alpha.79): нити solo всех репозиториев
+   * больше не нужны — следующий выпуск начнёт свои.
+   */
+  async closeSoloThreads() {
+    if (!soloFlowOn(this.policy)) return;
+    for (const repo of this.policy.repositories)
+      await this.soloDiscard(repo.id).catch(() => undefined);
   }
 
   /** Убрать дерево, ветку и сессии работы тонкого режима (принята, отменена, сброс ведущего). */
@@ -2002,6 +2032,7 @@ export class Runner {
       implemented: (event) => this.options.hooks?.implemented?.(event),
       serialize: (attempt, fn) => this.serialized(attempt, fn),
       discard: (repositoryId, workId) => this.thinDiscard(repositoryId, workId),
+      discardThread: (repositoryId, workId) => this.soloDiscard(repositoryId, workId),
       proposalNotes,
       secretNames: (attempt) =>
         Object.keys(this.attemptSecrets.get(attempt.id)?.get(attempt.repositoryId) ?? {}),
@@ -3277,7 +3308,10 @@ export class Runner {
           entry.action = 'removed';
           // Дерево работы тонкого режима (работа принята или отменена): с ним
           // уходят её ветка и сессии.
-          if (
+          // Нить solo (alpha.79) — её сессии и ветка текущей работы.
+          if (this.soloThreadOf(owner.attempt.repositoryId, path))
+            await this.soloDiscard(owner.attempt.repositoryId);
+          else if (
             harnessModeOf(this.policy) === 'thin' &&
             owner.attempt.worktree &&
             worktreeKey(owner.attempt.worktree) === path

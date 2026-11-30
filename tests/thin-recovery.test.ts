@@ -93,17 +93,32 @@ test('R4: разбор ведущего после отказа — та же с
   assert.match(resume, /rerun your gates in this worktree until they pass/);
 });
 
-test('R4: разбор, затем новая постановка — новая сессия (смена задачи главнее разбора)', async () => {
+// alpha.79: новая постановка той же работы больше не даёт новую сессию —
+// та же сессия продолжается с разницей постановок (так ответ владельца,
+// пришедший новой редакцией, доходит до той же сессии).
+test('alpha.79: разбор, затем новая постановка — та же сессия продолжена с разницей постановок и разбором', async () => {
   const ctx = thin([rec(implement({ 'src/greet.js': wrong })), rec(implement())]);
   await runAll(ctx);
   const [first] = ctx.attempts();
   assert.equal(first!.failureKind, 'gate');
   ctx.engine.diagnose(ctx.work, { cause: 'approach', hypothesis: 'другая строка' });
-  // Постановка, записанная сессией, — уже не согласованная (как после перепланирования).
+  // Постановка, записанная сессией, — уже не согласованная (как после
+  // перепланирования), и в ней новый критерий.
   const { thinFlow: flow } = await import('../src/thin/flow.ts');
   const original = flow.handover;
   flow.handover = (kit, h) =>
-    original(kit, { ...h, work: { ...h.work, approvedDigest: '0'.repeat(64) } });
+    original(kit, {
+      ...h,
+      work: {
+        ...h.work,
+        approvedDigest: '0'.repeat(64),
+        order: {
+          ...h.work.order,
+          title: 'Add a greeting function v2',
+          acceptance: [...h.work.order.acceptance, 'greet() without a name returns Hello, guest!'],
+        },
+      },
+    });
   try {
     ctx.engine.retry(ctx.work, undefined, 'lead');
     await ctx.again();
@@ -113,12 +128,21 @@ test('R4: разбор, затем новая постановка — нова�
   const [, second] = ctx.attempts();
   assert.equal(
     second!.writerSession?.mode,
-    'fresh',
+    'resumed',
     JSON.stringify([second?.status, second?.error]),
   );
-  assert.match(second!.writerSession?.reason ?? '', /постановка работы изменилась/);
-  assert.match(ctx.prompt(1), /Handover summary/);
-  assert.match(ctx.prompt(1), /другая строка/, 'разбор — заметкой полного запроса');
+  assert.equal(second!.writerSession?.id, first!.writerSession?.id);
+  const resume = ctx.prompt(1);
+  assert.doesNotMatch(resume, /Handover summary/);
+  assert.match(resume, /The work order changed since your last turn/);
+  assert.match(resume, /Title: "Add a greeting function" → "Add a greeting function v2"/);
+  assert.match(
+    resume,
+    /Acceptance criteria added:\n1\. greet\(\) without a name returns Hello, guest!/,
+  );
+  assert.doesNotMatch(resume, /Acceptance criteria removed/);
+  assert.match(resume, /другая строка/, 'разбор — в продолжении');
+  assert.match(resume, /got Hi Ada/, 'хвост провала gate в продолжении');
 });
 
 for (const startOver of [false, true])

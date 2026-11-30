@@ -1975,6 +1975,9 @@ async function run(
             return { command, data: { ...data, readyNotRunning: warning } };
           }
         }
+        // Итог выпуска закрывает нити solo (alpha.79): их деревья и сессии
+        // убраны; сбой уборки итог не меняет (её доделает cleanup --run).
+        if (command === 'release-done') await h.runner.closeSoloThreads().catch(() => undefined);
         // Рекомендательное ревью выпуска не пройдено (alpha.69): выпуск закрыт, предупреждение.
         if (data.warning) process.stderr.write(`harness: RELEASE_REVIEW: ${data.warning}\n`);
         return { command, data };

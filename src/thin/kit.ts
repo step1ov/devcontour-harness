@@ -50,6 +50,11 @@ export interface ThinKit {
   serialize: <T>(attempt: AttemptState, fn: () => Promise<T>) => Promise<T>;
   /** Убрать дерево, ветку и сессии работы. */
   discard: (repositoryId: string, workId: string) => Promise<void>;
+  /**
+   * Убрать нить solo репозитория (alpha.79): её дерево, ветку текущей работы
+   * и сессии; `workId` — ещё и ветку этой работы (`--start-over`).
+   */
+  discardThread: (repositoryId: string, workId?: string) => Promise<void>;
   /** Заметки о предложениях исполнителей (отклонённое разделение). */
   proposalNotes: (work: WorkState) => string[];
   /** Имена тестовых секретов попытки (`attemptEnv.secrets`). */

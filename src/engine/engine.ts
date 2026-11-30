@@ -92,6 +92,7 @@ import {
   hostEnvironment,
   acceptancePhases,
   harnessModeOf,
+  soloFlowOn,
   strictSandbox,
   PROPOSAL_LIMITS,
   RESEARCH_LIMIT,
@@ -3085,11 +3086,19 @@ export class Engine {
                 (record?.kind === 'not-applicable' ? ': ' + problem : ''),
             );
         }
-      for (const phase of acceptancePhases(this.policy))
-        if (
-          !last('review', phase, phase === 'candidate' ? a.candidateSha : sha, 'independent-review')
-        )
-          throw new HarnessError('REVIEW_REJECTED', `Нет независимого ревью: ${phase}`);
+      // Поток solo тонкого режима (alpha.79): ревью сдачи нет — независимое
+      // ревью делает выпуск (`review-release`) один раз на принятой цели.
+      if (!soloFlowOn(this.policy))
+        for (const phase of acceptancePhases(this.policy))
+          if (
+            !last(
+              'review',
+              phase,
+              phase === 'candidate' ? a.candidateSha : sha,
+              'independent-review',
+            )
+          )
+            throw new HarnessError('REVIEW_REJECTED', `Нет независимого ревью: ${phase}`);
       // Ревью интеграции, взятое из ревью кандидата (alpha.71), — PASS только
       // по правилу переноса под политикой, которая его включила.
       const carried = decisive(['review'], 'integration', sha, 'independent-review');

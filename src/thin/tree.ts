@@ -46,6 +46,59 @@ export async function ensureWorkTree(repoPath: string, dir: string, workId: stri
   return { created: true };
 }
 
+/**
+ * Дерево нити solo (alpha.79): то же дерево для следующей работы репозитория.
+ * Нет дерева — как `ensureWorkTree`. Дерево на ветке другой работы
+ * (принятой: её код уже в цели) — переключается на ветку этой работы:
+ * существующую или новую от цели (`created`); неотслеживаемые файлы
+ * (зависимости, сборка) остаются. Ветка прежней работы, уже вошедшая в
+ * цель, удаляется.
+ */
+export async function ensureThreadTree(
+  repoPath: string,
+  dir: string,
+  workId: string,
+  base: string,
+): Promise<{ created: boolean; switched?: string }> {
+  if (!(existsSync(dir) && (await registered(repoPath, dir))))
+    return ensureWorkTree(repoPath, dir, workId, base);
+  const branch = workBranch(workId);
+  const current = await git(dir, 'symbolic-ref', '-q', '--short', 'HEAD').catch(() => '');
+  if (current === branch) return { created: false };
+  const exists = await git(repoPath, 'rev-parse', '--verify', '-q', `refs/heads/${branch}`)
+    .then(() => true)
+    .catch(() => false);
+  // Слияние прерванной сдачи (MERGE_HEAD) не переносится на другую ветку.
+  await git(dir, 'merge', '--abort').catch(() => undefined);
+  if (exists) await git(dir, 'checkout', '-q', '-f', branch);
+  else await git(dir, 'checkout', '-q', '-f', '-B', branch, base);
+  if (current.startsWith('harness/work-')) {
+    const merged = await git(repoPath, 'merge-base', '--is-ancestor', current, base)
+      .then(() => true)
+      .catch(() => false);
+    if (merged) await git(repoPath, 'branch', '-D', current).catch(() => undefined);
+  }
+  return { created: !exists, switched: current || 'detached' };
+}
+
+/** Дерево, ветка текущей работы и сессии нити solo — итог выпуска, отмена, `--start-over`. */
+export async function discardThread(
+  repoPath: string,
+  dir: string,
+  sessions: string,
+  /** Ещё и ветка этой работы (`--start-over`: работа заново от цели). */
+  workId?: string,
+) {
+  const branch = existsSync(dir)
+    ? await git(dir, 'symbolic-ref', '-q', '--short', 'HEAD').catch(() => '')
+    : '';
+  await removeTree(repoPath, dir).catch(() => undefined);
+  for (const b of new Set([branch, workId ? workBranch(workId) : '']))
+    if (b.startsWith('harness/work-'))
+      await git(repoPath, 'branch', '-D', b).catch(() => undefined);
+  await rm(sessions, { recursive: true, force: true }).catch(() => undefined);
+}
+
 /** Дерево, ветка и сессии работы — после приёмки, отмены или сброса ведущего. */
 export async function discardWork(repoPath: string, dir: string, workId: string, sessions: string) {
   await removeTree(repoPath, dir).catch(() => undefined);
