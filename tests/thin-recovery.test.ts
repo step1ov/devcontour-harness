@@ -262,13 +262,15 @@ test(
     const started = Date.now();
     await runAll(ctx);
     const [first] = ctx.attempts();
-    assert.equal(first!.failureKind, 'stalled', first!.error);
+    // Остановка вызова writer — простой провайдера (P14a-4): отказ окружения
+    // с причиной stalled, не засчитан.
+    assert.equal(first!.failureKind, 'environment', first!.error);
     assert.match(first!.error!, /codex implement в одном вызове 3 раза молчал/);
     assert.equal(first!.liveness?.action, 'stop');
     assert.ok(Date.now() - started < 35_000, 'остановлен до конца вызова');
     assert.ok(first!.writerSession?.id, 'сессия зависшего вызова записана');
-    // Однократный повтор восстановления (repairPolicy.stalled), как его назначает `harness run`.
-    assert.equal(repairPolicy.stalled.action, 'retry');
+    // Однократный повтор восстановления (repairPolicy.environment), как его назначает `harness run`.
+    assert.equal(repairPolicy.environment.action, 'retry');
     ctx.engine.retry(ctx.work, undefined, 'recovery');
     await ctx.again();
     const [, second] = ctx.attempts();
@@ -296,14 +298,67 @@ test(
     const started = Date.now();
     await runAll(ctx);
     const [first] = ctx.attempts();
-    assert.equal(first!.failureKind, 'stalled', first!.error);
-    assert.match(first!.error!, /codex implement в одном вызове 3 раза молчал/);
+    // С alpha.79 (P14a-4) такое молчание — без stdout, без команды
+    // инструмента и без расхода процессора — останавливается на первом эпизоде.
+    assert.equal(first!.failureKind, 'environment', first!.error);
+    assert.match(first!.error!, /codex implement молчал \d+ с .*на первом эпизоде/);
     assert.ok(Date.now() - started < 20_000, 'остановлен до конца вызова');
     const log = readFileSync(
       join(dirname(first!.liveness!.artifact!), 'implementation', 'runtime.log'),
       'utf8',
     );
     assert.match(log, /stderr\] ERROR codex_models_manager/, 'stderr записан');
+  },
+);
+
+// P14a-4 (alpha.79): writer поработал, затем замолчал целиком — нет stdout,
+// команды инструмента и расхода процессора (в stderr — только служебная
+// строка). Прежде — три эпизода по stalledMs (в пилоте 30 мин) и засчитанная
+// попытка; теперь — остановка на первом эпизоде, отказ окружения `stalled`
+// без засчёта и без паузы очереди, повтор продолжает ту же сессию; второй
+// такой же подряд останавливает работу (repairPolicy.environment).
+test(
+  'P14a-4: молчащий writer без процессора остановлен на первом эпизоде, не засчитан, очередь не на паузе; повтор — та же сессия',
+  { timeout: 120_000 },
+  async () => {
+    const ctx = thin([{ stderrPulses: { everyMs: 400, forMs: 60_000 } }, rec(implement())], {
+      runtime: 'codex',
+      policy: (p) => {
+        p.stallSweep = { intervalMs: 1000, quietMs: 1000, stalledMs: 2000, action: 'report' };
+      },
+    });
+    await runAll(ctx);
+    const [first] = ctx.attempts();
+    assert.equal(first!.failureKind, 'environment', first!.error);
+    assert.match(first!.error!, /на первом эпизоде/);
+    assert.match(first!.error!, /попытка не засчитана/);
+    // Снимок первого эпизода — и он последний: второго эпизода не было.
+    assert.match(first!.liveness?.artifact ?? '', /stall-1\.json$/);
+    assert.equal(existsSync(join(dirname(first!.liveness!.artifact!), 'stall-2.json')), false);
+    const diagnosed = ctx.store
+      .events()
+      .filter((e) => e.type === 'attempt.diagnosed')
+      .at(-1)?.payload as { cause?: string; counted?: boolean } | undefined;
+    assert.deepEqual(
+      { cause: diagnosed?.cause, counted: diagnosed?.counted },
+      {
+        cause: 'stalled',
+        counted: false,
+      },
+    );
+    const work = ctx.engine.read((v) => v.work(ctx.work)!);
+    assert.equal(work.attempt, 0, 'попытка не засчитана');
+    assert.equal(
+      ctx.engine.read((v) => v.control().paused),
+      false,
+      'очередь не на паузе',
+    );
+    ctx.engine.retry(ctx.work, undefined, 'recovery');
+    await ctx.again();
+    const [, second] = ctx.attempts();
+    assert.equal(second!.status, 'succeeded', second!.error);
+    assert.equal(second!.writerSession?.mode, 'resumed');
+    assert.equal(second!.writerSession?.id, first!.writerSession?.id);
   },
 );
 

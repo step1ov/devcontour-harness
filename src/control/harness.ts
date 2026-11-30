@@ -38,6 +38,7 @@ import {
   INPUT_SOURCE_KIND,
   latestAnswer,
   strictSandbox,
+  pausedByLead,
   harnessModeOf,
 } from '../contracts/index.ts';
 import { inputContextSource, withInput, type InputMessageRef } from '../engine/input-requests.ts';
@@ -110,6 +111,11 @@ export interface HarnessOptions {
    * объект вызывающего, и право ограничено остальными условиями.
    */
   policySource?: PolicySource;
+  /**
+   * Передача очереди процессу с новой политикой (P14a-2, alpha.79,
+   * `EngineOptions.policyHandover`): CLI включает её.
+   */
+  policyHandover?: boolean;
   /** База блокировок ресурсов; по умолчанию — общая для машины. */
   resourceDatabase?: string;
   /**
@@ -164,6 +170,7 @@ export class Harness {
       host: standaloneHost(this.store, this.policy),
       policy: this.policy,
       ...(source ? { provenance: () => policySourceChanged(source) } : {}),
+      ...(options.policyHandover ? { policyHandover: true } : {}),
       // Обновление пакетов этого каталога состояния (замок, запись «идёт»):
       // записи библиотеки отказывают так же, как команды CLI.
       updateBusy: () => updateInProgress(options.stateDir, options.installPrefix),
@@ -1371,9 +1378,10 @@ export class Harness {
       switch (r.status) {
         case 'awaiting-lead': {
           // Пауза человека, наступившая после старта работы, — его решение:
-          // разбор её не обходит.
+          // разбор её не обходит. Пауза ведущего (`pausedBy: lead`) — не пауза
+          // человека (P14a-3, alpha.79): разбор свойства — ход той же роли.
           const control = this.engine.read((v) => v.control());
-          if (control.paused && control.pauseReason === 'operator')
+          if (control.paused && control.pauseReason === 'operator' && !pausedByLead(control))
             throw new Error(
               `${work.id}: разбор свойства ${r.property} ждёт снятия паузы человеком`,
             );

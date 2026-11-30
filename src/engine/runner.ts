@@ -160,6 +160,7 @@ import {
   probeCommand,
   probeGates,
   probeLimits,
+  probeRunCapMs,
   probeRecord,
   readProbeJournal,
   recoverProbeLog,
@@ -186,6 +187,8 @@ import {
   writerStallEpisodesOf,
   isWriterCall,
   writerStallMessage,
+  writerIdleHang,
+  writerIdleMessage,
   livenessPayload,
   type ChangeOutcome,
   type LivenessChange,
@@ -457,6 +460,9 @@ const SCRATCH_DIR = '.artifacts';
 /** Файлы рабочего каталога выходов больше этого в копию не переносятся. */
 const SCRATCH_FILE_LIMIT = 1024 * 1024;
 
+/** Каталоги выходов сборки: в копии проверок reviewer — свои пустые (P14a-8). */
+const BUILD_OUTPUT_DIRS = new Set(['dist', '.next', 'build']);
+
 export const toolStateEntry = (entry: string) =>
   /^\.pnpm-task-run-state/.test(entry) || ['.cache', '.vite', '.vite-temp'].includes(entry);
 
@@ -717,6 +723,7 @@ export class Runner {
     // Эпизод с живой командой инструмента у агента (ожидание e2e в Docker)
     // не считается (ревью alpha.77 M1); `writerStallEpisodes: 0` — выкл.
     let writerEpisodes = 0;
+    let idle = false;
     const writerLimit = writerStallEpisodesOf(sweep);
     if (
       stalled &&
@@ -730,7 +737,11 @@ export class Runner {
       if (job.writerStalls?.call !== change.command)
         job.writerStalls = { call: change.command, episodes: new Set() };
       job.writerStalls.episodes.add(change.episode);
-      if (job.writerStalls.episodes.size >= writerLimit)
+      // Молчание без stdout, без команды инструмента и почти без процессора
+      // (P14a-4, alpha.79) — остановка на первом эпизоде, а не через
+      // `writerStallEpisodes`: в пилоте 14a это стоило 20 минут.
+      idle = writerIdleHang(change);
+      if (job.writerStalls.episodes.size >= writerLimit || idle)
         writerEpisodes = job.writerStalls.episodes.size;
     }
     const action: 'stop' | 'report' = writerEpisodes ? 'stop' : sweep.action;
@@ -774,11 +785,14 @@ export class Runner {
     const stop = () => {
       if (stalled && action === 'stop')
         job.controller.abort(
-          new StalledError(
-            writerEpisodes
-              ? writerStallMessage(change, sweep, writerEpisodes, artifact)
-              : stallMessage(change, sweep, artifact),
-          ),
+          writerEpisodes
+            ? new StalledError(
+                idle
+                  ? writerIdleMessage(change, sweep, artifact)
+                  : writerStallMessage(change, sweep, writerEpisodes, artifact),
+                true,
+              )
+            : new StalledError(stallMessage(change, sweep, artifact)),
         );
     };
     try {
@@ -2834,6 +2848,11 @@ export class Runner {
         (controller.signal.reason as Error | undefined)?.name === 'StalledError'
           ? (controller.signal.reason as Error).message
           : undefined;
+      // Остановленный вызов writer (P14a-4, alpha.79) — простой провайдера
+      // или среды: отказ окружения с причиной `stalled`, не засчитан; второй
+      // такой же подряд останавливает работу (repairPolicy.environment).
+      const stalledWriter =
+        !!stalled && (controller.signal.reason as StalledError | undefined)?.writer === true;
       const message =
         stalled ??
         (expired && !(origin instanceof TaskFailure)
@@ -2877,11 +2896,13 @@ export class Runner {
           return;
         }
       try {
-        const classified = stalled
-          ? 'stalled'
-          : expired && !(origin instanceof TaskFailure)
-            ? 'timeout'
-            : classifyFailure(error, message);
+        const classified = stalledWriter
+          ? 'environment'
+          : stalled
+            ? 'stalled'
+            : expired && !(origin instanceof TaskFailure)
+              ? 'timeout'
+              : classifyFailure(error, message);
         // Отказ до вызова исполнителя (P8-4, alpha.70): подготовка окружения
         // (lifecycle, docker/compose, установка) упала, кандидата нет, writer
         // не вызывался — это отказ окружения, а не «неизвестно»: попытка не
@@ -2912,7 +2933,9 @@ export class Runner {
         // могут ещё писать в дерево: снимок черновика был бы снимком чужой
         // записи на ходу. Попытка — отказ среды без черновика; следующая
         // начинает с базы в новом дереве.
-        const named = environmentCauseOf(stalled ? undefined : error, message, kind);
+        const named = stalledWriter
+          ? ('stalled' as const)
+          : environmentCauseOf(stalled ? undefined : error, message, kind);
         // Отказ до вызова исполнителя без названной причины — `preflight`.
         const cause = registry
           ? 'dependency-network'
@@ -4099,6 +4122,12 @@ export class Runner {
      * настоящие, файлы до 1 МБ — копии, ссылок на кандидата нет.
      */
     outputs: string[] = [],
+    /**
+     * Объявленные генерируемые пути репозитория (`generatedPaths`, P14a-8):
+     * игнорируемый каталог на этом пути или под ним — как каталоги сборки
+     * (`dist`, `.next`, `build`) — в копии свой пустой каталог, не ссылка.
+     */
+    generated: string[] = [],
   ): Promise<
     | { cwd: string; links: string[]; dropped?: ProbeCopyDropped; dispose: () => Promise<void> }
     | { skipped: string }
@@ -4163,9 +4192,22 @@ export class Runner {
       // `.last-run.json` Playwright — через ссылку на кандидата.
       const underScratch = (m: string) =>
         scratchPaths.some((p) => m === p || m.startsWith(p + '/'));
+      // Выходы сборки и генерации (P14a-8, alpha.79): проба reviewer
+      // пересобирает их (`prisma generate` удаляет и пишет
+      // `src/generated/prisma`, сборка — `dist/assets`), а ссылка на
+      // кандидата под песочницей давала EPERM. В копии — свой пустой каталог;
+      // внутри `node_modules` (там пакеты) — не трогаются.
+      const generatedPaths = generated
+        .map((g) => normal(g).replace(/\/$/, ''))
+        .filter((g) => g && !g.startsWith('..') && !isAbsolute(g));
+      const fresh = (m: string) =>
+        !m.split('/').includes('node_modules') &&
+        (BUILD_OUTPUT_DIRS.has(basename(m)) ||
+          generatedPaths.some((g) => m === g || m.startsWith(g + '/')));
       const holds = (m: string) =>
         reportPaths.some((r) => r === m || r.startsWith(m + '/')) ||
-        scratchPaths.some((p) => p.startsWith(m + '/'));
+        scratchPaths.some((p) => p.startsWith(m + '/')) ||
+        generatedPaths.some((g) => g.startsWith(m + '/'));
       /** Элемент рабочего каталога: каталог — пустой свой, файл — копия, ссылка — нет. */
       // Предел копии рабочих каталогов на вызов (ревью alpha.78 L1): диск
       // машины мал; не перенесённое записано в probe-copy.json и review.json.
@@ -4199,6 +4241,11 @@ export class Runner {
         if (reportPaths.includes(m)) return false;
         const st = await lstat(join(cwd, m)).catch(() => undefined);
         if (!st) return false;
+        if (st.isDirectory() && fresh(m) && !underScratch(m)) {
+          await mkdir(join(checkout, m));
+          if ((await readdir(join(cwd, m)).catch(() => [])).length) drop(m, 'emptied-dir');
+          return true;
+        }
         if (!st.isDirectory() && underScratch(m)) {
           await scratch(m);
           return existsSync(join(checkout, m));
@@ -4234,7 +4281,7 @@ export class Runner {
                 continue;
               }
             }
-            if (holds(child)) await place(child);
+            if (holds(child) || (!modules && fresh(child))) await place(child);
             else if (underScratch(child)) await scratch(child);
             else await link(join(cwd, child), join(checkout, child));
           }
@@ -4381,8 +4428,10 @@ export class Runner {
         ...probeCommand(specPath),
         env: spec.env,
         commandTimeoutMs: limits.commandTimeoutMs,
+        // Срок вызова инструмента покрывает и самый долгий gate (P14a-8).
+        runCapMs: probeRunCapMs(limits.commandTimeoutMs, budgetMs, spec.gates),
       } satisfies ProbeServer,
-      prompt: `Run checks with the ${probeTool} tool (argv, no shell; ${probeCwd ? 'checks run in a disposable writable copy of the same commit, discarded after your review — your verdict is about the candidate' : 'sources are read-only'}, temporary files go to TMPDIR). The controller stops each command after ${seconds(limits.commandTimeoutMs)} s and all checks share ${seconds(budgetMs)} s; ${seconds(limits.reserveMs)} s stay reserved for your verdict. A timeout is an observation about that command on that input, not proof of a defect: name the input and the limit if you report it, and give your verdict with what you have when the budget runs out. When a finding rests on a run, put its runId into reproduction.run.${spec.gates?.length ? ' ' + gateProbePrompt(spec.gates) : ''}`,
+      prompt: `Run checks with the ${probeTool} tool (argv, no shell; ${probeCwd ? 'checks run in a disposable writable copy of the same commit, discarded after your review — your verdict is about the candidate' : 'sources are read-only'}, temporary files go to TMPDIR). The controller stops each command after ${seconds(limits.commandTimeoutMs)} s and all checks share ${seconds(budgetMs)} s; ${seconds(limits.reserveMs)} s stay reserved for your verdict. A declared gate run is stopped after its own policy time limit instead, within the shared budget. A timeout is an observation about that command on that input, not proof of a defect: name the input and the limit if you report it, and give your verdict with what you have when the budget runs out. When a finding rests on a run, put its runId into reproduction.run.${spec.gates?.length ? ' ' + gateProbePrompt(spec.gates) : ''}`,
     };
   }
 
@@ -4852,6 +4901,7 @@ export class Runner {
               callDir,
               gates.flatMap((g) => (g.report ? [g.report.path] : [])),
               gateOutputPaths(gates).paths,
+              this.repo(attempt.repositoryId).generatedPaths ?? [],
             )
           : undefined;
       const copy = made && 'cwd' in made ? made : undefined;

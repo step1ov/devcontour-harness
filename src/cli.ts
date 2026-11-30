@@ -302,6 +302,8 @@ const open = (state: string, b: Binding, readOnly: boolean | 'state', hooks?: Ru
     readOnly: Boolean(readOnly),
     ...(readOnly === 'state' ? { readOnlyState: true } : {}),
     ...(b.source ? { policySource: b.source } : {}),
+    // Передача очереди новой политике (P14a-2): только процессу с записью.
+    ...(readOnly ? {} : { policyHandover: true }),
     ...(hooks ? { hooks } : {}),
   });
 
@@ -1402,7 +1404,7 @@ async function run(
               connector.close();
             }
           } else h.engine.register(graph, { trusted: () => false, reachable: () => true });
-          // Советы тонкого плана (THIN_CHAIN, THIN_SCOPE_OVERLAP, THIN_PLAN_SIZE) —
+          // Советы тонкого плана (THIN_CHAIN, THIN_SCOPE_OVERLAP, THIN_PLAN_SIZE, THIN_GATE_CONFIG) —
           // и для графа из источника задач, а не только для plan-check --draft.
           for (const line of thinAdvice(b.policy, graph.orders))
             process.stderr.write(`harness: совет плана: ${line}\n`);
@@ -2075,7 +2077,14 @@ async function run(
             .map(([, value]) => value),
         ),
       };
-      if (command === 'env-down') return { command, data: await composeDown(options) };
+      // Неудавшаяся уборка — ненулевой код (P14a-7, alpha.79): шаг teardown
+      // с `harness env-down` иначе проходил, а остатки оставались.
+      if (command === 'env-down') {
+        const data = await composeDown(options);
+        if (!data.ok)
+          process.stderr.write(`env-down: стек ${data.project} не убран: ${data.error ?? ''}\n`);
+        return { command, data, ...(data.ok ? {} : { code: 1 }) };
+      }
       const data = await composeUp(options);
       if (data.readiness)
         process.stderr.write(

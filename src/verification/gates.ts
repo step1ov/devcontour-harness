@@ -72,6 +72,11 @@ import {
 import { keepGateArtifacts } from './gate-artifacts.ts';
 import { uiFailureArtifacts, uiGateEnvironment } from './ui-gates.ts';
 import { ReapedGate } from './reaped.ts';
+import {
+  attemptSecretNames,
+  attemptSecretRejectedText,
+  rejectedAttemptSecrets,
+} from '../environment/attempt-ports.ts';
 import { GATE_TOOL_MISSING, toolMissingFailure, toolMissingVerdict } from './gate-tooling.ts';
 import {
   processListCall,
@@ -2118,6 +2123,21 @@ export async function runGate(run: GateRun): Promise<EvidenceRecord> {
           unbound: [...new Set(failing.filter((id) => !declared.has(id)))],
         }
       : undefined;
+    // Проверка отвергла тестовый секрет попытки (P14a-1, alpha.79): вывод
+    // называет переменную, значение которой сгенерировал harness (`Invalid
+    // IMGPROXY_KEY`, `IMGPROXY_KEY must …`). Это формат значения harness, а
+    // не дефект кода: ход ведущего (`gate-environment`), попытка не засчитана.
+    const rejected =
+      !reaped && kind === 'gate' && !failing.length
+        ? rejectedAttemptSecrets(log, attemptSecretNames(run.execution.env))
+        : [];
+    if (rejected.length)
+      throw new TaskFailure(
+        'needs-lead',
+        `${message}; ${attemptSecretRejectedText(rejected)}`,
+        undefined,
+        'gate-environment',
+      );
     if (reaped) {
       // Потомки команды не остановлены. Провал, который назвала команда
       // (код выхода, упавшие тесты, контрпример свойства), — свидетельство о

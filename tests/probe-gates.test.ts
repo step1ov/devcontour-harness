@@ -13,6 +13,7 @@ import {
   observeReproductions,
   probeCommand,
   probeRecords,
+  probeRunCapMs,
   probeSpec,
   type ProbeGate,
   type ProbeResult,
@@ -694,6 +695,47 @@ test('HP08/property-report-unsafe: symlink и жёсткая ссылка вме
     }
   } finally {
     await rm(outside, { recursive: true, force: true });
+    c.cleanup();
+  }
+});
+
+// P14a-8 (alpha.79): проба объявленного gate ограничена его `timeoutMs`, а не
+// `commandTimeoutMs` проб (в пилоте 120 с при gate в 3–6 минут); остаток
+// бюджета проб по-прежнему ограничивает; срок вызова инструмента покрывает gate.
+test('P14a-8: предел пробы gate — его timeoutMs в пределах бюджета; команда argv — commandTimeoutMs', async () => {
+  requireSandbox();
+  const c = candidate();
+  try {
+    const probes = new ReviewProbes(
+      probeSpecFor(c, {
+        commandTimeoutMs: 5000,
+        budgetMs: 400_000,
+        gates: demoGates.map((g) => ({ ...g, timeoutMs: 300_000 })),
+      }),
+    );
+    const ran = await probes.run({ gate: 'domain' });
+    assert.equal(ran.status, 'passed', ran.stderr + ran.note);
+    assert.equal(ran.limitMs, 300_000, 'предел — timeoutMs gate, не commandTimeoutMs');
+    const cmd = await probes.run({ argv: [process.execPath, '-e', '0'] });
+    assert.equal(cmd.limitMs, 5000, 'команда argv — по-прежнему commandTimeoutMs');
+    // Бюджет меньше timeoutMs gate — предел по остатку бюджета.
+    const tight = new ReviewProbes(
+      probeSpecFor(c, {
+        commandTimeoutMs: 5000,
+        budgetMs: 20_000,
+        gates: demoGates.map((g) => ({ ...g, timeoutMs: 300_000 })),
+      }),
+    );
+    assert.equal((await tight.run({ gate: 'domain' })).limitMs, 20_000);
+    assert.equal(
+      probeRunCapMs(5000, 400_000, [
+        { timeoutMs: 300_000 },
+        { timeoutMs: 900_000, property: true },
+      ]),
+      300_000,
+    );
+    assert.equal(probeRunCapMs(120_000, 100_000, [{ timeoutMs: 300_000 }]), 120_000);
+  } finally {
     c.cleanup();
   }
 });

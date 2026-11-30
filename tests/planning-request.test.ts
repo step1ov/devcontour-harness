@@ -570,3 +570,67 @@ test('alpha.75 R2: plan-check советует THIN_CHAIN для цепочки 
     [],
   );
 });
+
+// P14a-5 (alpha.79): работа владеет общей конфигурацией браузерного раннера
+// (`test/playwright.config.ts`), а браузерного gate в её `gates` нет — совет
+// THIN_GATE_CONFIG; с gate в `gates` (или без пересечения области) — нет.
+test('P14a-5: plan-check советует THIN_GATE_CONFIG, когда работа пишет конфигурацию gate, которого нет в её gates', async () => {
+  const { thinAdvice, gateConfigPaths } = await import('../src/planning/check.ts');
+  type RawGate = { id: string; command: string[]; cwd?: string };
+  const raw = JSON.parse(
+    JSON.stringify(generatePolicy({ profile: resolveProfile('npm-ci'), writer: 'claude' }).input),
+  ) as { repositories: { id: string; gates: RawGate[] }[] };
+  const repo = raw.repositories[0]!;
+  const unit = repo.gates[0]!;
+  repo.gates.push(
+    {
+      ...unit,
+      id: 'site-browser',
+      cwd: undefined,
+      command: ['pnpm', 'exec', 'playwright', 'test', '--config=test/playwright.config.ts'],
+    },
+    { ...unit, id: 'admin-browser', cwd: 'apps/admin', command: ['npx', 'playwright', 'test'] },
+  );
+  const thin = executionPolicySchema.parse({ ...raw, harnessMode: 'thin' });
+  const byId = (id: string) => repo.gates.find((g) => g.id === id)!;
+  assert.deepEqual(gateConfigPaths(byId('site-browser')), ['test/playwright.config.ts']);
+  assert.deepEqual(gateConfigPaths(byId('admin-browser')), [
+    'apps/admin/playwright.config.ts',
+    'apps/admin/playwright.config.js',
+    'apps/admin/playwright.config.mjs',
+  ]);
+  assert.deepEqual(
+    gateConfigPaths({ command: ['vitest', '-c', '../x/vitest.config.ts'], cwd: 'a' }),
+    ['x/vitest.config.ts'],
+  );
+  assert.deepEqual(gateConfigPaths({ command: ['sh', '-c', 'npm test'] }), []);
+  assert.deepEqual(gateConfigPaths({ command: ['vitest', '--config', '../../../etc/x.ts'] }), []);
+  const works = (gates: string[], writeScope = ['api', 'test/']) => [
+    { id: 'API-1', repositoryId: repo.id, writeScope, dependsOn: [], gates },
+    { id: 'WEB-1', repositoryId: repo.id, writeScope: ['web'], dependsOn: [], gates: [unit.id] },
+    { id: 'ADM-1', repositoryId: repo.id, writeScope: ['admin'], dependsOn: [], gates: [unit.id] },
+  ];
+  const advice = thinAdvice(thin, works([unit.id])).filter((a) => a.startsWith('THIN_GATE_CONFIG'));
+  assert.equal(advice.length, 1, advice.join('\n'));
+  assert.match(
+    advice[0]!,
+    /^THIN_GATE_CONFIG: работа API-1 пишет test\/playwright\.config\.ts — конфигурацию gate site-browser, но site-browser нет в её gates/,
+  );
+  // Gate в gates работы — совета нет; работа admin пишет каталог admin-browser — совет ей.
+  assert.deepEqual(
+    thinAdvice(thin, works([unit.id, 'site-browser'])).filter((a) =>
+      a.startsWith('THIN_GATE_CONFIG'),
+    ),
+    [],
+  );
+  const admin = thinAdvice(thin, works([unit.id, 'site-browser'], ['api', 'apps/admin'])).filter(
+    (a) => a.startsWith('THIN_GATE_CONFIG'),
+  );
+  assert.equal(admin.length, 1, admin.join('\n'));
+  assert.match(
+    admin[0]!,
+    /работа API-1 пишет apps\/admin\/playwright\.config\.ts, .* gate admin-browser/,
+  );
+  // Вне тонкого режима советов нет.
+  assert.deepEqual(thinAdvice(executionPolicySchema.parse(raw), works([unit.id])), []);
+});

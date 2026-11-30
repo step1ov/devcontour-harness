@@ -36,7 +36,10 @@ To run a declared gate, call run_check with exactly {"gate":"domain"}, {"gate":"
    Проверка, которая пишет отчёт свойств по пути из переменной, под probe пишет его в scratch, а
    не получает EPERM в дереве только для чтения. `DEVCONTOUR_SEED`, `DEVCONTOUR_PROPERTIES` и
    `DEVCONTOUR_CORPUS` probe не выставляет: генеративные gate он не исполняет.
-6. Запускает команду в песочнице: запись — только в scratch и `TMPDIR`; дерево, `.git`,
+6. Запускает команду с пределом времени самого gate (`timeoutMs`, alpha.79), не больше остатка
+   бюджета проверок и срока заключения; команда argv — по-прежнему с `commandTimeoutMs`. Срок
+   вызова инструмента в CLI reviewer — по самому долгому из этих пределов (плюс 30 с).
+   Песочница: запись — только в scratch и `TMPDIR`; дерево, `.git`,
    каталог controller и прежние `.reports/*.xml` закрыты на запись.
 7. Читает отчёт: symlink, жёсткая ссылка, путь вне scratch — `unsafe` (не читается); файл старше
    запуска — `stale`; не JUnit или без testcases — `corrupt`; нет файла — `missing`.

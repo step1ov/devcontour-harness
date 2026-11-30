@@ -330,6 +330,11 @@ export interface ProbeServer {
   /** Имена переменных окружения, которые CLI передаёт серверу. */
   env: string[];
   commandTimeoutMs: number;
+  /**
+   * Наибольший предел одного запуска (команда или объявленный gate, P14a-8,
+   * alpha.79): по нему CLI ставит срок вызова инструмента; нет — `commandTimeoutMs`.
+   */
+  runCapMs?: number;
 }
 
 export interface RuntimeResponse {

@@ -1902,7 +1902,7 @@ export const cliCommands = {
   },
   'env-down': {
     description:
-      'Убрать сервисы попытки (0.1.0-alpha.70): docker compose down -v --remove-orphans -t 2 под именем проекта попытки, затем (alpha.78) контейнеры и сети с меткой com.docker.compose.project этого проекта hx-*, которые compose не снимает (docker run тестовых помощников), — data.leftovers; для шага teardown',
+      'Убрать сервисы попытки (0.1.0-alpha.70): docker compose down -v --remove-orphans -t 2 под именем проекта попытки, затем (alpha.78) контейнеры и сети с меткой com.docker.compose.project этого проекта hx-*, которые compose не снимает (docker run тестовых помощников), — data.leftovers; сеть, которую держат контейнеры без метки, — после снятия подключённых к ней контейнеров с именем <проект>-… (alpha.79); неудавшаяся уборка (data.ok: false) — код выхода 1 (alpha.79); для шага teardown',
     writes: true,
     idempotency: 'Повтор без стека — без изменений',
     args: [

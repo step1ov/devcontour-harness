@@ -147,6 +147,12 @@ export interface LivenessChange {
   /** Только у `stalled`. */
   snapshot?: StallSnapshot;
   /**
+   * Прирост процессорного времени деревьев команд (мс) с последнего движения
+   * по процессору — когда ps дал данные (P14a-4, alpha.79): по нему молчащий
+   * writer без расхода процессора останавливается на первом эпизоде.
+   */
+  cpuGrowthMs?: number;
+  /**
    * Номер эпизода зависания субъекта (с 1): растёт при каждом новом входе в
    * `stalled`, повтор незаписанного перехода сохраняет номер — по нему снимок
    * пишется один раз на эпизод.
@@ -334,6 +340,7 @@ export class StallSweep {
         episode: state === 'stalled' ? episode : memo.episode,
         ...(current ? { activity: current.activity, command: current } : {}),
         ...(tracked.length && !known ? { cpuUnavailable: true } : {}),
+        ...(known ? { cpuGrowthMs: memo.pending } : {}),
       };
       if (state === 'stalled') {
         change.snapshot = snapshotOf(tracked, trees, rows, current);
@@ -425,6 +432,16 @@ function snapshotOf(
 /** Остановка обходом зависших: причина прерывания и текст отказа. */
 export class StalledError extends Error {
   override name = 'StalledError';
+  constructor(
+    message: string,
+    /**
+     * Остановлен вызов writer (P14a-4, alpha.79): простой провайдера или
+     * среды — отказ окружения с причиной `stalled`, не засчитан.
+     */
+    readonly writer = false,
+  ) {
+    super(message);
+  }
 }
 
 /** Текст остановки по переходу в `stalled`. */
@@ -478,6 +495,57 @@ export function agentHasToolChild(change: LivenessChange): boolean {
   return children(agent).length > 0;
 }
 
+/**
+ * Предел расхода процессора молчащего writer, ниже которого он простаивает
+ * (P14a-4, alpha.79): меньше секунды процессора на минуту молчания.
+ */
+export const WRITER_IDLE_CPU_MS_PER_MIN = 1000;
+
+/** Последний вывод агента — переподключение или ошибка потока провайдера (P12-3). */
+const reconnectLine = (line: string | undefined) =>
+  !!line &&
+  /reconnect|stream disconnected|retrying|"type"\s*:\s*"(?:error|turn\.failed)"/i.test(line);
+
+/**
+ * Молчание writer, которое не ждёт ничего (P14a-4, alpha.79): эпизод без
+ * вывода в stdout (эпизод — это и есть молчание stdout; служебный stderr
+ * движением не считается), без живой команды инструмента у агента и почти
+ * без расхода процессора (меньше `WRITER_IDLE_CPU_MS_PER_MIN` на минуту
+ * молчания). Такой вызов controller останавливает на первом эпизоде, а не
+ * через `writerStallEpisodes` эпизодов: в пилоте 14a codex 30 минут ждал
+ * провайдера (1,7 с процессора за 20 минут) и потратил засчитанную попытку.
+ * Последний вывод — строка переподключения провайдера (P12-3: «короткий
+ * вывод между молчаниями»): провайдер ещё пытается, действует прежний предел
+ * эпизодов.
+ */
+export function writerIdleHang(change: LivenessChange): boolean {
+  if (change.cpuGrowthMs === undefined || change.cpuUnavailable) return false;
+  if (agentHasToolChild(change)) return false;
+  if (reconnectLine(change.command?.lastMove)) return false;
+  const minutes = Math.max(change.idleMs, 1) / 60_000;
+  return change.cpuGrowthMs / minutes < WRITER_IDLE_CPU_MS_PER_MIN;
+}
+
+/** Текст остановки молчащего writer на первом эпизоде (`writerIdleHang`). */
+export function writerIdleMessage(
+  change: LivenessChange,
+  policy: StallSweepPolicy,
+  artifact?: string,
+) {
+  const what = change.activity
+    ? `${change.activity.kind} ${change.activity.label}`
+    : 'вызов writer';
+  const perMin = (change.cpuGrowthMs ?? 0) / Math.max(change.idleMs / 60_000, 1 / 60) / 1000;
+  return (
+    `Зависание: ${what} молчал ${Math.round(change.idleMs / 1000)} с ` +
+    `(порог stallSweep.stalledMs ${Math.round(policy.stalledMs / 1000)} с): нет вывода в stdout, ` +
+    `нет команды инструмента, процессор — ${perMin.toFixed(2)} с за минуту молчания. ` +
+    'Controller остановил вызов на первом эпизоде: это простой провайдера или среды, не ' +
+    'замечание к коду; попытка не засчитана, автоматический повтор (в тонком режиме — та же сессия)' +
+    (artifact ? `; снимок: ${artifact}` : '')
+  );
+}
+
 /** Вызов writer (`<runtime> implement`) по описанию исполняющейся команды. */
 export const isWriterCall = (activity: Activity | undefined) =>
   activity?.kind === 'agent' && /^\S+ implement$/.test(activity.label);
@@ -497,7 +565,7 @@ export function writerStallMessage(
     `stallSweep.stalledMs (${Math.round(policy.stalledMs / 1000)} с): нет вывода, расхода ` +
     'процессора и смены стадий, между эпизодами — лишь короткий вывод (переподключение ' +
     'провайдера). Controller остановил вызов: это простой провайдера или среды, не замечание ' +
-    'к коду; автоматический повтор (в тонком режиме — та же сессия)' +
+    'к коду; попытка не засчитана, автоматический повтор (в тонком режиме — та же сессия)' +
     (artifact ? `; снимок: ${artifact}` : '')
   );
 }

@@ -614,3 +614,132 @@ test('ревью alpha.78 M1: от проекта hx-* осталась толь
   assert.deepEqual(w.left(dead), { containers: 0, networks: 0 });
   assert.deepEqual(w.left(other), { containers: 0, networks: 1 }, 'не своя запись — не тронута');
 });
+
+// P14a-7 (alpha.79): мосты помощника продукта без метки проекта держали сеть
+// `<проект>_default` («has active endpoints»), а `env-down` с `data.ok: false`
+// выходил с кодом 0, и очистка попытки считалась прошедшей.
+test('P14a-7: env-down убирает с сетей проекта контейнеры без метки с именем <проект>-…, чужие не трогает; затем сеть', async () => {
+  const project = 'hx-app-c757ad0c0da0';
+  const net = { id: 'aaa000000001', name: `${project}_default` };
+  const containers = [
+    { id: 'bbb000000001', name: `${project}-acceptance-admin-api-1`, network: net.id },
+    { id: 'bbb000000002', name: `${project}-acceptance-client-api-2`, network: net.id },
+    // Чужой контейнер на той же сети (не с именем проекта) — не трогается.
+    { id: 'bbb000000003', name: 'someone-else', network: net.id },
+  ];
+  let networks = [net];
+  const calls: string[][] = [];
+  const ok = (stdout = '') => Promise.resolve({ code: 0, stdout, stderr: '' });
+  const docker: DockerRun = (args) => {
+    calls.push(args);
+    const filter = args[args.indexOf('--filter') + 1] ?? '';
+    if (args[0] === 'ps' && filter.startsWith('network=')) {
+      const id = filter.slice('network='.length);
+      return ok(
+        containers
+          .filter((c) => c.network === id)
+          .map((c) => `${c.id}\t${c.name}\n`)
+          .join(''),
+      );
+    }
+    // Контейнеров с меткой проекта нет: compose их уже снял.
+    if (args[0] === 'ps') return ok();
+    if (args[0] === 'rm') {
+      for (const x of args.slice(1)) {
+        const i = containers.findIndex((c) => c.id === x);
+        if (i >= 0) containers.splice(i, 1);
+      }
+      return ok();
+    }
+    if (args[0] === 'network' && args[1] === 'ls')
+      return ok(networks.map((n) => n.id + '\n').join(''));
+    if (args[0] === 'network' && args[1] === 'rm') {
+      if (containers.some((c) => c.network === net.id))
+        return Promise.resolve({
+          code: 1,
+          stdout: '',
+          stderr: `Error response from daemon: error while removing network: network ${net.name} has active endpoints`,
+        });
+      networks = [];
+      return ok();
+    }
+    return ok();
+  };
+  const down = await composeDown({ env: { COMPOSE_PROJECT_NAME: project }, cwd: '/', docker });
+  // Сеть держит чужой контейнер: он не убран, отказ назван.
+  assert.equal(down.ok, false);
+  assert.match(down.error ?? '', /active endpoints/);
+  assert.deepEqual(
+    containers.map((c) => c.name),
+    ['someone-else'],
+    'убраны только контейнеры проекта по имени',
+  );
+  assert.ok(
+    calls.some((c) => c[0] === 'rm' && c.includes('bbb000000001') && c.includes('bbb000000002')),
+  );
+  assert.ok(!calls.some((c) => c[0] === 'rm' && c.includes('bbb000000003')));
+  // Без чужого — сеть убрана, уборка удалась.
+  containers.splice(0, containers.length, {
+    id: 'bbb000000004',
+    name: `${project}-acceptance-site-1`,
+    network: net.id,
+  });
+  const again = await composeDown({ env: { COMPOSE_PROJECT_NAME: project }, cwd: '/', docker });
+  assert.equal(again.ok, true, again.error);
+  assert.deepEqual(again.leftovers, { containers: 1, networks: 1 });
+  assert.deepEqual(networks, []);
+});
+
+test('P14a-7: CLI env-down с неудавшейся уборкой — код 1; шаг teardown, скрывший код, падает по data.ok: false', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'compose-down-')));
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, 'docker'),
+    `#!/bin/sh
+case "$*" in
+  *" down "*) echo "network hx-app-x_default has active endpoints" >&2; exit 1 ;;
+esac
+exit 0
+`,
+  );
+  chmodSync(join(bin, 'docker'), 0o755);
+  const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+  const r = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx'), cli, 'env-down'], {
+    cwd: dir,
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, COMPOSE_PROJECT_NAME: 'hx-app-x' },
+  });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  const envelope = JSON.parse(r.stdout) as { ok: boolean; data: { ok: boolean } };
+  assert.deepEqual([envelope.ok, envelope.data.ok], [true, false]);
+  assert.match(r.stderr, /env-down: стек hx-app-x не убран/);
+
+  // Шаг teardown, обёртка которого скрыла код выхода (`|| true`): провал по конверту.
+  const { envDownRefusal, executionEnvironment, runSteps } =
+    await import('../src/environment/lifecycle.ts');
+  assert.match(envDownRefusal(r.stdout) ?? '', /стек hx-app-x не убран \(data\.ok: false\)/);
+  assert.equal(
+    envDownRefusal(JSON.stringify({ command: 'env-down', ok: true, data: { ok: true } })),
+    undefined,
+  );
+  assert.equal(envDownRefusal('{"command":"env-up","ok":true,"data":{"ok":false}}'), undefined);
+  writeFileSync(join(dir, 'out.json'), r.stdout);
+  const execution = executionEnvironment([], {}, { PATH: process.env.PATH ?? '' });
+  await assert.rejects(
+    runSteps(
+      [
+        {
+          id: 'services-down',
+          command: ['sh', '-c', `cat ${join(dir, 'out.json')} || true`],
+          timeoutMs: 30_000,
+        },
+      ],
+      dir,
+      join(dir, 'teardown'),
+      execution,
+      new AbortController().signal,
+    ),
+    /Шаг services-down: exit=1.*стек hx-app-x не убран/s,
+  );
+});

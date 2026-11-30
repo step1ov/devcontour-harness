@@ -57,6 +57,8 @@ import {
   WORKSPACE_OWNER,
   inputPolicyOf,
   leadAnswerBasis,
+  pausedByLead,
+  POLICY_HANDOVER_OPERATION,
   type ExecutionPolicy,
   type ExecutionView,
   type InputRequest,
@@ -69,7 +71,7 @@ import { providerLimit, providerRefusal } from '../engine/classify.ts';
 import { diagnoseState } from '../explain/diagnose.ts';
 import { SqliteExecutionStore } from '../storage/sqlite.ts';
 import { LEAD_WAITING_OWNER } from './lead.ts';
-import { activeReleaseReview, lastDetachedRun, logTail } from './detach.ts';
+import { activeReleaseReview, detachRun, lastDetachedRun, logTail } from './detach.ts';
 import { pendingKind, releaseReady, waitForEvents, waitStatusLine, type WaitData } from './wait.ts';
 
 /** Исходы драйвера и их коды выхода (коды `wait` 10–16 не пересекаются, кроме aborted). */
@@ -378,9 +380,42 @@ const ownerQuestions = (view: ExecutionView, policy: ExecutionPolicy) =>
  */
 const operatorPause = (view: ExecutionView) => {
   const control = view.control();
-  return control.paused && control.pauseReason === 'operator'
+  return control.paused && control.pauseReason === 'operator' && !pausedByLead(control)
     ? 'очередь на паузе оператора: снять паузу решает человек (harness resume)'
     : undefined;
+};
+
+/** Текст пробуждения ведущего: его пауза дождалась конца идущих попыток (P14a-3). */
+export const LEAD_PAUSE_DRAINED =
+  'очередь на вашей паузе (pause --by lead), идущих попыток больше нет: цель паузы достигнута — примените задуманное (политику, план, ответы), затем снимите паузу ($H resume --state …) и запустите run --detach';
+
+/**
+ * Пауза ведущего (`pausedBy: lead`, P14a-3, alpha.79): её снимает ведущий, не
+ * человек. Пока идут попытки — `running` (ждём их конца: пауза ведущего — это
+ * обычно слив очереди перед правкой политики или плана); когда не идёт ни одна
+ * — `drained`: ведущего будят.
+ */
+const leadPause = (view: ExecutionView) => {
+  const control = view.control();
+  if (!control.paused || !pausedByLead(control)) return undefined;
+  // Как у `wait`: идущая попытка — активная запись (её срок судит controller).
+  return view.attempts().some((a) => a.status === 'active')
+    ? ('running' as const)
+    : ('drained' as const);
+};
+
+/**
+ * Передача очереди новой политике ждёт нового run (P14a-2, alpha.79):
+ * запрос `policy-handover` записан и не применён, а прежний controller
+ * вышел — ни роли, ни идущих попыток. Ключ — запрос (digest и время).
+ */
+const pendingHandover = (view: ExecutionView) => {
+  const request = view.control().reconfigure;
+  if (request?.operation !== POLICY_HANDOVER_OPERATION || request.appliedAt || request.error)
+    return undefined;
+  if ((view.controller()?.leaseUntil ?? 0) > Date.now()) return undefined;
+  if (view.attempts().some((a) => a.status === 'active')) return undefined;
+  return `${request.digest}|${request.requestedAt}`;
 };
 
 /** Шаг explain, который совершает только человек (бюджет, доступ к провайдеру). */
@@ -661,6 +696,8 @@ interface Pending {
   steps: OwnerStep[];
   /** Пауза оператора — выход сразу. */
   pause?: string;
+  /** Пауза ведущего: идут попытки — ждём; не идут — будим ведущего (P14a-3). */
+  leadPause?: 'running' | 'drained';
   /** Run не идёт, а готовые работы есть (`explain.queue`). */
   runnable: boolean;
 }
@@ -681,9 +718,13 @@ async function scanPending(input: DriveInput, cursor: number): Promise<Pending> 
       const ownerWorks = new Set(owner.map((r) => r.workId));
       const steps: Pending['steps'] = [];
       let lead: WaitData | undefined;
+      const paused = leadPause(view);
       for (const d of stops?.diagnoses ?? []) {
         const kind = pendingKind(d, view);
         if (!kind) continue;
+        // Остановки самой паузой ведущего (снять паузу) драйвер ведёт сам:
+        // ждёт конца попыток и будит ведущего одним событием (P14a-3).
+        if (paused && d.action === 'resume-queue') continue;
         const next = { actor: d.actor, action: d.action, message: d.message.slice(0, 500) };
         const step = ownerStep(next);
         if (step) {
@@ -712,6 +753,7 @@ async function scanPending(input: DriveInput, cursor: number): Promise<Pending> 
         answered,
         steps,
         ...(pause ? { pause } : {}),
+        ...(paused ? { leadPause: paused } : {}),
         runnable: !!stops?.queue,
       };
     }) ?? { owner: [], answered: [], steps: [], runnable: false }
@@ -784,6 +826,8 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   const noticed = new Set<string>();
   /** Шаги владельца, о которых уже сообщено (работа + действие). */
   const steps = new Set<string>();
+  /** Передачи очереди, для которых драйвер уже перезапускал run (P14a-2). */
+  const handovers = new Set<string>();
   /** Новые вопросы владельца, которые ведущий ещё не получил (будят его один раз). */
   let relay: InputRequest[] = [];
   /** Ведущий сказал «жду владельца» (`lead end --waiting owner`) после последнего решения. */
@@ -812,6 +856,14 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   const decisions = () =>
     (readState(input.stateDir, decisionsOf) ?? 'no-state') + '|' + fileDigest(input.policyPath);
   const lastSeq = () => readState(input.stateDir, (_view, seq) => seq) ?? 0;
+  /** Пробуждение ведущего: его пауза дождалась конца попыток (вид `stopped` с ходом ведущего). */
+  const leadPauseWait = (at: number): DriveWait => ({
+    kind: 'stopped',
+    next: { actor: 'lead', action: 'resume-queue', message: LEAD_PAUSE_DRAINED },
+    status: status(),
+    cursor: at,
+    waitedMs: 0,
+  });
   const result = (outcome: DriveOutcome, message: string): DriveData => {
     log(`${outcome}: ${message}`);
     return {
@@ -944,7 +996,8 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
         pending.steps.forEach(noticeStep);
         if (pending.pause) return ownerExit(pending.pause);
         const answered = pending.answered[0];
-        if (pending.lead) w = pending.lead;
+        if (pending.leadPause === 'drained') w = leadPauseWait(cursor);
+        else if (pending.lead) w = pending.lead;
         else if (answered || relay.length)
           w = {
             kind: 'question',
@@ -1029,13 +1082,50 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
         }
       }
       if (w.kind === 'stopped' && existsSync(stateFile(input.stateDir))) {
+        // Передача очереди новой политике (P14a-2): прежний controller слил
+        // очередь и вышел — драйвер сам запускает run прошлого `run --detach`
+        // (он читает политику с диска и применяет её), без сессии ведущего.
+        // Один раз на запрос: не запустился — будим ведущего, как обычно.
+        const handover = readState(input.stateDir, pendingHandover);
+        if (handover && !handovers.has(handover)) {
+          handovers.add(handover);
+          const previousRun = lastDetachedRun(input.stateDir, 'run');
+          if (previousRun)
+            try {
+              const started = await detachRun({
+                stateDir: input.stateDir,
+                args: previousRun.args,
+                log: previousRun.log,
+                cwd: previousRun.cwd,
+                invocation: previousRun.invocation,
+              });
+              log(
+                `передача очереди новой политике: прежний run вышел, драйвер запустил run --detach (pid ${started.pid}, журнал ${started.log}) — сессии ведущего не нужно`,
+              );
+              continue;
+            } catch (error) {
+              log(
+                `передача очереди: run не запустился — будим ведущего: ${(error as Error)?.message ?? String(error)}`.slice(
+                  0,
+                  1000,
+                ),
+              );
+            }
+          else log('передача очереди: записи прошлого run --detach нет — будим ведущего');
+        }
         // Run не идёт: если идти дальше нечему, кроме решения владельца, — выход.
         const pending = await scanPending(input, w.cursor);
         noticeOwner(pending.owner);
         pending.steps.forEach(noticeStep);
         if (pending.pause) return ownerExit(pending.pause);
+        // Пауза ведущего с идущими попытками: ждём их конца, ведущего не будим.
+        if (pending.leadPause === 'running') {
+          log('очередь на паузе ведущего, попытки ещё идут — жду их конца');
+          continue;
+        }
         const waitingOwner = pending.owner.length || pending.steps.length || ownerWait;
-        if (pending.lead && !pending.runnable) w = { ...pending.lead, cursor: w.cursor };
+        if (pending.leadPause === 'drained') w = leadPauseWait(w.cursor);
+        else if (pending.lead && !pending.runnable) w = { ...pending.lead, cursor: w.cursor };
         else if (!pending.runnable && relay.length)
           w = {
             kind: 'question',

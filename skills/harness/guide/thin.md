@@ -38,8 +38,8 @@ not try to prove that the writer could not cheat.
 ### Plan: 3–5 works
 
 `$H plan-request` asks for 3–5 tasks in thin mode. Each work is one coherent
-user scenario through every layer it needs (API, UI, data, tests). Split only by repository or into parts
-that are truly independent. `gates` lists only the work's own checks, one
+user scenario through every layer it needs (API, UI, data, tests). Split only by repository or into
+truly independent parts. `gates` lists only the work's own checks, one
 gate per suite it owns: the writer runs exactly these. Slow suites of other
 works it must not break go to `regressionGates` (the writer does not run
 them). `plan-check` advises `THIN_PLAN_SIZE` outside 3–5 works.
@@ -50,11 +50,12 @@ a UI work needs the API or SDK contract, not another UI work. Shared test
 infrastructure (browser config, fixtures, env helpers) belongs to the
 earliest contract work or one small work of its own. A check across two
 surfaces is the release's job. `plan-check` advises `THIN_CHAIN` (3+ works in
-one chain where some `dependsOn` link shares neither a write scope nor a
-declared contract: check whether that work really depends on the other) and `THIN_SCOPE_OVERLAP`
-(works that can run in parallel own overlapping write scopes). Give heavy
-gates timeout headroom. Plan review and approval work as in
-`guide review`.
+one chain with a `dependsOn` link sharing neither a write scope nor a
+contract: check that dependency), `THIN_SCOPE_OVERLAP`
+(parallel works own overlapping write scopes) and
+`THIN_GATE_CONFIG` (a work writes a gate's config file, e.g.
+`playwright.config.ts`, but lacks that gate). Give heavy gates timeout
+headroom. Plan review: `guide review`.
 
 ### Run and wait
 

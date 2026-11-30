@@ -430,13 +430,18 @@ export class ReviewProbes {
       ...(this.spec.writeGuard ? { writeGuard: this.spec.writeGuard } : {}),
     };
   }
-  /** Сколько может длиться следующая команда: меньшее из трёх пределов. */
-  limit(requested?: number) {
+  /**
+   * Сколько может длиться следующая команда: меньшее из трёх пределов.
+   * У объявленного gate (`cap` — его `timeoutMs`, P14a-8, alpha.79) свой
+   * предел вместо `commandTimeoutMs`: проба gate дольше 120 с иначе всегда
+   * кончалась таймаутом; остаток бюджета и срок заключения действуют.
+   */
+  limit(requested?: number, cap = this.spec.commandTimeoutMs) {
     return Math.max(
       0,
       Math.min(
-        requested ?? this.spec.commandTimeoutMs,
-        this.spec.commandTimeoutMs,
+        requested ?? cap,
+        cap,
         this.spec.budgetMs - this.spent,
         this.spec.deadline - this.now(),
       ),
@@ -463,9 +468,9 @@ export class ReviewProbes {
         ? undefined
         : (this.spec.gates ?? []).find((g) => g.id === input.gate);
     const argv = gate ? gate.command : (input.argv ?? []);
-    const limitMs = this.limit(
-      gate ? Math.min(input.timeoutMs ?? gate.timeoutMs, gate.timeoutMs) : input.timeoutMs,
-    );
+    const limitMs = gate
+      ? this.limit(Math.min(input.timeoutMs ?? gate.timeoutMs, gate.timeoutMs), gate.timeoutMs)
+      : this.limit(input.timeoutMs);
     // Аргументы — тоже сохраняемое поле: секрет в них попадал в результат и журнал.
     const base = {
       runId,
@@ -1006,7 +1011,7 @@ export function serveReviewProbes(
         : "Run a check in the candidate's directory with read-only sources. Either") +
       ` {"argv": [...]} (no shell; exploratory command, temporary files go to TMPDIR) or {"gate": "<id>"} to run a declared gate exactly as the controller defines it (its argv, cwd and environment; the JUnit report goes to a controller scratch directory outside the sources and is saved by the controller). No other fields are accepted. ` +
       (declared.length ? `Declared gates: ${declared.join(', ')}. ` : '') +
-      `The controller stops it after ${probes.spec.commandTimeoutMs} ms per command and a total probe budget of ${probes.spec.budgetMs} ms; a timeout is returned as a result. The result carries a runId: cite it in reproduction.run when a finding rests on that run. A gate run is your observation only; it does not replace the mandatory gates.`,
+      `The controller stops it after ${probes.spec.commandTimeoutMs} ms per command (a declared gate after its own time limit) and a total probe budget of ${probes.spec.budgetMs} ms; a timeout is returned as a result. The result carries a runId: cite it in reproduction.run when a finding rests on that run. A gate run is your observation only; it does not replace the mandatory gates.`,
     inputSchema: z.toJSONSchema(probeInput, { target: 'draft-7' }),
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   };
@@ -1117,8 +1122,26 @@ export function probeLimits(policy: Pick<ExecutionPolicy, 'runTimeoutMs' | 'revi
   };
 }
 
-/** Срок вызова инструмента в CLI — с запасом сверх предела команды controller. */
-export const probeCallMs = (probe: ProbeServer) => probe.commandTimeoutMs + 30000;
+/**
+ * Срок вызова инструмента в CLI — с запасом сверх наибольшего предела одного
+ * запуска controller (`runCapMs`: команда или объявленный gate, P14a-8).
+ */
+export const probeCallMs = (probe: ProbeServer) =>
+  Math.max(probe.commandTimeoutMs, probe.runCapMs ?? 0) + 30000;
+
+/**
+ * Наибольший предел одного запуска проверки: `commandTimeoutMs` команды или
+ * `timeoutMs` объявленного gate, не больше бюджета проверок (P14a-8).
+ */
+export const probeRunCapMs = (
+  commandTimeoutMs: number,
+  budgetMs: number,
+  gates: readonly Pick<ProbeGate, 'timeoutMs' | 'property'>[] = [],
+) =>
+  Math.max(
+    commandTimeoutMs,
+    ...gates.filter((g) => !g.property).map((g) => Math.min(g.timeoutMs, budgetMs)),
+  );
 
 /**
  * Команда, которой CLI reviewer запускает сервер проверок — этот же пакет.

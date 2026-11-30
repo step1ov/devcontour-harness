@@ -21,6 +21,7 @@ import {
   MAX_CHANGE_RETRIES,
   StallSweep,
   agentHasToolChild,
+  writerIdleHang,
   UNMASKED_COMMAND,
   sharedSample,
   parseCpuTime,
@@ -926,4 +927,42 @@ test('ревью alpha.77 M1: агент — корень и цепочка об
   );
   // Без дерева агента — как есть потомок: не останавливать, не зная.
   assert.equal(agentHasToolChild(change([])), true);
+});
+
+// P14a-4 (alpha.79): молчащий writer без команды инструмента и почти без
+// процессора останавливается на первом эпизоде; после строки переподключения
+// провайдера (P12-3) и при расходе процессора — прежний предел эпизодов.
+test('P14a-4: writerIdleHang — первый эпизод: нет stdout, нет инструмента, < 1 с процессора в минуту молчания', () => {
+  const change = (o: { cpu?: number; idleMs?: number; lastMove?: string; tool?: boolean }) =>
+    ({
+      command: { pid: 10, ...(o.lastMove ? { lastMove: o.lastMove } : {}) },
+      activity: { kind: 'agent', label: 'codex implement' },
+      idleMs: o.idleMs ?? 600_000,
+      ...(o.cpu === undefined ? {} : { cpuGrowthMs: o.cpu }),
+      snapshot: {
+        processes: [
+          { pid: 10, parentPid: 1, command: 'codex exec' },
+          ...(o.tool ? [{ pid: 11, parentPid: 10, command: '/bin/zsh -lc pnpm test' }] : []),
+        ],
+        tail: '',
+      },
+    }) as unknown as Parameters<typeof writerIdleHang>[0];
+  // Пилот 14a: 1,7 с процессора за 10 минут молчания — простой.
+  assert.equal(writerIdleHang(change({ cpu: 1710, lastMove: '{"type":"item.completed"}' })), true);
+  // 1 с в минуту и больше — не простой.
+  assert.equal(writerIdleHang(change({ cpu: 10_000 })), false);
+  // Без данных о процессоре — не судить.
+  assert.equal(writerIdleHang(change({})), false);
+  // Команда инструмента у агента — ожидание работы.
+  assert.equal(writerIdleHang(change({ cpu: 0, tool: true })), false);
+  // Последний вывод — переподключение провайдера (P12-3): предел эпизодов.
+  assert.equal(
+    writerIdleHang(
+      change({
+        cpu: 0,
+        lastMove: '{"type":"error","message":"Reconnecting... 2/5 (stream disconnected)"}',
+      }),
+    ),
+    false,
+  );
 });

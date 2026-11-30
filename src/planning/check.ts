@@ -13,7 +13,7 @@ import {
   type ExecutionPolicy,
   type WorkOrder,
 } from '../contracts/index.ts';
-import { pathsOverlap } from '../contracts/policy.ts';
+import { orderGateScope, pathsOverlap } from '../contracts/policy.ts';
 import {
   planDraftSchema,
   type CheckGap,
@@ -217,10 +217,109 @@ function soloAdvice(orders: readonly Pick<WorkOrder, 'id' | 'repositoryId'>[]): 
  * вопрос, нужна ли эта связь); работы без пути между ними (идут
  * одновременно) пишут в пересекающиеся области (`THIN_SCOPE_OVERLAP`).
  */
+/** Имена файлов конфигурации раннеров проверок (без расширения `.ts`/`.js`/…). */
+const RUNNER_CONFIG =
+  /(?:^|\/)(?:playwright|vitest|jest|cypress|vite|karma|mocha|ava)\.config\.[cm]?[jt]s$|(?:^|\/)\.mocharc\.[a-z]+$/;
+/** Раннеры, которые без `--config` читают свой файл из каталога запуска. */
+const DEFAULT_CONFIG: Record<string, string[]> = {
+  playwright: ['playwright.config.ts', 'playwright.config.js', 'playwright.config.mjs'],
+  vitest: ['vitest.config.ts', 'vitest.config.js', 'vitest.config.mts'],
+  jest: ['jest.config.ts', 'jest.config.js', 'jest.config.cjs'],
+  cypress: ['cypress.config.ts', 'cypress.config.js'],
+};
+
+/**
+ * Файлы конфигурации и раннера gate (P14a-5, alpha.79) — пути от корня
+ * репозитория: значение `--config`/`-c`/`--config-file` (и `=`), аргумент —
+ * файл конфигурации раннера (`playwright.config.ts`, `vitest.config.mts`…)
+ * и, без явного `--config`, файл раннера по умолчанию в `cwd` gate
+ * (`playwright test` читает `playwright.config.ts`). Пути вне репозитория
+ * не берутся.
+ */
+export function gateConfigPaths(gate: { command: readonly string[]; cwd?: string }): string[] {
+  const base = (gate.cwd ?? '').replace(/\/+$/, '');
+  const at = (p: string) => {
+    if (!p || p.startsWith('/') || p.startsWith('$')) return undefined;
+    const parts: string[] = [];
+    for (const seg of (base ? base + '/' + p : p).split('/')) {
+      if (seg === '' || seg === '.') continue;
+      if (seg === '..') {
+        if (!parts.length) return undefined;
+        parts.pop();
+      } else parts.push(seg);
+    }
+    return parts.length ? parts.join('/') : undefined;
+  };
+  const out = new Set<string>();
+  const argv = gate.command;
+  let explicit = false;
+  argv.forEach((arg, i) => {
+    const flag = /^(?:--config(?:-file)?|--configFile|-c)(?:=(.*))?$/.exec(arg);
+    if (flag) {
+      const value = flag[1] ?? argv[i + 1];
+      // `-c` без значения-файла (`-c` у оболочки — команда): только путь с расширением.
+      if (value && (arg !== '-c' || /\.[cm]?[jt]s(?:on)?$/.test(value))) {
+        explicit = true;
+        const p = at(value);
+        if (p) out.add(p);
+      }
+    } else if (RUNNER_CONFIG.test(arg)) {
+      const p = at(arg);
+      if (p) out.add(p);
+    }
+  });
+  if (!explicit)
+    for (const [runner, files] of Object.entries(DEFAULT_CONFIG))
+      if (
+        argv.some((a) => a === runner || a.endsWith('/' + runner) || a.endsWith('/.bin/' + runner))
+      )
+        for (const f of files) {
+          const p = at(f);
+          if (p) out.add(p);
+        }
+  return [...out];
+}
+
+/**
+ * Работа пишет файл конфигурации gate, которого нет в её проверках (P14a-5,
+ * alpha.79): в пилоте 14a первая работа владела общим `playwright.config.ts`,
+ * но браузерные gates не были в её `gates`, и сломанный раннер нашла
+ * следующая работа (вопрос исполнителя, расширение области, потерянный
+ * параллелизм). Совет — добавить gate в `gates` работы.
+ */
+function gateConfigAdvice(
+  policy: ExecutionPolicy,
+  orders: readonly (Pick<WorkOrder, 'id' | 'repositoryId' | 'writeScope'> &
+    Partial<Pick<WorkOrder, 'gates' | 'regressionGates'>>)[],
+): string[] {
+  const out: string[] = [];
+  for (const order of orders) {
+    const repo = policy.repositories.find((r) => r.id === order.repositoryId);
+    if (!repo) continue;
+    let required: string[];
+    try {
+      required = orderGateScope(repo, order).required;
+    } catch {
+      continue;
+    }
+    const owned = (path: string) =>
+      order.writeScope.some((w) => w !== '.' && pathsOverlap(w.replace(/\/+$/, ''), path));
+    for (const gate of repo.gates) {
+      if (required.includes(gate.id)) continue;
+      const paths = gateConfigPaths(gate).filter(owned);
+      if (paths.length)
+        out.push(
+          `THIN_GATE_CONFIG: работа ${order.id} пишет ${paths.join(', ')} — конфигурацию gate ${gate.id}, но ${gate.id} нет в её gates: добавьте ${gate.id} в gates работы, чтобы она доказала, что раннер после её правки хотя бы запускается; иначе сломанную общую конфигурацию найдёт следующая работа`,
+        );
+    }
+  }
+  return out;
+}
+
 export function thinAdvice(
   policy: ExecutionPolicy,
   orders: readonly (Pick<WorkOrder, 'id' | 'repositoryId' | 'writeScope' | 'dependsOn'> &
-    Partial<Pick<WorkOrder, 'contracts'>>)[],
+    Partial<Pick<WorkOrder, 'contracts' | 'gates' | 'regressionGates'>>)[],
 ): string[] {
   if (harnessModeOf(policy) !== 'thin') return [];
   // Поток solo (alpha.79): одна работа на репозиторий; советы о 3–5 работах,
@@ -280,6 +379,7 @@ export function thinAdvice(
       out.push(
         `THIN_SCOPE_OVERLAP: работы ${a.id} и ${b.id} могут идти одновременно (пути между ними в dependsOn нет), но их области записи пересекаются: ${a.writeScope.join(', ')} и ${b.writeScope.join(', ')}. Общие файлы отдайте одной работе (ранней работе контракта или отдельной маленькой работе, от которой зависят обе) либо свяжите работы, если одна правда использует другую`,
       );
+  out.push(...gateConfigAdvice(policy, orders));
   // Предел схемы ответа: 10 советов по 1000 символов.
   return out.slice(0, 10).map((t) => t.slice(0, 1000));
 }
