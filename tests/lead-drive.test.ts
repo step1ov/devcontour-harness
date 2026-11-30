@@ -431,6 +431,16 @@ test('P14a-2: передача очереди ждёт нового run — др
   env.store.close();
 });
 
+test('P14a-2: метка идущего lead drive — по ней текст передачи очереди «только ожидание»', async () => {
+  const { leadDriveActive, markLeadDrive } = await import('../src/control/detach.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'harness-drive-mark-'));
+  assert.equal(leadDriveActive(dir), false);
+  const unmark = markLeadDrive(dir);
+  assert.equal(leadDriveActive(dir), true);
+  unmark();
+  assert.equal(leadDriveActive(dir), false);
+});
+
 const ownerPolicy = () =>
   policyOf((p: Record<string, unknown>) => {
     p.inputPolicy = { threshold: 7 };

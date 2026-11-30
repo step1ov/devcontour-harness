@@ -2,7 +2,7 @@ import { unsourcedCriteriaNote } from '../planning/sources.ts';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { markReleaseReview } from './detach.ts';
+import { leadDriveActive, markReleaseReview } from './detach.ts';
 import {
   executionDigest,
   API_VERSION,
@@ -1553,6 +1553,15 @@ export class Harness {
    * попытки (`attemptView`); без него ответ прежний. Та же функция над
    * движком и политикой хоста — `statusOf`.
    */
+  /** Идёт `lead drive` над этим каталогом состояния (метка драйвера, P14a-2). */
+  leadDriveActive() {
+    try {
+      return leadDriveActive(this.options.stateDir);
+    } catch {
+      return false;
+    }
+  }
+
   status(graphId?: string, options: { detail?: boolean } = {}) {
     const data = statusOf(this, graphId, options);
     // Принятые работы против текущего target ref: что после приёмки не проверено.

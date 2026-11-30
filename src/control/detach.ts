@@ -294,7 +294,14 @@ export function lastDetachedRun(
  * REVIEW_MARKER_STALE_MS (процесс убит без finally, pid занят другим); такие
  * метки убираются при чтении.
  */
-const reviewMarkers = (stateDir: string) => join(resolve(stateDir), 'review-release-active');
+const reviewMarkers = (stateDir: string, kind = 'review-release-active') =>
+  join(resolve(stateDir), kind);
+/**
+ * Метки идущего `lead drive` (P14a-2, alpha.79): по ним простой текст
+ * передачи очереди говорит «только ожидание» (драйвер сам перезапустит run)
+ * или называет, кто запускает run. Та же форма, что у меток ревью выпуска.
+ */
+const LEAD_DRIVE_MARKERS = 'lead-drive-active';
 export const REVIEW_MARKER_BEAT_MS = 30_000;
 export const REVIEW_MARKER_STALE_MS = 3 * 60_000;
 
@@ -307,8 +314,12 @@ const processAlive = (pid: number) => {
   }
 };
 
-export function markReleaseReview(stateDir: string, now = new Date()): () => void {
-  const dir = reviewMarkers(stateDir);
+export function markReleaseReview(
+  stateDir: string,
+  now = new Date(),
+  kind = 'review-release-active',
+): () => void {
+  const dir = reviewMarkers(stateDir, kind);
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${process.pid}-${randomUUID()}.json`);
   writeFileSync(file, JSON.stringify({ pid: process.pid, startedAt: now.toISOString() }), {
@@ -333,8 +344,9 @@ export function markReleaseReview(stateDir: string, now = new Date()): () => voi
 export function activeReleaseReviews(
   stateDir: string,
   now = Date.now(),
+  kind = 'review-release-active',
 ): { pid: number; startedAt: string }[] {
-  const dir = reviewMarkers(stateDir);
+  const dir = reviewMarkers(stateDir, kind);
   if (!existsSync(dir)) return [];
   const found: { pid: number; startedAt: string }[] = [];
   for (const name of readdirSync(dir)) {
@@ -363,3 +375,11 @@ export function activeReleaseReview(
 ): { pid: number; startedAt: string } | undefined {
   return activeReleaseReviews(stateDir, now)[0];
 }
+
+/** Поставить метку идущего `lead drive`; возвращает её снятие. */
+export const markLeadDrive = (stateDir: string) =>
+  markReleaseReview(stateDir, new Date(), LEAD_DRIVE_MARKERS);
+
+/** Идёт ли `lead drive` над этим каталогом состояния (живая метка). */
+export const leadDriveActive = (stateDir: string) =>
+  activeReleaseReviews(stateDir, Date.now(), LEAD_DRIVE_MARKERS).length > 0;

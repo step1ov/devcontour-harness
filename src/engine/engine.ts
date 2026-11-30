@@ -259,8 +259,9 @@ const STALE_PREFIX = 'Процесс работает не с применённ
 /** Что будет после записанной передачи очереди (P14a-2): шаг человека или ведущего не нужен. */
 const handoverText = (owner: string) =>
   `${POLICY_HANDOVER_NOTE}: controller ${owner} больше не выдаёт попыток, доводит идущие и выходит, ` +
-  'затем run с новой политикой применяет её (под lead drive драйвер перезапускает run сам) — ' +
-  'шаг человека или ведущего не нужен, только ожидание; повторите команду после передачи';
+  'затем run с новой политикой применяет её: под lead drive драйвер перезапускает run сам ' +
+  '(шаг человека или ведущего не нужен, только ожидание), без драйвера run --detach запускает ' +
+  'ведущий, когда прежний run выйдет; повторите команду после передачи';
 /** Хост ждёт подтверждения перенесённой базы: выдача закрыта при любом `paused`. */
 const awaitsBaseCheck = (control: Pick<ControlState, 'waits'>) =>
   (control.waits ?? []).some((w) => w.kind === 'base-check');
@@ -467,8 +468,8 @@ export class Engine {
 
   private readonly recordOnLead: boolean;
   private readonly handover: boolean;
-  /** Когда этот процесс получил роль controller (часы движка). */
-  private acquiredAt?: number;
+  /** Когда этот процесс впервые получил роль controller (часы движка); не сбрасывается. */
+  private firstLeadAt?: number;
   private readonly updateBusy: () => string | undefined;
   private readonly updaterGone: () => { pid: number } | undefined;
   constructor(options: EngineOptions) {
@@ -1416,7 +1417,7 @@ export class Engine {
       return true;
     });
     if (result) this.ownLeader = owner;
-    if (result && acquired) this.acquiredAt = this.now();
+    if (result) this.firstLeadAt ??= this.now();
     if (result && acquired) {
       this.tx('scheduler.started', (tx) =>
         tx.emit({ type: 'controller.acquired', payload: { owner } }),
@@ -5058,21 +5059,21 @@ export class Engine {
   }
 
   /**
-   * Передача очереди, которую этот controller не применит (P14a-2): запрос
-   * записан до того, как процесс получил роль, а политика процесса другая —
-   * оператор или драйвер запустил run с прежней или третьей политикой. Запрос
-   * снимается (событие `policy.reconfigure` с отказом), иначе выдача стояла
-   * бы без конца. Controller, получивший роль до запроса, — прежний: он
-   * сливает очередь и выходит.
+   * Передача очереди, которую этот controller не применит (P14a-2): процесс
+   * впервые получил роль после запроса, а его политика не та, что в запросе
+   * — оператор или драйвер запустил run с прежней или третьей политикой.
+   * Запрос снимается (событие `policy.reconfigure` с отказом), иначе выдача
+   * стояла бы без конца. Прежний controller (процесс, у которого роль была
+   * до запроса) запрос не снимает, даже если заново получил роль во время
+   * слива: важен первый захват роли этим процессом, а не последний.
    */
   private supersedeHandover(owner: string) {
     const request = this.read((v) => this.reconfiguring(v));
     if (
       request?.operation !== POLICY_HANDOVER_OPERATION ||
       request.digest === this.loadedPolicy ||
-      this.acquiredAt === undefined ||
-      // Запрос не раньше получения роли — этот controller прежний.
-      Date.parse(request.requestedAt) >= this.acquiredAt
+      this.firstLeadAt === undefined ||
+      !(this.firstLeadAt > Date.parse(request.requestedAt))
     )
       return false;
     return this.tx('config.reconfigured', (tx) => {

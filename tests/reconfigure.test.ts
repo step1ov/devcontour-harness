@@ -502,7 +502,18 @@ test('P14a-2: передача очереди — прежний controller не
       } as unknown as Parameters<typeof plainBlocker>[1]),
     );
   assert.ok(plain.length > 0, JSON.stringify(stale));
+  // Без драйвера run с новой политикой запускает ведущий.
   for (const p of plain) {
+    assert.equal(p.actor, 'lead', p.plain);
+    assert.match(p.plain, /затем ведущий запускает run с новой политикой/);
+  }
+  // Под живым lead drive — только ожидание: драйвер перезапустит run сам.
+  for (const b of stale.filter((x) => x.code === 'APPROVAL_STALE' || x.code === 'PAUSED')) {
+    const p = plainBlocker(b, {
+      status: 'ready',
+      control: lead.read((v) => v.control()),
+      leadDrive: true,
+    } as unknown as Parameters<typeof plainBlocker>[1]);
     assert.equal(p.actor, 'controller', p.plain);
     assert.match(p.plain, /шаг человека или ведущего не нужен, только ожидание/);
   }
@@ -529,6 +540,14 @@ test('P14a-2: передача очереди, которую новый control
   // Прежний controller получил роль до запроса — он сливает очередь, запрос не снимает.
   assert.equal(running.serveReconfigure('c1').status, 'none');
   assert.equal(running.policyState().reconfigure?.operation, 'policy-handover');
+  // Прежний controller заново получил роль во время слива (истёкшая аренда):
+  // его политика применена до запроса — запрос он не снимает.
+  running.release('c1');
+  clock.now += 1000;
+  assert.equal(running.lead('c1'), true);
+  running.serveReconfigure('c1');
+  assert.equal(running.policyState().reconfigure?.operation, 'policy-handover');
+  assert.equal(running.claim('c1'), undefined);
   running.release('c1');
   // Оператор перезапустил run с прежней политикой: запрос снят, выдача идёт.
   clock.now += 60_000;
