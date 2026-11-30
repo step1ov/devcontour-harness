@@ -233,6 +233,29 @@ export interface StepOutcome {
   unused?: boolean;
 }
 
+/**
+ * Ответ `harness env-down` в выводе шага с `data.ok: false` — текст отказа
+ * (P14a-7, alpha.79); иначе `undefined`. Читаются строки-конверты JSON
+ * команды `env-down` с конца вывода.
+ */
+export function envDownRefusal(stdout: string): string | undefined {
+  const lines = stdout.split('\n').filter((l) => l.trimStart().startsWith('{'));
+  for (const line of lines.reverse().slice(0, 20)) {
+    try {
+      const e = JSON.parse(line) as {
+        command?: unknown;
+        data?: { ok?: unknown; project?: unknown; error?: unknown };
+      };
+      if (e.command !== 'env-down') continue;
+      if (e.data?.ok !== false) return undefined;
+      return `env-down: стек ${String(e.data.project ?? '')} не убран (data.ok: false)${typeof e.data.error === 'string' ? ': ' + e.data.error.slice(0, 1000) : ''}`;
+    } catch {
+      /* не конверт */
+    }
+  }
+  return undefined;
+}
+
 export async function runSteps(
   steps: Step[],
   cwd: string,
@@ -274,6 +297,10 @@ export async function runSteps(
       result.code && !result.timedOut && !signal.aborted
         ? registryFailureLine(step.command, result.code, result.stdout + '\n' + result.stderr)
         : undefined;
+    // `harness env-down` вернул `data.ok: false` (P14a-7, alpha.79), а
+    // обёртка шага скрыла код выхода: уборка не удалась — шаг упал.
+    const envDown = !result.code && !result.timedOut ? envDownRefusal(result.stdout) : undefined;
+    if (envDown) result = { ...result, code: 1, stderr: `${result.stderr}\n${envDown}` };
     const failed = Boolean(result.code || result.timedOut || signal.aborted);
     // Причина упавшего шага — в тексте отказа, receipt и smoke, а не только в
     // логе: сигнал процесса и хвост вывода с маской (0.1.0-alpha.68).

@@ -2055,7 +2055,14 @@ async function run(
             .map(([, value]) => value),
         ),
       };
-      if (command === 'env-down') return { command, data: await composeDown(options) };
+      // Неудавшаяся уборка — ненулевой код (P14a-7, alpha.79): шаг teardown
+      // с `harness env-down` иначе проходил, а остатки оставались.
+      if (command === 'env-down') {
+        const data = await composeDown(options);
+        if (!data.ok)
+          process.stderr.write(`env-down: стек ${data.project} не убран: ${data.error ?? ''}\n`);
+        return { command, data, ...(data.ok ? {} : { code: 1 }) };
+      }
       const data = await composeUp(options);
       if (data.readiness)
         process.stderr.write(
