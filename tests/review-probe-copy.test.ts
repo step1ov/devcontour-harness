@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -566,3 +567,52 @@ test('P14a-8: каталоги сборки (dist, .next, build) и generatedPat
     await big.dispose();
   }
 });
+
+// Ревью alpha.79 N3: `cp` переносил ссылки каталога выходов как есть —
+// абсолютная или выходящая за каталог относительная ссылка уводила запись
+// пробы в кандидата. Они убираются (причина `symlink`), ссылки внутри — нет.
+test('ревью alpha.79 N3: ссылки копии каталога выходов, ведущие наружу, убраны; внутренние остаются', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  write(ctx.repo.dir, {
+    '.gitignore': 'dist/\n',
+    'dist/keep.js': 'built\n',
+    'dist/assets/app.js': 'built\n',
+    'src/main.ts': 'export {};\n',
+  });
+  ctx.repo.git('add', '-A');
+  ctx.repo.git('commit', '-q', '-m', 'app');
+  symlinkSync(join(ctx.repo.dir, 'src'), join(ctx.repo.dir, 'dist/abs'));
+  symlinkSync('../src', join(ctx.repo.dir, 'dist/up'));
+  symlinkSync('../keep.js', join(ctx.repo.dir, 'dist/assets/in'));
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-links-')));
+  const copy = made(await ctx.runner.probeCopy(ctx.repo.dir, sha, dir));
+  try {
+    assert.ok(!lstatSync(join(copy.cwd, 'dist')).isSymbolicLink());
+    for (const gone of ['dist/abs', 'dist/up'])
+      assert.equal(lstatOrNull(join(copy.cwd, gone)), false, gone);
+    assert.ok(lstatSync(join(copy.cwd, 'dist/assets/in')).isSymbolicLink(), 'ссылка внутри — цела');
+    assert.equal(readFileSync(join(copy.cwd, 'dist/assets/in'), 'utf8'), 'built\n');
+    const entries =
+      (copy.dropped as { entries?: { path: string; reason: string }[] } | undefined)?.entries ?? [];
+    assert.deepEqual(
+      entries
+        .filter((e) => e.reason === 'symlink')
+        .map((e) => e.path)
+        .sort(),
+      ['dist/abs', 'dist/up'],
+    );
+    assert.ok(lstatSync(join(ctx.repo.dir, 'dist/abs')).isSymbolicLink(), 'кандидат цел');
+  } finally {
+    await copy.dispose();
+  }
+});
+
+function lstatOrNull(path: string) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}

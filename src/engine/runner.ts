@@ -20,6 +20,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  readlink,
   realpath,
   rm,
   symlink,
@@ -417,6 +418,40 @@ const artifactOnly = (patch: string) =>
  * свой пустой каталог, не ссылка на кандидата.
  */
 /** Почему элемент рабочего каталога не перенесён в копию проверок. */
+/**
+ * Ссылки в записываемой копии каталога выходов (ревью alpha.79 N3): `cp`
+ * переносит их как есть, и абсолютная ссылка (или относительная, выходящая
+ * за каталог `m`, — элементы копии вне рабочих каталогов сами ведут в
+ * кандидата) уводила бы запись пробы в кандидата. Такие ссылки убираются;
+ * ссылки внутри каталога остаются. `onDrop` — путь от корня копии.
+ */
+export async function dropEscapingLinks(
+  checkout: string,
+  m: string,
+  onDrop: (path: string) => void,
+): Promise<void> {
+  const root = join(checkout, m);
+  const walk = async (dir: string): Promise<void> => {
+    for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) await walk(path);
+      else if (entry.isSymbolicLink()) {
+        const target = await readlink(path).catch(() => undefined);
+        const inside =
+          target !== undefined &&
+          !isAbsolute(target) &&
+          ((r) => r !== '..' && !r.startsWith('..' + sep) && !isAbsolute(r))(
+            relative(root, resolve(dirname(path), target)),
+          );
+        if (inside) continue;
+        await rm(path, { force: true });
+        onDrop(relative(checkout, path).split(sep).join('/'));
+      }
+    }
+  };
+  await walk(root);
+}
+
 type ProbeCopyDropReason =
   'emptied-dir' | 'symlink' | 'special' | 'too-large' | 'budget' | 'changed';
 /** Не перенесённое в рабочие каталоги копии: сколько, байт и первые 50 путей. */
@@ -4273,6 +4308,7 @@ export class Runner {
           if (copied) {
             budget.files += size.files;
             budget.bytes += size.bytes;
+            await dropEscapingLinks(checkout, m, (path) => drop(path, 'symlink'));
             return;
           }
           await rm(join(checkout, m), { recursive: true, force: true });
