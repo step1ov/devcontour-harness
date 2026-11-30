@@ -398,8 +398,11 @@ export const LEAD_PAUSE_DRAINED =
 const leadPause = (view: ExecutionView) => {
   const control = view.control();
   if (!control.paused || !pausedByLead(control)) return undefined;
-  // Как у `wait`: идущая попытка — активная запись (её срок судит controller).
-  return view.attempts().some((a) => a.status === 'active')
+  // Идущая попытка — активная запись с живым сроком при живом controller:
+  // брошенная попытка (controller умер, срок вышел) не держит ожидание.
+  const now = Date.now();
+  const controller = (view.controller()?.leaseUntil ?? 0) > now;
+  return controller && view.attempts().some((a) => a.status === 'active' && a.leaseUntil > now)
     ? ('running' as const)
     : ('drained' as const);
 };
