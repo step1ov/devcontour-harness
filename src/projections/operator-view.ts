@@ -109,13 +109,7 @@ export interface ViewSettings {
    * Ревизия 9: режим harness (alpha.69) — `light` по умолчанию или `strict`;
    * `default` — поля в политике нет; `writeGuard` — граница записи действует.
    */
-  harnessMode?: {
-    mode: 'light' | 'strict' | 'thin';
-    default: boolean;
-    writeGuard: boolean;
-    /** Поток solo тонкого режима (alpha.79); нет поля — поток works. */
-    flow?: 'solo';
-  };
+  harnessMode?: { mode: 'light' | 'strict' | 'thin'; default: boolean; writeGuard: boolean };
 }
 
 export interface FindingView {
@@ -1454,7 +1448,7 @@ export interface OperatorViewInput {
     | 'leaseMs'
     | 'gateTimeoutFloorMs'
   > &
-    Partial<Pick<ExecutionPolicy, 'harnessMode' | 'thinFlow' | 'writeGuard' | 'isolation'>>;
+    Partial<Pick<ExecutionPolicy, 'harnessMode' | 'writeGuard' | 'isolation'>>;
   policyDigest: string;
   /** Действующие значения без умолчаний в политике: вопросы, обход зависших, предел раундов. */
   effective: {
@@ -1982,7 +1976,6 @@ function settingsOf(i: OperatorViewInput, truncated: Record<string, number>): Vi
       mode: p.harnessMode ?? 'light',
       default: p.harnessMode === undefined,
       writeGuard: p.harnessMode !== 'strict' && p.isolation?.mode !== 'none' && !p.writeGuard?.off,
-      ...(p.harnessMode === 'thin' && p.thinFlow === 'solo' ? { flow: 'solo' as const } : {}),
     },
     decisions: decisionSettingsView(
       p,

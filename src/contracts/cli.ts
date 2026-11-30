@@ -857,6 +857,13 @@ export const cliCommands = {
           'Режим harness новой политики (alpha.69): light — по умолчанию (исполнитель и gates на хосте с Docker, браузером и сетью; одна граница — запись только в своё дерево попытки, временный каталог и кеши); strict — прежняя песочница ОС, заморожен, выбор владельца для чужого кода или секретов production (harnessMode: strict); thin (alpha.73) — окружение light, одна сессия исполнителя на работу, сдача на чистом checkout и одно ревью (harnessMode: thin, review.passes.code: off)',
       },
       {
+        name: '--thin-flow',
+        value: 'text',
+        required: false,
+        description:
+          'Поток тонкого режима новой политики (alpha.79), только с --harness-mode thin: works — по умолчанию (3–5 работ, ревью на каждой сдаче); solo — одна работа и одна сессия исполнителя на репозиторий за выпуск, сдача без ревью, полный прогон и ревью у выпуска (thinFlow: solo)',
+      },
+      {
         name: '--recovery',
         value: 'text',
         required: false,

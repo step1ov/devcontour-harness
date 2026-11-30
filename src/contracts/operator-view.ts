@@ -116,11 +116,6 @@ export const viewSettingsSchema = z.strictObject({
       mode: z.enum(['light', 'strict', 'thin']),
       default: z.boolean(),
       writeGuard: z.boolean(),
-      /**
-       * Поток solo тонкого режима (alpha.79, `thinFlow: solo`); нет поля —
-       * поток works. Необязательное поле без умолчания: вид прежних политик тот же.
-       */
-      flow: z.literal('solo').optional(),
     })
     .optional(),
 });

@@ -246,6 +246,8 @@ const ADDITIVE_ARGS = new Set([
   'init--lead-resets',
   // Режим harness новой политики (0.1.0-alpha.69).
   'init--harness-mode',
+  // Поток solo тонкого режима (0.1.0-alpha.79).
+  'init--thin-flow',
 ]);
 /**
  * Текст `--writer` init в H2. 0.1.0-alpha.50 меняет умолчание: writer —
