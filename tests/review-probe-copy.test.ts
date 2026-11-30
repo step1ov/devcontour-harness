@@ -487,3 +487,71 @@ test('ревью A1 L4: брошенные копии старше предел�
   assert.ok(!existsSync(fresh));
   ctx.store.close();
 });
+
+// P14a-8 (alpha.79): проба reviewer пересобирает выходы сборки и генерации
+// (`dist/assets`, `src/generated/prisma`), а ссылка на кандидата под
+// песочницей давала EPERM. В копии они — свои пустые каталоги; пакеты
+// `node_modules` с тем же именем не трогаются.
+test('P14a-8: каталоги сборки (dist, .next, build) и generatedPaths в копии — свои пустые, записываемые, кандидат цел', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  write(ctx.repo.dir, {
+    '.gitignore': 'node_modules/\ndist/\n.next/\nbuild/\n**/src/generated/\n',
+    'apps/admin/dist/assets/app.js': 'built\n',
+    'apps/site/.next/BUILD_ID': 'x\n',
+    'build/out.txt': 'x\n',
+    'apps/backend/src/generated/prisma/index.js': 'client\n',
+    'apps/backend/src/generated/other/keep.js': 'keep\n',
+    'node_modules/build/index.js': 'module.exports = "pkg";\n',
+    // Отслеживаемые исходники рядом с выходами (как в монорепозитории).
+    'apps/admin/src/main.ts': 'export {};\n',
+    'apps/site/src/page.ts': 'export {};\n',
+    'apps/backend/src/app.ts': 'export {};\n',
+  });
+  ctx.repo.git('add', '-A');
+  ctx.repo.git('commit', '-q', '-m', 'apps');
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-fresh-')));
+  const copy = made(
+    await ctx.runner.probeCopy(
+      ctx.repo.dir,
+      sha,
+      dir,
+      [],
+      [],
+      ['apps/backend/src/generated/prisma/'],
+    ),
+  );
+  try {
+    for (const d of [
+      'apps/admin/dist',
+      'apps/site/.next',
+      'build',
+      'apps/backend/src/generated/prisma',
+    ]) {
+      const st = lstatSync(join(copy.cwd, d));
+      assert.ok(st.isDirectory() && !st.isSymbolicLink(), `${d} — свой каталог`);
+      assert.deepEqual(
+        readdirSync(join(copy.cwd, d)),
+        [],
+        `${d} пуст: ${JSON.stringify(copy.links)}`,
+      );
+      writeFileSync(join(copy.cwd, d, 'probe.txt'), 'written by probe\n');
+    }
+    // Соседний негенерируемый каталог — по-прежнему ссылка на кандидата.
+    assert.ok(lstatSync(join(copy.cwd, 'apps/backend/src/generated/other')).isSymbolicLink());
+    // Пакет `node_modules/build` — ссылка, а не пустой каталог.
+    assert.ok(lstatSync(join(copy.cwd, 'node_modules/build')).isSymbolicLink());
+    assert.ok(existsSync(join(copy.cwd, 'node_modules/build/index.js')));
+    assert.equal(
+      ctx.repo.git('-C', copy.cwd, 'status', '--porcelain', '--untracked-files=all'),
+      '',
+    );
+    // Кандидат не тронут.
+    assert.ok(existsSync(join(ctx.repo.dir, 'apps/admin/dist/assets/app.js')));
+    assert.ok(existsSync(join(ctx.repo.dir, 'apps/backend/src/generated/prisma/index.js')));
+    assert.equal(existsSync(join(ctx.repo.dir, 'apps/admin/dist/probe.txt')), false);
+    assert.ok((copy.dropped?.count ?? 0) >= 4, 'опустошённые каталоги названы');
+  } finally {
+    await copy.dispose();
+  }
+});

@@ -485,9 +485,11 @@ for (const reviewer of ['codex', 'claude'] as const)
         const argv = JSON.parse(prompt.split('\n---ARGS---\n')[1]!) as string[];
         if (reviewer === 'codex') {
           const servers = argv.find((x) => x.startsWith('mcp_servers='))!;
+          // Срок вызова — по самому долгому запуску: gate получает свой предел
+          // (P14a-8), здесь — весь бюджет проверок 30 с, плюс запас 30 с.
           assert.match(
             servers,
-            /"tool_timeout_sec" = 40/,
+            /"tool_timeout_sec" = 60/,
             'codex не обрывает вызов раньше controller',
           );
           assert.match(servers, /"enabled_tools" = \["run_check"\]/);
@@ -495,7 +497,7 @@ for (const reviewer of ['codex', 'claude'] as const)
           const allowed = argv[argv.indexOf('--allowedTools') + 1]!.split(',');
           assert.ok(allowed.includes('mcp__devcontour_probe__run_check'));
           const env = JSON.parse(argv[argv.indexOf('--settings') + 1]!).env;
-          assert.equal(env.MCP_TOOL_TIMEOUT, '40000');
+          assert.equal(env.MCP_TOOL_TIMEOUT, '60000');
           assert.equal(env.BASH_MAX_TIMEOUT_MS, '10000', 'свой Bash reviewer под тем же пределом');
         }
         const text = readFileSync(e.log, 'utf8');
