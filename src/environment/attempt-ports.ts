@@ -184,17 +184,39 @@ export const attemptSecretNames = (env: NodeJS.ProcessEnv) =>
  * Тестовый секрет попытки, который отверг потребитель (P14a-1, alpha.79):
  * вывод проверки называет переменную, значение которой сгенерировал harness,
  * — `Invalid IMGPROXY_KEY …`, `IMGPROXY_KEY must be 64 hexadecimal
- * characters`. Это формат значения harness, а не дефект кода исполнителя.
- * Возвращает имена (по порядку `names`), иначе пусто.
+ * characters`. Считается только строка ошибки: строка stderr или строка
+ * stdout с признаком ошибки (`Error`, `exception`, `fatal`, `throw`); строка
+ * — название теста (TAP `ok`/`not ok`, `✓`/`✗`, `PASS`/`FAIL`, `it(`/`test(`)
+ * не считается. Возвращает имена (по порядку `names`), иначе пусто.
  */
-export function rejectedAttemptSecrets(output: string, names: readonly string[]): string[] {
+export function rejectedAttemptSecrets(
+  stderr: string,
+  stdout: string,
+  names: readonly string[],
+): string[] {
+  const title = (line: string) =>
+    /^\s*(?:not ok|ok)\b|^\s*[✓✔✗✘×√▶►›]|\b(?:PASS|FAIL)\s|^\s*(?:it|test|describe)\(|^\s*#\s/u.test(
+      line,
+    );
+  const errorLine = (line: string) =>
+    /\b(?:error|exception|fatal|throw[ns]?)\b|^\s*[A-Z]\w*Error\b/i.test(line);
+  const lines = [
+    ...stderr.split('\n').filter((l) => !title(l)),
+    ...stdout.split('\n').filter((l) => !title(l) && errorLine(l)),
+  ];
   // Имя — [A-Z_][A-Z0-9_]* (`attemptSecretNames`): в регулярном выражении оно буквально.
-  return names.filter((n) =>
-    new RegExp(`\\binvalid\\s+[\`'"]?${n}\\b|\\b${n}[\`'"]?\\s*:?\\s+(?:must|should)\\b`, 'i').test(
-      output,
-    ),
-  );
+  return names.filter((n) => {
+    const re = new RegExp(
+      `\\binvalid\\s+[\`'"]?${n}\\b|\\b${n}[\`'"]?\\s*:?\\s+(?:must|should)\\b`,
+      'i',
+    );
+    return lines.some((l) => re.test(l));
+  });
 }
+
+/** Заметка исполнителю при засчитанном провале, вывод которого называет тестовый секрет. */
+export const attemptSecretNote = (names: readonly string[]) =>
+  `${names.join(', ')} in the attempt env ${names.length > 1 ? 'are harness-generated values' : 'is a harness-generated value'} (${ATTEMPT_SECRET_BYTES * 2} hex characters)`;
 
 /** Текст остановки ведущему: какой тестовый секрет отвергнут и что делать. */
 export const attemptSecretRejectedText = (names: readonly string[]) =>
