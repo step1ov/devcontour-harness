@@ -72,9 +72,9 @@ loop). Under the lead driver (`HARNESS_LEAD_DRIVE=1`, `$H lead drive`, see
   handover, diagnose the failure (`guide recovery`: explain, `diagnose`,
   `retry --by lead`). After a lead diagnosis (`diagnose`, then `retry`
   without `--reset`), the next handover **resumes the same session** with
-  your diagnosis, the failure reason and the gate tails. After a changed
-  order or a changed runtime, the next handover is a **new session** with a
-  summary of the tree. `retry --reset` (the way back after the
+  your diagnosis, the failure reason and the gate tails. A changed order
+  (e.g. with owner answers) also **resumes the same session**, with the
+  order diff. A changed runtime gives a **new session** with a tree summary. `retry --reset` (the way back after the
   handovers or the neutral limit run out) resets the budget and keeps the
   tree and the branch; the next handover is a new session with the summary.
   Only `retry --start-over` (implies the reset) starts the work over from the
@@ -104,10 +104,8 @@ loop). Under the lead driver (`HARNESS_LEAD_DRIVE=1`, `$H lead drive`, see
   session.
 - **Release ready**: all works accepted.
 
-The target moving between the review and the CAS is not your event. The
-check is redone once without the writer. If the target moves again, the
-next handover re-checks the same candidate without the writer, and it is
-not counted.
+A target move between the review and the CAS is not your event: the
+harness re-checks the candidate without the writer, not counted.
 
 ### Release
 
@@ -121,6 +119,8 @@ the release has a docs step, that fixes work updates the docs too and you
 name it the docs work (`--docs-work <fix-id>`, the label alone is not
 enough); no separate docs work for the roots of its repository. Then
 `release done`.
+
+Solo flow (`thinFlow: solo`): `$H guide solo`.
 
 ### What thin mode does NOT have
 

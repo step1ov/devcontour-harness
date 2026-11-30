@@ -206,6 +206,9 @@ unpricedCalls, byAttempt[], byAttemptTruncated}` — для деталей ра�
   `settings.harnessMode.mode` принимает `thin`; строки попыток в деталях
   работы (`attempts[].writerSession`) называют сессию writer — `fresh`
   (новая), `resumed` (продолжена), `fallback` (новая вместо утраченной).
+  С 0.1.0-alpha.79 (ревизия прежняя) `settings.harnessMode.flow: solo` —
+  поток solo тонкого режима (`thinFlow: solo`, [thin-mode.md](thin-mode.md));
+  в потоке works поля нет.
 
 ## Гарантии
 

@@ -24,6 +24,8 @@ export const guideTopics = [
   'relay',
   // Тонкий режим (alpha.73): весь поток ведущего одним разделом.
   'thin',
+  // Поток solo тонкого режима (alpha.79, `thinFlow: solo`).
+  'solo',
 ] as const;
 export type GuideTopic = (typeof guideTopics)[number];
 
