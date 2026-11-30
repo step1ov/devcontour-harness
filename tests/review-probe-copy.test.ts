@@ -490,9 +490,10 @@ test('ревью A1 L4: брошенные копии старше предел�
 
 // P14a-8 (alpha.79): проба reviewer пересобирает выходы сборки и генерации
 // (`dist/assets`, `src/generated/prisma`), а ссылка на кандидата под
-// песочницей давала EPERM. В копии они — свои пустые каталоги; пакеты
-// `node_modules` с тем же именем не трогаются.
-test('P14a-8: каталоги сборки (dist, .next, build) и generatedPaths в копии — свои пустые, записываемые, кандидат цел', async () => {
+// песочницей давала EPERM. В копии они — свои записываемые копии (клон, где
+// ФС умеет) в пределе копии рабочих каталогов; сверх предела — пустые, с
+// причиной в `dropped`. Пакеты `node_modules` с тем же именем не трогаются.
+test('P14a-8: каталоги сборки (dist, .next, build) и generatedPaths в копии — свои записываемые копии, кандидат цел', async () => {
   const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
   write(ctx.repo.dir, {
     '.gitignore': 'node_modules/\ndist/\n.next/\nbuild/\n**/src/generated/\n',
@@ -502,7 +503,6 @@ test('P14a-8: каталоги сборки (dist, .next, build) и generatedPat
     'apps/backend/src/generated/prisma/index.js': 'client\n',
     'apps/backend/src/generated/other/keep.js': 'keep\n',
     'node_modules/build/index.js': 'module.exports = "pkg";\n',
-    // Отслеживаемые исходники рядом с выходами (как в монорепозитории).
     'apps/admin/src/main.ts': 'export {};\n',
     'apps/site/src/page.ts': 'export {};\n',
     'apps/backend/src/app.ts': 'export {};\n',
@@ -522,36 +522,47 @@ test('P14a-8: каталоги сборки (dist, .next, build) и generatedPat
     ),
   );
   try {
-    for (const d of [
-      'apps/admin/dist',
-      'apps/site/.next',
-      'build',
-      'apps/backend/src/generated/prisma',
-    ]) {
+    for (const [d, file] of [
+      ['apps/admin/dist', 'assets/app.js'],
+      ['apps/site/.next', 'BUILD_ID'],
+      ['build', 'out.txt'],
+      ['apps/backend/src/generated/prisma', 'index.js'],
+    ] as const) {
       const st = lstatSync(join(copy.cwd, d));
       assert.ok(st.isDirectory() && !st.isSymbolicLink(), `${d} — свой каталог`);
-      assert.deepEqual(
-        readdirSync(join(copy.cwd, d)),
-        [],
-        `${d} пуст: ${JSON.stringify(copy.links)}`,
-      );
+      assert.ok(!lstatSync(join(copy.cwd, d, file)).isSymbolicLink(), `${d}/${file} — копия`);
+      assert.ok(existsSync(join(copy.cwd, d, file)), `${d}/${file} перенесён`);
+      // Проба пересобирает: удаляет и пишет — в копии, не в кандидате.
+      rmSync(join(copy.cwd, d, file));
       writeFileSync(join(copy.cwd, d, 'probe.txt'), 'written by probe\n');
     }
-    // Соседний негенерируемый каталог — по-прежнему ссылка на кандидата.
     assert.ok(lstatSync(join(copy.cwd, 'apps/backend/src/generated/other')).isSymbolicLink());
-    // Пакет `node_modules/build` — ссылка, а не пустой каталог.
     assert.ok(lstatSync(join(copy.cwd, 'node_modules/build')).isSymbolicLink());
-    assert.ok(existsSync(join(copy.cwd, 'node_modules/build/index.js')));
     assert.equal(
       ctx.repo.git('-C', copy.cwd, 'status', '--porcelain', '--untracked-files=all'),
       '',
     );
-    // Кандидат не тронут.
     assert.ok(existsSync(join(ctx.repo.dir, 'apps/admin/dist/assets/app.js')));
     assert.ok(existsSync(join(ctx.repo.dir, 'apps/backend/src/generated/prisma/index.js')));
     assert.equal(existsSync(join(ctx.repo.dir, 'apps/admin/dist/probe.txt')), false);
-    assert.ok((copy.dropped?.count ?? 0) >= 4, 'опустошённые каталоги названы');
+    assert.equal(copy.dropped, undefined, 'в пределе — ничего не опустошено');
   } finally {
     await copy.dispose();
+  }
+  // Сверх предела копии (2000 файлов) — пустой каталог, причина `budget`.
+  const many: Record<string, string> = {};
+  for (let i = 0; i < 2001; i++) many[`dist/chunk-${i}.js`] = 'x';
+  write(ctx.repo.dir, many);
+  const big = made(await ctx.runner.probeCopy(ctx.repo.dir, sha, dir));
+  try {
+    assert.deepEqual(readdirSync(join(big.cwd, 'dist')), []);
+    assert.ok(
+      (big.dropped as { entries?: { path: string; reason: string }[] } | undefined)?.entries?.some(
+        (e) => e.path === 'dist' && e.reason === 'budget',
+      ),
+      JSON.stringify(big.dropped),
+    );
+  } finally {
+    await big.dispose();
   }
 });
