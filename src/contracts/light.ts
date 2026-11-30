@@ -24,6 +24,19 @@ export const harnessModeSchema = z.enum(['light', 'strict', 'thin']);
 export type HarnessMode = z.infer<typeof harnessModeSchema>;
 export const DEFAULT_HARNESS_MODE: HarnessMode = 'light';
 
+/**
+ * Поток тонкого режима (0.1.0-alpha.79, `thinFlow`): `works` — по умолчанию
+ * (нет поля): 3–5 работ, каждая сдача — свои gates, одно независимое ревью,
+ * регрессионные gates и CAS. `solo` — одна работа на репозиторий за выпуск:
+ * сдача — свои быстрые gates, проверки потребителей и требования, затем CAS
+ * без ревью сдачи; дерево и сессия исполнителя репозитория живут весь выпуск
+ * (работа исправлений по ревью выпуска продолжает ту же сессию); полный
+ * прогон gates и независимое ревью — один раз, у выпуска. Только при
+ * `harnessMode: thin`. Как и `harnessMode`, не входит в `executionDigest`.
+ */
+export const thinFlowSchema = z.enum(['works', 'solo']);
+export type ThinFlow = z.infer<typeof thinFlowSchema>;
+
 /** Путь границы записи: абсолютный или от домашнего каталога (`~/…`). */
 export const guardPathSchema = z
   .string()

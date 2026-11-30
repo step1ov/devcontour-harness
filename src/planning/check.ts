@@ -4,6 +4,7 @@ import {
   digestOf,
   harnessModeOf,
   idSchema,
+  soloFlowOn,
   relativePathSchema,
   workGraphDigest,
   type CodedIssue,
@@ -83,6 +84,7 @@ export function planRequestOf(
     facts,
     hostInstructions: standaloneInstructions({ requirements }),
     ...(harnessModeOf(input.policy) === 'thin' ? { thin: true } : {}),
+    ...(soloFlowOn(input.policy) ? { solo: true } : {}),
   });
   return {
     prompt: request.prompt,
@@ -190,6 +192,25 @@ export function planCheck(
 }
 
 /**
+ * Совет потока solo (alpha.79, `THIN_SOLO_PLAN_SIZE`): у репозитория больше
+ * одной работы — работы одного репозитория делят одну сессию исполнителя и
+ * одно дерево, и вторая ждёт приёмки первой.
+ */
+function soloAdvice(orders: readonly Pick<WorkOrder, 'id' | 'repositoryId'>[]): string[] {
+  const byRepo = new Map<string, string[]>();
+  for (const o of orders) byRepo.set(o.repositoryId, [...(byRepo.get(o.repositoryId) ?? []), o.id]);
+  return [...byRepo]
+    .filter(([, ids]) => ids.length > 1)
+    .slice(0, 10)
+    .map(([repo, ids]) =>
+      `THIN_SOLO_PLAN_SIZE: у репозитория ${repo} работ ${ids.length} (${ids.join(', ')}) — в потоке solo одна работа на репозиторий: весь выпуск в нём одной работой, одной сессией исполнителя; объедините их (работы одного репозитория идут по очереди в одном дереве)`.slice(
+        0,
+        1000,
+      ),
+    );
+}
+
+/**
  * Советы тонкого режима (не отказ): работ на фичу 3–5 (`THIN_TASK_SIZE_SECTION`);
  * цепочка из 3+ работ, где у какой-то связи dependsOn нет ни общей области
  * записи, ни общего контракта (`THIN_CHAIN`: параллельно не идёт ничего —
@@ -202,6 +223,9 @@ export function thinAdvice(
     Partial<Pick<WorkOrder, 'contracts'>>)[],
 ): string[] {
   if (harnessModeOf(policy) !== 'thin') return [];
+  // Поток solo (alpha.79): одна работа на репозиторий; советы о 3–5 работах,
+  // цепочке и пересечении областей параллельных работ к нему не относятся.
+  if (soloFlowOn(policy)) return soloAdvice(orders);
   const out: string[] = [];
   const works = orders.length;
   if (works < THIN_TASKS.min)

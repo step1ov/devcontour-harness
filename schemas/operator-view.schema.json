@@ -545,6 +545,10 @@
             },
             "writeGuard": {
               "type": "boolean"
+            },
+            "flow": {
+              "type": "string",
+              "const": "solo"
             }
           },
           "required": [
