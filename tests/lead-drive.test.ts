@@ -295,6 +295,25 @@ test('lead drive: каталога состояния ещё нет — веду
   assert.match((await sessionRecord(agentDir, 1)).stdin, /каталог состояния ещё не создан/);
 });
 
+test('ревью alpha.79 N1: каталог состояния появился после старта драйвера — метка lead-drive-active ставится в цикле', async () => {
+  const dir = join(mkdtempSync(join(tmpdir(), 'harness-drive-latestate-')), 'state');
+  const { dir: agentDir, promise } = driveOf(
+    { dir, engine: { policy: policyOf() } },
+    { mode: 'wait-go' },
+    { idleSessions: 2 },
+  );
+  await sessionRecord(agentDir, 1);
+  assert.equal(existsSync(dir), false, 'при старте каталога не было');
+  // «Ведущий» создаёт каталог состояния во время своей сессии.
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(agentDir, 'session-1.go'), '');
+  await promise;
+  // Метка снимается на выходе (файл), каталог меток остаётся — знак, что она стояла.
+  assert.ok(existsSync(join(dir, 'lead-drive-active')), 'метка поставлена в цикле');
+  const { leadDriveActive } = await import('../src/control/detach.ts');
+  assert.equal(leadDriveActive(dir), false, 'и снята на выходе');
+});
+
 test('lead drive: новое состояние (пауза первого запуска без причины) — сессия ведущего, не выход owner; пауза оператора — выход owner (20)', async () => {
   const fresh = engineOf();
   assert.equal(
@@ -439,6 +458,73 @@ test('P14a-2: метка идущего lead drive — по ней текст п
   assert.equal(leadDriveActive(dir), true);
   unmark();
   assert.equal(leadDriveActive(dir), false);
+});
+
+test('ревью alpha.79 N4: недействующую метку не удалось убрать — живая метка всё равно видна', async (t) => {
+  if (process.getuid?.() === 0) return t.skip('root удаляет и в каталоге без записи');
+  const { leadDriveActive, markLeadDrive } = await import('../src/control/detach.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'harness-drive-stale-'));
+  const unmark = markLeadDrive(dir);
+  const markers = join(dir, 'lead-drive-active');
+  writeFileSync(join(markers, '1-stale.json'), 'не JSON');
+  chmodSync(markers, 0o555);
+  try {
+    assert.equal(leadDriveActive(dir), true);
+    assert.ok(existsSync(join(markers, '1-stale.json')), 'удаление и правда не удалось');
+  } finally {
+    chmodSync(markers, 0o755);
+  }
+  unmark();
+});
+
+test('ревью alpha.80 L3: каталог состояния пересоздан во время сессии — метка ставится заново', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'harness-drive-recreate-'));
+  const dir = join(root, 'state');
+  mkdirSync(dir);
+  const { dir: agentDir, promise } = driveOf(
+    { dir, engine: { policy: policyOf() } },
+    { mode: 'wait-go' },
+    { idleSessions: 2 },
+  );
+  await sessionRecord(agentDir, 1);
+  assert.ok(existsSync(join(dir, 'lead-drive-active')), 'метка при старте');
+  assert.ok(dir.startsWith(root + '/') && root.startsWith(tmpdir()), 'удаляем только свой каталог');
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir);
+  writeFileSync(join(agentDir, 'session-1.go'), '');
+  await promise;
+  assert.ok(existsSync(join(dir, 'lead-drive-active')), 'метка поставлена заново');
+});
+
+test('ревью alpha.80 L4: снятие метки, которую не удаётся удалить, не бросает', async (t) => {
+  if (process.getuid?.() === 0) return t.skip('root удаляет и в каталоге без записи');
+  const { markLeadDrive } = await import('../src/control/detach.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'harness-drive-unmark-'));
+  const unmark = markLeadDrive(dir);
+  const markers = join(dir, 'lead-drive-active');
+  chmodSync(markers, 0o555);
+  try {
+    assert.doesNotThrow(unmark);
+  } finally {
+    chmodSync(markers, 0o755);
+  }
+});
+
+test('ревью alpha.80 L3: команда из сессии ведущего (HARNESS_LEAD_DRIVE=1) видит идущий драйвер без метки', async () => {
+  const { Harness } = await import('../src/control/harness.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'harness-drive-env-'));
+  const self = { options: { stateDir: dir } } as never;
+  const leadDriveActive = () => Harness.prototype.leadDriveActive.call(self);
+  const prior = process.env.HARNESS_LEAD_DRIVE;
+  try {
+    delete process.env.HARNESS_LEAD_DRIVE;
+    assert.equal(leadDriveActive(), false);
+    process.env.HARNESS_LEAD_DRIVE = '1';
+    assert.equal(leadDriveActive(), true);
+  } finally {
+    if (prior === undefined) delete process.env.HARNESS_LEAD_DRIVE;
+    else process.env.HARNESS_LEAD_DRIVE = prior;
+  }
 });
 
 const ownerPolicy = () =>

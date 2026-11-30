@@ -12,15 +12,20 @@ The default flow (`works`, no field) is unchanged.
   a repository as one coherent work; `plan-check` advises
   `THIN_SOLO_PLAN_SIZE` when a repository has more than one work.
 - **Product questions first.** When the outline or the setup raised product
-  questions for the owner, wait for the answers before you register the
-  work if they can change it (the driver wakes you on answers). An answer
-  that arrives later reaches the same session as an order diff.
+  questions that can change a work, record each in the task source (it holds
+  only the works it names, `guide recovery`), dispatch the rest, then
+  `lead end --waiting owner`; the answer arrives as `goals-changed`, and you
+  register the work after it. An answer that arrives later reaches the same
+  session as an order diff.
 - **Fast gates on the order:** types, lint, build, unit and the work's own
   fast acceptance file. No `regressionGates` (validate refuses them). The
   writer is told it owns the release, has real services and must run the
   heavy suites its change touches before handing over.
 - **A handover** is the thin handover without the review: own gates on a
-  clean checkout of the merge, consumers, requirements, then the CAS.
+  clean checkout of the merge, consumers, requirements, then the CAS. A gate
+  outside the order whose definition the work changed (its runner config,
+  `--config` file or `package.json` script) runs there too, after the own
+  gates (stage `integration-gate-config-changed:<gate>`).
 - **One thread per repository.** The tree (`worktrees/solo.<repo>`) and the
   sessions stay after acceptance. The next work of that repository in the
   release (your release-fixes work, a rework) switches the tree to its own

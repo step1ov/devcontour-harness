@@ -101,7 +101,8 @@ export function threadLive(view: ExecutionView, repositoryId: string): boolean {
  * остаётся. Нить занята, пока любая попытка другой работы в ней активна
  * или её задание ещё идёт в этом процессе (`activeJob`: отменённая попытка
  * сворачивается, её writer ещё может писать в дерево) — тогда своё дерево,
- * а не сброс нити под живым writer.
+ * а не сброс нити под живым writer. Задание принятой попытки, которое лишь
+ * дописывает итог, нить не держит.
  */
 export function chooseTree(
   kit: Pick<ThinKit, 'checkout' | 'policy' | 'engine' | 'activeJob'>,
@@ -118,16 +119,16 @@ export function chooseTree(
       .filter((a) => a.id !== attempt.id && a.worktree)
       .at(-1);
     if (mine && mine.worktree !== thread.dir) return { tree: own, reset: false };
-    const busy = v
-      .attempts()
-      .some(
-        (a) =>
-          a.id !== attempt.id &&
-          a.workId !== work.id &&
-          a.repositoryId === repositoryId &&
-          a.worktree === thread.dir &&
-          (a.status === 'active' || kit.activeJob(a.id)),
-      );
+    const busy = v.attempts().some(
+      (a) =>
+        a.id !== attempt.id &&
+        a.workId !== work.id &&
+        a.repositoryId === repositoryId &&
+        a.worktree === thread.dir &&
+        // Принятая попытка, чьё задание лишь дописывает итог, нить не держит
+        // (N2): её writer закончил, дерево уже не меняется.
+        (a.status === 'active' || (a.status !== 'succeeded' && kit.activeJob(a.id))),
+    );
     if (busy) return { tree: own, reset: false };
     const record = threadRecord(v, repositoryId);
     if (!record) return { tree: thread, reset: true };

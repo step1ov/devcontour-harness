@@ -110,6 +110,8 @@ test('guide thin (alpha.73): весь поток тонкого режима д�
     /retry --start-over/,
     // Ревью a74 M3: разрушающую миграцию ведущий не решает.
     /migration question, check it is additive or reversible.*is the owner's — do not answer it, pass it on/s,
+    // alpha.80: вопросы о продукте до выдачи и в потоке works.
+    /Product questions first.*record each in the task source.*dispatch the rest, then `lead end --waiting owner`.*`goals-changed`/s,
   ])
     assert.match(s.text, rule);
   assert.match(

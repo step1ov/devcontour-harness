@@ -96,6 +96,24 @@ test('M1: нить отменённого владельца занята, по�
   assert.equal(taken.reset, true, 'отменённый владелец — нить заново');
 });
 
+test('ревью alpha.79 N2: задание принятой попытки, которое лишь дописывает итог, нить не держит', () => {
+  const owner = attempt('a1', 'W1', 'succeeded', '2026-11-30T10:00:00.000Z');
+  const record = { workId: 'W1', attemptId: 'a1', at: owner.startedAt, since: owner.startedAt };
+  const kit = stubKit({
+    attempts: [owner],
+    works: { W1: 'done', W2: 'ready' },
+    record,
+    jobs: ['a1'],
+  });
+  const taken = chooseTree(
+    kit,
+    { id: 'b1', workId: 'W2', repositoryId: 'app' } as AttemptState,
+    work('W2'),
+  );
+  assert.equal(taken.tree.thread, true, 'следующая работа берёт нить, а не своё дерево навсегда');
+  assert.equal(taken.reset, false);
+});
+
 test('L1: владелец нити — попытка, взявшая её последней, а не начатая последней', () => {
   // b1 начата раньше, но взяла нить позже a1 (ждала замок выбора дерева).
   const b1 = attempt('b1', 'W2', 'succeeded', '2026-11-30T10:00:00.000Z');
@@ -287,4 +305,63 @@ test('L2: своё дерево работы, оставшееся от упав
   assert.equal(basename(a!.worktree!), 'solo.app');
   assert.equal(existsSync(own), false, 'оставшееся дерево убрано');
   assert.ok(readFileSync(join(a!.worktree!, 'src/greet.js'), 'utf8').includes('Hello'));
+});
+
+test('ревью alpha.79 L4: переключение нити посреди слияния — разрешённые правки конфликта сохранены коммитом слияния в прежней ветке, а не выброшены merge --abort', async () => {
+  const { repo, write } = await import('./git-fixture.ts');
+  const { ensureThreadTree, workBranch } = await import('../src/thin/tree.ts');
+  const r = repo({ 'a.txt': 'base\n' });
+  const base = r.head();
+  const dir = join(dirname(r.dir), basename(r.dir) + '-thread');
+  r.git('worktree', 'add', '-q', '-b', workBranch('W1'), dir, base);
+  const inTree = (...args: string[]) => r.git('-C', dir, ...args);
+  write(dir, { 'a.txt': 'mine\n' });
+  inTree('commit', '-q', '-am', 'mine');
+  write(r.dir, { 'a.txt': 'target\n' });
+  r.git('commit', '-q', '-am', 'target');
+  const target = r.head();
+  assert.throws(() => inTree('merge', '-q', '--no-edit', target), 'конфликт');
+  // Исполнитель разрешил конфликт правкой файла; слияние завершает harness.
+  write(dir, { 'a.txt': 'resolved\n' });
+  const switched = await ensureThreadTree(r.dir, dir, 'W2', target);
+  assert.equal(switched.switched, workBranch('W1'));
+  assert.equal(inTree('symbolic-ref', '--short', 'HEAD'), workBranch('W2'));
+  const tip = workBranch('W1');
+  assert.equal(r.git('show', `${tip}:a.txt`), 'resolved', 'разрешение сохранено');
+  assert.equal(
+    r.git('rev-list', '--parents', '-n', '1', tip).split(' ').length,
+    3,
+    'коммит слияния',
+  );
+  assert.equal(readFileSync(join(dir, 'a.txt'), 'utf8'), 'target\n', 'новая ветка — от цели');
+  r.git('worktree', 'remove', '--force', dir);
+  assert.equal(existsSync(dir), false);
+});
+
+test('ревью alpha.80 M1: переключение нити посреди неразрешённого слияния (маркеры) — merge --abort, маркеры не коммитятся', async () => {
+  const { repo, write } = await import('./git-fixture.ts');
+  const { ensureThreadTree, hasConflictMarkers, workBranch } = await import('../src/thin/tree.ts');
+  assert.equal(hasConflictMarkers('a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> t\n'), true);
+  assert.equal(
+    hasConflictMarkers('Title\n=======\n'),
+    false,
+    'подчёркивание заголовка — не маркер',
+  );
+  assert.equal(hasConflictMarkers('<<<<<<<< eight\n>>>>>>>> eight\n'), false);
+  const r = repo({ 'a.txt': 'base\n' });
+  const base = r.head();
+  const dir = join(dirname(r.dir), basename(r.dir) + '-thread');
+  r.git('worktree', 'add', '-q', '-b', workBranch('W1'), dir, base);
+  const inTree = (...args: string[]) => r.git('-C', dir, ...args);
+  write(dir, { 'a.txt': 'mine\n' });
+  inTree('commit', '-q', '-am', 'mine');
+  const mine = inTree('rev-parse', 'HEAD');
+  write(r.dir, { 'a.txt': 'target\n' });
+  r.git('commit', '-q', '-am', 'target');
+  const target = r.head();
+  assert.throws(() => inTree('merge', '-q', '--no-edit', target), 'конфликт');
+  await ensureThreadTree(r.dir, dir, 'W2', target);
+  assert.equal(inTree('symbolic-ref', '--short', 'HEAD'), workBranch('W2'));
+  assert.equal(r.git('rev-parse', workBranch('W1')), mine, 'маркеры не закоммичены');
+  r.git('worktree', 'remove', '--force', dir);
 });

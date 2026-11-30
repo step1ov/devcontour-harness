@@ -5,8 +5,8 @@
 // неотслеживаемые и игнорируемые файлы исполнителя в проверку не попадают.
 
 import { existsSync, realpathSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { mkdir, readFile, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { TaskFailure } from '../contracts/index.ts';
 import { git } from '../environment/process.ts';
 import {
@@ -14,6 +14,53 @@ import {
   NO_GATE_OUTPUTS,
   type GateOutputs,
 } from '../verification/gate-outputs.ts';
+
+/** Строки маркеров конфликта git: `<<<<<<< …`, `=======`, `>>>>>>> …`. */
+const OPEN = /^<{7}(?: |$)/;
+const CLOSE = /^>{7}(?: |$)/;
+
+/** Есть ли в тексте пара маркеров конфликта: строка `<<<<<<<`, затем `>>>>>>>`. */
+export function hasConflictMarkers(text: string): boolean {
+  let open = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (OPEN.test(line)) open = true;
+    else if (open && CLOSE.test(line)) return true;
+  }
+  return false;
+}
+
+/**
+ * Файлы, в которые правка `from..to` добавила маркеры конфликта (строки
+ * `<<<<<<<` и затем `>>>>>>>` среди добавленных): неразрешённое слияние в
+ * кандидате (ревью alpha.80 M1). Маркеры, бывшие в файле на базе, не в счёт.
+ */
+export async function conflictMarkerFiles(
+  dir: string,
+  from: string,
+  to: string,
+): Promise<string[]> {
+  const diff = await git(dir, 'diff', '--no-renames', '--no-color', '-U0', from, to).catch(
+    () => '',
+  );
+  const added = new Map<string, string[]>();
+  let file: string | undefined;
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('+++ ')) file = line.startsWith('+++ b/') ? line.slice(6) : undefined;
+    else if (file && line.startsWith('+')) {
+      const lines = added.get(file) ?? [];
+      lines.push(line.slice(1));
+      added.set(file, lines);
+    }
+  }
+  return [...added].filter(([, lines]) => hasConflictMarkers(lines.join('\n'))).map(([f]) => f);
+}
+
+/** Идёт ли в дереве слияние (MERGE_HEAD). */
+const inMerge = (dir: string) =>
+  git(dir, 'rev-parse', '-q', '--verify', 'MERGE_HEAD').then(
+    () => true,
+    () => false,
+  );
 
 /** Ветка дерева работы. */
 export const workBranch = (workId: string) => `harness/work-${workId}`;
@@ -69,7 +116,33 @@ export async function ensureThreadTree(
     .then(() => true)
     .catch(() => false);
   // Слияние прерванной сдачи (MERGE_HEAD) не переносится на другую ветку.
-  await git(dir, 'merge', '--abort').catch(() => undefined);
+  // Его правки (исполнитель разрешал конфликт, а завершает слияние harness)
+  // — коммитом слияния в прежнюю ветку, как `commitWork`, а не
+  // `merge --abort`, который выбросил бы их (ревью alpha.79 L4). Такая ветка
+  // в цель не вошла и ниже не удаляется. Коммит не вышел — прерывание.
+  if (current && (await inMerge(dir))) {
+    // Неразрешённый конфликт (маркеры в неслитых файлах) не коммитится:
+    // прерывание, как прежде (ревью alpha.80 M1).
+    const unmerged = (await git(dir, 'diff', '--name-only', '--diff-filter=U').catch(() => ''))
+      .split('\n')
+      .filter(Boolean);
+    const marked = (
+      await Promise.all(
+        unmerged.map((f) => readFile(join(dir, f), 'utf8').then(hasConflictMarkers, () => false)),
+      )
+    ).some(Boolean);
+    const done =
+      !marked &&
+      (await git(dir, 'add', '-u')
+        .then(() =>
+          git(dir, ...HARNESS_GIT, 'commit', '-q', '--no-gpg-sign', '--no-verify', '--no-edit'),
+        )
+        .then(
+          () => true,
+          () => false,
+        ));
+    if (!done) await git(dir, 'merge', '--abort').catch(() => undefined);
+  } else await git(dir, 'merge', '--abort').catch(() => undefined);
   // `checkout -f` выбросил бы отслеживаемые правки: после приёмки их нет, но
   // если есть (сбой между сдачами) — коммитом в прежнюю ветку; такая ветка
   // в цель не вошла и ниже не удаляется.

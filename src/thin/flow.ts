@@ -68,9 +68,11 @@ import {
   recordOrder,
   sessionHome,
 } from './session.ts';
+import { configChangedGates, configGateStage } from './config-gates.ts';
 import { chooseTree, threadTree, withTreeLock, workTree, type ThinTree } from './thread.ts';
 import {
   commitWork,
+  conflictMarkerFiles,
   ensureThreadTree,
   ensureWorkTree,
   integrationTree,
@@ -415,6 +417,14 @@ async function candidateOf(
       'empty-result',
       'Изменений нет: сдача отчиталась о выполнении без правок в дереве работы',
     );
+  // Маркеры конфликта в правке (ревью alpha.80 M1): неразрешённое слияние —
+  // обратно исполнителю с файлами, без gates.
+  const marked = await conflictMarkerFiles(tree, from, sha);
+  if (marked.length)
+    throw new TaskFailure(
+      'unfinished',
+      `Маркеры конфликта в правке: ${marked.slice(0, 20).join(', ')} — разрешите конфликт (уберите строки <<<<<<< / ======= / >>>>>>>) и сдайте снова`,
+    );
   await kit.implemented({ attempt, output: data, sha });
   return sha;
 }
@@ -509,6 +519,36 @@ async function verify(
         { execution, signal, artifacts },
         run,
       );
+      // Поток solo (alpha.80): gates вне поручения, чью конфигурацию задевает
+      // правка работы, — после своих, в порядке профиля; провал — обычный
+      // провал gate с хвостом исполнителю.
+      if (soloFlowOn(kit.policy)) {
+        // Исключаются исполненные gates (`applicable`), а не все gates
+        // поручения: свой gate, пропущенный как неприменимый, чью
+        // конфигурацию правка задела, исполняется (ревью alpha.80 L6).
+        const extra = await configChangedGates(
+          repo.gates,
+          applicable.map((g) => g.id),
+          (await git(cwd, 'diff', '--no-renames', '--name-only', from, candidate))
+            .split('\n')
+            .filter(Boolean),
+          { cwd, from, to: candidate },
+        );
+        if (extra.length) {
+          const dir = join(artifacts, 'integration');
+          await mkdir(dir, { recursive: true });
+          await writeFile(
+            join(dir, 'config-gates.json'),
+            JSON.stringify({ reason: 'gate config changed', gates: extra }, null, 2),
+          );
+          for (const g of extra) {
+            const gate = repo.gates.find((x) => x.id === g.gate)!;
+            // Срок фазы — на каждый gate, как у своих (ревью alpha.80 L4).
+            h.rearm();
+            await kit.timed(at, configGateStage(gate.id), () => run(gate));
+          }
+        }
+      }
       await kit.consumers(at, cwd, sha, artifacts, signal);
       kit.requirements(at, work, repoPath, cwd, sha, 'integration');
       h.rearm();

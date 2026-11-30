@@ -6,13 +6,12 @@ Thin mode (`harnessMode: thin`, alpha.73) uses the light environment (the
 writer and gates run on the host with Docker, network, browser and ports,
 with a write guard). The flow is thinner than light. The writer is treated
 as honest but fallible. Quality comes from a clean-checkout check of the
-order's gates and one independent review against the brief. The harness does
-not try to prove that the writer could not cheat.
+order's gates and one independent review against the brief.
 
 - One **work tree** per work (`worktrees/work-<id>`, branch
   `harness/work-<id>`) and one **writer session** per work. A rejected
-  handover goes back into the same session (`codex exec resume` /
-  `claude --resume`) with the reason, gate tails and open finding ids.
+  handover goes back into the same session with the reason, gate tails and
+  open finding ids.
   A rejection only for files outside the write scope names the paths to drop
   and says the gates need not be rerun.
 - A **handover** is one attempt. The harness commits the work tree, merges
@@ -57,6 +56,11 @@ contract: check that dependency), `THIN_SCOPE_OVERLAP`
 `playwright.config.ts`, but lacks that gate). Give heavy gates timeout
 headroom. Plan review: `guide review`.
 
+**Product questions first.** When open product questions can change a work,
+record each in the task source (it holds only the works it names, `guide
+recovery`), dispatch the rest, then `lead end --waiting owner`; the answer
+arrives as `goals-changed`. No provisional answers.
+
 ### Run and wait
 
 Start the run detached so it outlives your turn:
@@ -75,7 +79,7 @@ loop). Under the lead driver (`HARNESS_LEAD_DRIVE=1`, `$H lead drive`, see
   without `--reset`), the next handover **resumes the same session** with
   your diagnosis, the failure reason and the gate tails. A changed order
   (e.g. with owner answers) also **resumes the same session**, with the
-  order diff. A changed runtime gives a **new session** with a tree summary. `retry --reset` (the way back after the
+  order diff. A changed runtime gives a **new session** with a tree summary. `retry --reset` (after the
   handovers or the neutral limit run out) resets the budget and keeps the
   tree and the branch; the next handover is a new session with the summary.
   Only `retry --start-over` (implies the reset) starts the work over from the
@@ -129,8 +133,6 @@ Solo flow (`thinFlow: solo`): `$H guide solo`.
   applicability (B1; explicit `when` still applies), no infrastructure holds
   of other works (C1), no fresh-tree rule (C3), no "same defect twice" stop.
   The writer's own runs inside its session are not attempts.
-- No drafts and no draft continuation: the work tree itself carries the work
-  between handovers.
 - No second review pass on handovers (`review.passes.code: off`).
 - No adversarial hardening against the writer. Use `harnessMode: strict` for
   untrusted code or production secrets (the owner's decision).
@@ -141,4 +143,3 @@ Solo flow (`thinFlow: solo`): `$H guide solo`.
 `integration`). In `$H view --work <id>` each attempt shows `writerSession`:
 `fresh` (a new session), `resumed` (continued) or `fallback` (a new session
 after context overflow or a lost session, in the same attempt, at most once).
-The operator view names the mode `thin` (revision 11).

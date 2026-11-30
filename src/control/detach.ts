@@ -336,7 +336,12 @@ export function markReleaseReview(
   beat.unref();
   return () => {
     clearInterval(beat);
-    rmSync(file, { force: true });
+    // Снятие метки не бросает (ревью alpha.80 L4): каталог могли убрать.
+    try {
+      rmSync(file, { force: true });
+    } catch {
+      /* уберёт чтение меток */
+    }
   };
 }
 
@@ -349,7 +354,14 @@ export function activeReleaseReviews(
   const dir = reviewMarkers(stateDir, kind);
   if (!existsSync(dir)) return [];
   const found: { pid: number; startedAt: string }[] = [];
-  for (const name of readdirSync(dir)) {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    // Каталог убран между проверкой и чтением — меток нет.
+    return [];
+  }
+  for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const file = join(dir, name);
     let live = false;
@@ -364,7 +376,13 @@ export function activeReleaseReviews(
     } catch {
       live = false;
     }
-    if (!live) rmSync(file, { force: true });
+    // Неудавшееся удаление недействующей метки не отменяет найденные живые (N4).
+    if (!live)
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        /* уберёт следующее чтение */
+      }
   }
   return found;
 }
