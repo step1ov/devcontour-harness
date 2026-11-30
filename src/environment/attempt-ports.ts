@@ -190,10 +190,9 @@ export const attemptSecretNames = (env: NodeJS.ProcessEnv) =>
 export function rejectedAttemptSecrets(output: string, names: readonly string[]): string[] {
   // Имя — [A-Z_][A-Z0-9_]* (`attemptSecretNames`): в регулярном выражении оно буквально.
   return names.filter((n) =>
-    new RegExp(
-      `\\binvalid\\s+[\`'"]?${n}\\b|\\b${n}[\`'"]?\\s*:?\\s+(?:must|should)\\b`,
-      'i',
-    ).test(output),
+    new RegExp(`\\binvalid\\s+[\`'"]?${n}\\b|\\b${n}[\`'"]?\\s*:?\\s+(?:must|should)\\b`, 'i').test(
+      output,
+    ),
   );
 }
 

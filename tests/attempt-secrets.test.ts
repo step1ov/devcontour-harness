@@ -177,7 +177,10 @@ test('P14a-1: отвергнутый тестовый секрет узнаёт�
   );
   assert.deepEqual(rejectedAttemptSecrets('`DB_PASSWORD`: should be set', names), ['DB_PASSWORD']);
   // Имя без отказа, чужая переменная и часть другого имени — не отказ.
-  assert.deepEqual(rejectedAttemptSecrets('using IMGPROXY_KEY from env; 3 tests failed', names), []);
+  assert.deepEqual(
+    rejectedAttemptSecrets('using IMGPROXY_KEY from env; 3 tests failed', names),
+    [],
+  );
   assert.deepEqual(rejectedAttemptSecrets('Invalid OTHER_KEY', names), []);
   assert.deepEqual(rejectedAttemptSecrets('Invalid IMGPROXY_KEY_ID', names), []);
 });

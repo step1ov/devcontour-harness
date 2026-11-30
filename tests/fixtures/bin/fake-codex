@@ -161,6 +161,11 @@ if (step.reconnectPulses) {
   }
   if (runtime === 'codex')
     process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: sessionId }) + '\n');
+  // Обрыв потока начинается строкой переподключения (как у codex в P12-3):
+  // каждое молчание — после неё.
+  process.stdout.write(
+    JSON.stringify({ type: 'error', message: 'Reconnecting... 0/5 (stream disconnected)' }) + '\n',
+  );
   for (let n = 1, end = Date.now() + forMs; Date.now() < end; n++) {
     await new Promise((r) => setTimeout(r, everyMs));
     process.stdout.write(

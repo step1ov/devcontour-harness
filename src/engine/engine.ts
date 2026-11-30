@@ -3454,11 +3454,14 @@ export class Engine {
       // эта ждёт ведущего (повторять её движок не будет).
       // Оборванный ответ провайдера (P13-3) — об одном вызове, не о среде
       // всех работ: выдачу не держит.
+      // Остановленный молчащий вызов writer (`stalled`, P14a-4) — тоже об
+      // одном вызове, а не о среде всех работ.
       if (
         repairPolicy[kind].blocksQueue &&
         !interrupted &&
         !noRetry &&
-        options.cause !== 'provider-incomplete'
+        options.cause !== 'provider-incomplete' &&
+        options.cause !== 'stalled'
       ) {
         const control = tx.control();
         const failures = [...new Set([...(control.pauseFailures ?? []), kind])];

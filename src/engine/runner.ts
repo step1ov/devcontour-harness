@@ -185,6 +185,8 @@ import {
   writerStallEpisodesOf,
   isWriterCall,
   writerStallMessage,
+  writerIdleHang,
+  writerIdleMessage,
   livenessPayload,
   type ChangeOutcome,
   type LivenessChange,
@@ -715,6 +717,7 @@ export class Runner {
     // Эпизод с живой командой инструмента у агента (ожидание e2e в Docker)
     // не считается (ревью alpha.77 M1); `writerStallEpisodes: 0` — выкл.
     let writerEpisodes = 0;
+    let idle = false;
     const writerLimit = writerStallEpisodesOf(sweep);
     if (
       stalled &&
@@ -728,7 +731,11 @@ export class Runner {
       if (job.writerStalls?.call !== change.command)
         job.writerStalls = { call: change.command, episodes: new Set() };
       job.writerStalls.episodes.add(change.episode);
-      if (job.writerStalls.episodes.size >= writerLimit)
+      // Молчание без stdout, без команды инструмента и почти без процессора
+      // (P14a-4, alpha.79) — остановка на первом эпизоде, а не через
+      // `writerStallEpisodes`: в пилоте 14a это стоило 20 минут.
+      idle = writerIdleHang(change);
+      if (job.writerStalls.episodes.size >= writerLimit || idle)
         writerEpisodes = job.writerStalls.episodes.size;
     }
     const action: 'stop' | 'report' = writerEpisodes ? 'stop' : sweep.action;
@@ -772,11 +779,14 @@ export class Runner {
     const stop = () => {
       if (stalled && action === 'stop')
         job.controller.abort(
-          new StalledError(
-            writerEpisodes
-              ? writerStallMessage(change, sweep, writerEpisodes, artifact)
-              : stallMessage(change, sweep, artifact),
-          ),
+          writerEpisodes
+            ? new StalledError(
+                idle
+                  ? writerIdleMessage(change, sweep, artifact)
+                  : writerStallMessage(change, sweep, writerEpisodes, artifact),
+                true,
+              )
+            : new StalledError(stallMessage(change, sweep, artifact)),
         );
     };
     try {
@@ -2803,6 +2813,11 @@ export class Runner {
         (controller.signal.reason as Error | undefined)?.name === 'StalledError'
           ? (controller.signal.reason as Error).message
           : undefined;
+      // Остановленный вызов writer (P14a-4, alpha.79) — простой провайдера
+      // или среды: отказ окружения с причиной `stalled`, не засчитан; второй
+      // такой же подряд останавливает работу (repairPolicy.environment).
+      const stalledWriter =
+        !!stalled && (controller.signal.reason as StalledError | undefined)?.writer === true;
       const message =
         stalled ??
         (expired && !(origin instanceof TaskFailure)
@@ -2846,11 +2861,13 @@ export class Runner {
           return;
         }
       try {
-        const classified = stalled
-          ? 'stalled'
-          : expired && !(origin instanceof TaskFailure)
-            ? 'timeout'
-            : classifyFailure(error, message);
+        const classified = stalledWriter
+          ? 'environment'
+          : stalled
+            ? 'stalled'
+            : expired && !(origin instanceof TaskFailure)
+              ? 'timeout'
+              : classifyFailure(error, message);
         // Отказ до вызова исполнителя (P8-4, alpha.70): подготовка окружения
         // (lifecycle, docker/compose, установка) упала, кандидата нет, writer
         // не вызывался — это отказ окружения, а не «неизвестно»: попытка не
@@ -2881,7 +2898,9 @@ export class Runner {
         // могут ещё писать в дерево: снимок черновика был бы снимком чужой
         // записи на ходу. Попытка — отказ среды без черновика; следующая
         // начинает с базы в новом дереве.
-        const named = environmentCauseOf(stalled ? undefined : error, message, kind);
+        const named = stalledWriter
+          ? ('stalled' as const)
+          : environmentCauseOf(stalled ? undefined : error, message, kind);
         // Отказ до вызова исполнителя без названной причины — `preflight`.
         const cause = registry
           ? 'dependency-network'
