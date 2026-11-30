@@ -131,8 +131,11 @@ and stderr go straight to `--log` files (`session-N.prompt.md`, `.out`,
 JSON. A session longer than `--session-timeout` is stopped with its whole
 process group (SIGTERM, then SIGKILL after 10 s) and counts as a failed
 session. Unchanged state the lead already got without a decision is waited
-on for `--repeat-wait` (default 10m) before stopping. The driver never
-starts runs itself. Each session gets an executable wrapper of this exact
+on for `--repeat-wait` (default 10m) before stopping. The driver starts a
+run itself in one case only: you changed the policy while a run was working
+(your refused command says «передача очереди записана»): the old run stops
+claiming, finishes its attempts and exits, and the driver restarts your
+last `run --detach` with the new policy, with no session for you. Each session gets an executable wrapper of this exact
 harness CLI in `$H` and on `PATH` (`H`), so `$H …` works in every separate
 shell call; `HARNESS_BIN`, when set, is the path of one executable harness
 file. Owner notices (stderr and `data.notices`): a question the lead may

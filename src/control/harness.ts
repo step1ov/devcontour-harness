@@ -111,6 +111,11 @@ export interface HarnessOptions {
    * объект вызывающего, и право ограничено остальными условиями.
    */
   policySource?: PolicySource;
+  /**
+   * Передача очереди процессу с новой политикой (P14a-2, alpha.79,
+   * `EngineOptions.policyHandover`): CLI включает её.
+   */
+  policyHandover?: boolean;
   /** База блокировок ресурсов; по умолчанию — общая для машины. */
   resourceDatabase?: string;
   /**
@@ -165,6 +170,7 @@ export class Harness {
       host: standaloneHost(this.store, this.policy),
       policy: this.policy,
       ...(source ? { provenance: () => policySourceChanged(source) } : {}),
+      ...(options.policyHandover ? { policyHandover: true } : {}),
       // Обновление пакетов этого каталога состояния (замок, запись «идёт»):
       // записи библиотеки отказывают так же, как команды CLI.
       updateBusy: () => updateInProgress(options.stateDir, options.installPrefix),

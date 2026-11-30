@@ -354,6 +354,70 @@ test('P14a-3: пауза ведущего — не выход owner: пока п
   idle.store.close();
 });
 
+// P14a-2 (alpha.79): прежний controller слил очередь ради новой политики и
+// вышел — драйвер сам запускает run прошлого `run --detach` (тем же вызовом,
+// аргументами и журналом), без сессии ведущего; один раз на запрос передачи.
+test('P14a-2: передача очереди ждёт нового run — драйвер перезапускает прошлый run --detach сам, без сессии ведущего', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [] }));
+  const { Engine: EngineClass } = await import('../src/engine/engine.ts');
+  const { standaloneHost } = await import('../src/engine/standalone.ts');
+  const { SqliteExecutionStore } = await import('../src/storage/sqlite.ts');
+  const next = policyOf(
+    (p: Record<string, unknown>) => (p.budgets = { work: { usd: 100 }, onUnknown: 'stop' }),
+  );
+  const lead = new EngineClass({
+    host: standaloneHost(new SqliteExecutionStore(join(env.dir, 'state.sqlite'), 'test'), next),
+    policy: next,
+    now: () => env.clock.now,
+    policyHandover: true,
+  });
+  assert.throws(() => lead.approve('g', 'agent'), /передача очереди записана/);
+  env.engine.release('c1');
+  // Запись прошлого `run --detach`: вызов — скрипт, который отмечает запуск.
+  const work = mkdtempSync(join(tmpdir(), 'harness-handover-'));
+  const marker = join(work, 'started.json');
+  const script = join(work, 'fake-harness.mjs');
+  writeFileSync(
+    script,
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, JSON.stringify(process.argv.slice(2)));\n`,
+  );
+  writeFileSync(
+    join(env.dir, 'run-detach.json'),
+    JSON.stringify({
+      invocation: [process.execPath, script],
+      args: ['--graph', 'g.json', '--state', env.dir],
+      cwd: work,
+      log: join(work, 'run.log'),
+      pid: 1,
+      at: new Date().toISOString(),
+      confirmed: true,
+    }),
+  );
+  const lines: string[] = [];
+  const { dir, promise } = driveOf(env, {}, { idleSessions: 1, onLog: (l) => lines.push(l) });
+  await promise;
+  assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), [
+    'run',
+    '--graph',
+    'g.json',
+    '--state',
+    env.dir,
+  ]);
+  assert.ok(
+    lines.some((l) => /передача очереди новой политике: .*драйвер запустил run --detach/.test(l)),
+    lines.join('\n'),
+  );
+  // Запуск — один раз на запрос: дальше (run «вышел», передача не применена) — обычная сессия ведущего.
+  assert.equal(
+    lines.filter((l) => /драйвер запустил run --detach/.test(l)).length,
+    1,
+    lines.join('\n'),
+  );
+  assert.ok(sessionFiles(dir).length <= 1);
+  env.store.close();
+});
+
 const ownerPolicy = () =>
   policyOf((p: Record<string, unknown>) => {
     p.inputPolicy = { threshold: 7 };

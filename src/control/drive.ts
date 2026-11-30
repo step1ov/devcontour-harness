@@ -58,6 +58,7 @@ import {
   inputPolicyOf,
   leadAnswerBasis,
   pausedByLead,
+  POLICY_HANDOVER_OPERATION,
   type ExecutionPolicy,
   type ExecutionView,
   type InputRequest,
@@ -70,7 +71,7 @@ import { providerLimit, providerRefusal } from '../engine/classify.ts';
 import { diagnoseState } from '../explain/diagnose.ts';
 import { SqliteExecutionStore } from '../storage/sqlite.ts';
 import { LEAD_WAITING_OWNER } from './lead.ts';
-import { activeReleaseReview, lastDetachedRun, logTail } from './detach.ts';
+import { activeReleaseReview, detachRun, lastDetachedRun, logTail } from './detach.ts';
 import { pendingKind, releaseReady, waitForEvents, waitStatusLine, type WaitData } from './wait.ts';
 
 /** Исходы драйвера и их коды выхода (коды `wait` 10–16 не пересекаются, кроме aborted). */
@@ -401,6 +402,20 @@ const leadPause = (view: ExecutionView) => {
   return view.attempts().some((a) => a.status === 'active')
     ? ('running' as const)
     : ('drained' as const);
+};
+
+/**
+ * Передача очереди новой политике ждёт нового run (P14a-2, alpha.79):
+ * запрос `policy-handover` записан и не применён, а прежний controller
+ * вышел — ни роли, ни идущих попыток. Ключ — запрос (digest и время).
+ */
+const pendingHandover = (view: ExecutionView) => {
+  const request = view.control().reconfigure;
+  if (request?.operation !== POLICY_HANDOVER_OPERATION || request.appliedAt || request.error)
+    return undefined;
+  if ((view.controller()?.leaseUntil ?? 0) > Date.now()) return undefined;
+  if (view.attempts().some((a) => a.status === 'active')) return undefined;
+  return `${request.digest}|${request.requestedAt}`;
 };
 
 /** Шаг explain, который совершает только человек (бюджет, доступ к провайдеру). */
@@ -811,6 +826,8 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   const noticed = new Set<string>();
   /** Шаги владельца, о которых уже сообщено (работа + действие). */
   const steps = new Set<string>();
+  /** Передачи очереди, для которых драйвер уже перезапускал run (P14a-2). */
+  const handovers = new Set<string>();
   /** Новые вопросы владельца, которые ведущий ещё не получил (будят его один раз). */
   let relay: InputRequest[] = [];
   /** Ведущий сказал «жду владельца» (`lead end --waiting owner`) после последнего решения. */
@@ -1065,6 +1082,37 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
         }
       }
       if (w.kind === 'stopped' && existsSync(stateFile(input.stateDir))) {
+        // Передача очереди новой политике (P14a-2): прежний controller слил
+        // очередь и вышел — драйвер сам запускает run прошлого `run --detach`
+        // (он читает политику с диска и применяет её), без сессии ведущего.
+        // Один раз на запрос: не запустился — будим ведущего, как обычно.
+        const handover = readState(input.stateDir, pendingHandover);
+        if (handover && !handovers.has(handover)) {
+          handovers.add(handover);
+          const previousRun = lastDetachedRun(input.stateDir, 'run');
+          if (previousRun)
+            try {
+              const started = await detachRun({
+                stateDir: input.stateDir,
+                args: previousRun.args,
+                log: previousRun.log,
+                cwd: previousRun.cwd,
+                invocation: previousRun.invocation,
+              });
+              log(
+                `передача очереди новой политике: прежний run вышел, драйвер запустил run --detach (pid ${started.pid}, журнал ${started.log}) — сессии ведущего не нужно`,
+              );
+              continue;
+            } catch (error) {
+              log(
+                `передача очереди: run не запустился — будим ведущего: ${(error as Error)?.message ?? String(error)}`.slice(
+                  0,
+                  1000,
+                ),
+              );
+            }
+          else log('передача очереди: записи прошлого run --detach нет — будим ведущего');
+        }
         // Run не идёт: если идти дальше нечему, кроме решения владельца, — выход.
         const pending = await scanPending(input, w.cursor);
         noticeOwner(pending.owner);

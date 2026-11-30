@@ -5,6 +5,8 @@ import {
   contextDigestMatches,
   STAGE_NAME_LIMIT,
   noRetryEnvironmentCauses,
+  POLICY_HANDOVER_NOTE,
+  POLICY_HANDOVER_OPERATION,
   thinLeadCauses,
   type ThinLeadCause,
   NO_RETRY_GATE_CODES,
@@ -240,11 +242,25 @@ export interface EngineOptions {
    * его pid. Тогда пауза обновления устарела. Без чтения — устаревших пауз нет.
    */
   updaterGone?: () => { pid: number } | undefined;
+  /**
+   * Передача очереди (P14a-2, alpha.79): отказ `APPROVAL_STALE` этому
+   * процессу из-за живого controller с другой политикой записывает запрос
+   * `policy-handover` с политикой процесса. CLI включает это; хост со своим
+   * планировщиком (и своими операциями reconfigure) — нет.
+   */
+  policyHandover?: boolean;
 }
 
 export type Phase = 'running' | 'verifying' | 'reviewing' | 'integrating';
 
 const iso = (ms: number) => new Date(ms).toISOString();
+/** Начало отказа процессу не с применённой политикой (`staleReason`). */
+const STALE_PREFIX = 'Процесс работает не с применённой политикой';
+/** Что будет после записанной передачи очереди (P14a-2): шаг человека или ведущего не нужен. */
+const handoverText = (owner: string) =>
+  `${POLICY_HANDOVER_NOTE}: controller ${owner} больше не выдаёт попыток, доводит идущие и выходит, ` +
+  'затем run с новой политикой применяет её (под lead drive драйвер перезапускает run сам) — ' +
+  'шаг человека или ведущего не нужен, только ожидание; повторите команду после передачи';
 /** Хост ждёт подтверждения перенесённой базы: выдача закрыта при любом `paused`. */
 const awaitsBaseCheck = (control: Pick<ControlState, 'waits'>) =>
   (control.waits ?? []).some((w) => w.kind === 'base-check');
@@ -431,6 +447,7 @@ export function activeOf(v: ExecutionView): AttemptState[] {
 
 /** Операция паузы `harness update` (пакеты harness и панели меняются). */
 export const UPDATE_PAUSE_OPERATION = 'harness-update';
+export { POLICY_HANDOVER_NOTE, POLICY_HANDOVER_OPERATION };
 
 export class Engine {
   readonly host: ExecutionHost;
@@ -449,6 +466,9 @@ export class Engine {
   private ownLeader?: string;
 
   private readonly recordOnLead: boolean;
+  private readonly handover: boolean;
+  /** Когда этот процесс получил роль controller (часы движка). */
+  private acquiredAt?: number;
   private readonly updateBusy: () => string | undefined;
   private readonly updaterGone: () => { pid: number } | undefined;
   constructor(options: EngineOptions) {
@@ -461,6 +481,7 @@ export class Engine {
     this.id = options.id ?? randomUUID;
     this.provenance = options.provenance ?? (() => undefined);
     this.recordOnLead = options.recordPolicyOnLead !== false;
+    this.handover = options.policyHandover === true;
     this.updateBusy = options.updateBusy ?? (() => undefined);
     this.updaterGone = options.updaterGone ?? (() => undefined);
     this.loadedContent = policyDigest(this.policy);
@@ -491,7 +512,28 @@ export class Engine {
   }
 
   private tx<T>(kind: TransactionKind, fn: (tx: ExecutionTransaction) => NotPromise<T>): T {
-    return this.host.store.transact(kind, fn);
+    try {
+      return this.host.store.transact(kind, fn);
+    } catch (error) {
+      // Отказ процессу с новой политикой из-за живого controller прежней
+      // (P14a-2): записать передачу очереди — отдельной транзакцией, после
+      // отката отказавшей.
+      if (
+        this.handover &&
+        error instanceof HarnessError &&
+        error.code === 'APPROVAL_STALE' &&
+        error.message.startsWith(STALE_PREFIX) &&
+        !error.message.includes(POLICY_HANDOVER_NOTE)
+      ) {
+        const owner = this.requestHandover();
+        if (owner)
+          throw new HarnessError(
+            'APPROVAL_STALE',
+            `${error.message.replace(/; перезапустите его$/, '')}; ${handoverText(owner)}`,
+          );
+      }
+      throw error;
+    }
   }
   private repository(id: string) {
     const repo = this.policy.repositories.find((r) => r.id === id);
@@ -1374,6 +1416,7 @@ export class Engine {
       return true;
     });
     if (result) this.ownLeader = owner;
+    if (result && acquired) this.acquiredAt = this.now();
     if (result && acquired) {
       this.tx('scheduler.started', (tx) =>
         tx.emit({ type: 'controller.acquired', payload: { owner } }),
@@ -4947,9 +4990,113 @@ export class Engine {
     const applied = view.control().appliedPolicy;
     if (!applied || applied.digest === this.loadedPolicy) return undefined;
     const refusal = this.mayAdopt(view);
-    return refusal
-      ? `Процесс работает не с применённой политикой (${refusal}); перезапустите его`
-      : undefined;
+    if (!refusal) return undefined;
+    // Передача очереди этой политике уже записана (P14a-2): шага не нужно.
+    const request = this.reconfiguring(view);
+    if (
+      request?.operation === POLICY_HANDOVER_OPERATION &&
+      request.digest === this.loadedPolicy &&
+      !request.error
+    )
+      return `${STALE_PREFIX} (${refusal}); ${handoverText(view.controller()?.owner ?? 'прежней политики')}`;
+    return `${STALE_PREFIX} (${refusal}); перезапустите его`;
+  }
+
+  /**
+   * Записать передачу очереди этой политике (P14a-2, alpha.79): только когда
+   * отказ — из-за живого чужого controller, а политика процесса загружена из
+   * неизменённого источника и в памяти не менялась. Другую идущую операцию
+   * reconfigure и обновление пакетов не перебивает. Возвращает владельца
+   * роли, который передаст очередь; `undefined` — не записано.
+   */
+  private requestHandover(): string | undefined {
+    try {
+      return this.host.store.transact('config.reconfigure-requested', (tx) => {
+        const control = tx.control();
+        if (this.updateBusy() || control.pauseOperation === UPDATE_PAUSE_OPERATION)
+          return undefined;
+        const applied = control.appliedPolicy;
+        if (!applied || applied.digest === this.loadedPolicy) return undefined;
+        const lease = tx.controller();
+        if (!lease || lease.leaseUntil <= this.now() || this.mine(lease, this.ownLeader))
+          return undefined;
+        if (policyDigest(this.policy) !== this.loadedContent || this.provenance()) return undefined;
+        const current = control.reconfigure;
+        if (current && !current.appliedAt && current.operation !== POLICY_HANDOVER_OPERATION)
+          return undefined;
+        if (
+          current?.operation === POLICY_HANDOVER_OPERATION &&
+          !current.appliedAt &&
+          !current.error &&
+          current.digest === this.loadedPolicy
+        )
+          return lease.owner;
+        tx.setControl({
+          ...control,
+          reconfigure: {
+            operation: POLICY_HANDOVER_OPERATION,
+            digest: this.loadedPolicy,
+            requestedAt: iso(this.now()),
+          },
+        });
+        tx.emit({
+          type: 'policy.reconfigure',
+          payload: {
+            operation: POLICY_HANDOVER_OPERATION,
+            digest: this.loadedPolicy,
+            status: 'requested',
+          },
+        });
+        return lease.owner;
+      });
+    } catch {
+      // Запись не удалась — остаётся прежний отказ.
+      return undefined;
+    }
+  }
+
+  /**
+   * Передача очереди, которую этот controller не применит (P14a-2): запрос
+   * записан до того, как процесс получил роль, а политика процесса другая —
+   * оператор или драйвер запустил run с прежней или третьей политикой. Запрос
+   * снимается (событие `policy.reconfigure` с отказом), иначе выдача стояла
+   * бы без конца. Controller, получивший роль до запроса, — прежний: он
+   * сливает очередь и выходит.
+   */
+  private supersedeHandover(owner: string) {
+    const request = this.read((v) => this.reconfiguring(v));
+    if (
+      request?.operation !== POLICY_HANDOVER_OPERATION ||
+      request.digest === this.loadedPolicy ||
+      this.acquiredAt === undefined ||
+      // Запрос не раньше получения роли — этот controller прежний.
+      Date.parse(request.requestedAt) >= this.acquiredAt
+    )
+      return false;
+    return this.tx('config.reconfigured', (tx) => {
+      const control = tx.control();
+      const current = control.reconfigure;
+      if (!this.mine(tx.controller(), owner)) return false;
+      if (
+        current?.operation !== POLICY_HANDOVER_OPERATION ||
+        current.appliedAt ||
+        current.digest !== request.digest
+      )
+        return false;
+      const next = { ...control };
+      delete next.reconfigure;
+      tx.setControl(next);
+      tx.emit({
+        type: 'policy.reconfigure',
+        payload: {
+          operation: POLICY_HANDOVER_OPERATION,
+          digest: current.digest,
+          status: 'failed',
+          error: `Передача очереди снята: controller ${owner} запущен с другой политикой (${this.loadedPolicy.slice(0, 16)})`,
+        },
+      });
+      return true;
+    });
   }
   private policyStale(tx: ExecutionTransaction) {
     try {
@@ -5354,6 +5501,7 @@ export class Engine {
   }
 
   serveReconfigure(by: string) {
+    this.supersedeHandover(by);
     const request = this.read((v) => this.reconfiguring(v));
     if (!request || request.error || request.digest !== this.loadedPolicy)
       return { status: 'none' as const };

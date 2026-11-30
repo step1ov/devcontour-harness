@@ -302,6 +302,8 @@ const open = (state: string, b: Binding, readOnly: boolean | 'state', hooks?: Ru
     readOnly: Boolean(readOnly),
     ...(readOnly === 'state' ? { readOnlyState: true } : {}),
     ...(b.source ? { policySource: b.source } : {}),
+    // Передача очереди новой политике (P14a-2): только процессу с записью.
+    ...(readOnly ? {} : { policyHandover: true }),
     ...(hooks ? { hooks } : {}),
   });
 

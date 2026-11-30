@@ -1158,6 +1158,16 @@ export const pauseReasons = [
 ] as const;
 export type PauseReason = (typeof pauseReasons)[number];
 
+/**
+ * Операция передачи очереди процессу с новой политикой (P14a-2, alpha.79):
+ * её записывает процесс с другой политикой, которому отказал живой
+ * controller прежней. Controller больше не выдаёт попыток, доводит идущие и
+ * выходит; run с новой политикой (под `lead drive` — драйвер сам) применяет её.
+ */
+export const POLICY_HANDOVER_OPERATION = 'policy-handover';
+/** Метка текста отказа и блокировки: передача очереди записана. */
+export const POLICY_HANDOVER_NOTE = 'передача очереди записана';
+
 /** Пауза `operator`, которую поставил ведущий (`pausedBy: lead`). */
 export const pausedByLead = (control: { pauseReason?: PauseReason; pausedBy?: 'lead' }) =>
   control.pauseReason === 'operator' && control.pausedBy === 'lead';
