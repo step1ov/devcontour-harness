@@ -740,7 +740,7 @@ exit 0
           timeoutMs: 30_000,
         },
       ],
-    } as never,
+    },
     dir,
     env,
     execution,
