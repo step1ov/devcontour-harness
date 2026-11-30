@@ -5017,6 +5017,8 @@ export class Engine {
           return undefined;
         const applied = control.appliedPolicy;
         if (!applied || applied.digest === this.loadedPolicy) return undefined;
+        // После запуска процесса применена другая политика: его своя — старее.
+        if ((applied.generation ?? 0) !== this.observedGeneration) return undefined;
         const lease = tx.controller();
         if (!lease || lease.leaseUntil <= this.now() || this.mine(lease, this.ownLeader))
           return undefined;
