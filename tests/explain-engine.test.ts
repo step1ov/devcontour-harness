@@ -289,6 +289,59 @@ for (const mode of ['pause', 'awaiting-user'] as const) {
   });
 }
 
+// P14a-3 (alpha.79): пауза ведущего (`pause --by lead`) — не пауза человека.
+// Разбор свойства у соседа под ней не ждёт «снятия паузы человеком» ни в
+// движке, ни в explain: снимает её ведущий.
+test('P14a-3: пауза ведущего — разбор свойства не ждёт человека: explain не называет человека, задание не пишет «паузы человеком»', async () => {
+  const ctx = hsetup({
+    scenario: {
+      writer: [implement({ 'lib/farewell.js': 'exports.bye = () => "Bye";\n' })],
+      reviewer: approve(),
+    },
+    policy: (p) => {
+      p.maxAttempts = 5;
+      p.repairBudget = 5;
+    },
+    graph: farewell,
+  });
+  const h = ctx.open();
+  try {
+    const key = started(ctx, h);
+    const a = h.engine.claim('controller')!;
+    h.engine.fail(a.id, a.token, 'review p1 A2', { kind: 'review' });
+    h.engine.release('controller');
+    const at = new Date(h.engine.clock()).toISOString();
+    h.store.transact('task.retry', (tx) => {
+      const w = tx.work('add-greeting')!;
+      tx.putWork({
+        ...w,
+        recovery: {
+          id: 'RC-probe',
+          property: 'p1',
+          basis: 'a'.repeat(64),
+          runs: [a.id],
+          openedAt: at,
+          status: 'awaiting-lead',
+          calls: 0,
+          history: [{ at, event: 'opened' }],
+          version: 1,
+        },
+      });
+    });
+    h.engine.pause('operator', 'lead');
+    const greeting = diagnose(ctx, h).find((d) => d.workId === 'add-greeting');
+    assert.notDeepEqual(
+      greeting && { actor: greeting.actor, action: greeting.action },
+      { actor: 'user', action: 'resume-queue' },
+      'разбор под паузой ведущего не ждёт человека',
+    );
+    await h.run({ graph: ctx.graph, author: 'claude' }).catch(() => undefined);
+    assert.doesNotMatch(h.workflows.get(key).error ?? '', /паузы человеком/);
+  } finally {
+    h.close();
+  }
+});
+
 test('H1-03: explain = движок — ожидающая перенастройка не даёт повторить отказ timeout', async () => {
   const ctx = hsetup({ scenario: { writer: implement(), reviewer: approve() } });
   const h = ctx.open();

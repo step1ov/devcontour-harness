@@ -145,7 +145,10 @@ waits, the driver renews an open lead session, as `wait` does. Exit codes
 (`ok: true`, the JSON `outcome` decides): 0 release-done (release done
 recorded, all code accepted), 20 owner (no run going, nothing ready, and
 everything left waits for the owner — or an operator pause, at once: decide
-it, then start the driver again), 21 no-progress (`--idle-sessions`
+it, then start the driver again; your own `pause --by lead` is not an
+operator pause: the driver waits until no attempt runs, then wakes you with
+`stopped` and the step «resume your pause» to apply your change, `resume`
+and start the run), 21 no-progress (`--idle-sessions`
 sessions in a row without a lead decision or over the time limit — passing
 an owner question on does not count — or the same stop again without a
 decision and no change within `--repeat-wait`: check the agent command and

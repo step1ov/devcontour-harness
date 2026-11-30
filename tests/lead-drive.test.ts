@@ -320,6 +320,40 @@ test('lead drive: новое состояние (пауза первого за�
   paused.store.close();
 });
 
+// P14a-3 (alpha.79): пауза ведущего (`pause --by lead`) — не пауза оператора.
+// Прежде драйвер выходил с кодом owner (20) «очередь на паузе оператора», и
+// оператор снимал собственную паузу ведущего руками.
+test('P14a-3: пауза ведущего — не выход owner: пока попытка идёт, ждём; попыток нет — сессия ведущего «снимите свою паузу»', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [], b: [] }));
+  const a = env.engine.claim('c1')!;
+  env.engine.pause('operator', 'lead');
+  const { dir, promise } = driveOf(env, {}, { idleSessions: 1 });
+  await new Promise((r) => setTimeout(r, 800));
+  assert.deepEqual(sessionFiles(dir), [], 'пока попытка идёт, ведущего не будят');
+  accept(env.engine, a.id, a.token);
+  env.engine.release('c1');
+  const first = await sessionRecord(dir, 1);
+  assert.match(first.stdin, /на вашей паузе \(pause --by lead\), идущих попыток больше нет/);
+  assert.match(first.stdin, /Следующий шаг по explain: lead resume-queue/);
+  const data = await promise;
+  assert.notEqual(data.outcome, 'owner', data.message);
+  assert.equal(data.sessions[0]!.kind, 'stopped');
+  env.store.close();
+
+  // Пауза ведущего уже без попыток при первом ожидании — сразу сессия ведущего.
+  const idle = engineOf();
+  ready(idle.engine, graphOf({ a: [] }));
+  idle.engine.release('c1');
+  idle.engine.pause('operator', 'lead');
+  const second = driveOf(idle, {}, { idleSessions: 1 });
+  const record = await sessionRecord(second.dir, 1);
+  assert.match(record.stdin, /на вашей паузе/);
+  const done = await second.promise;
+  assert.notEqual(done.outcome, 'owner', done.message);
+  idle.store.close();
+});
+
 const ownerPolicy = () =>
   policyOf((p: Record<string, unknown>) => {
     p.inputPolicy = { threshold: 7 };
