@@ -274,10 +274,11 @@ test(
     const started = Date.now();
     await runAll(ctx);
     const [first] = ctx.attempts();
-    // С alpha.79 (P14a-4) такое молчание — без stdout, без команды
-    // инструмента и без расхода процессора — останавливается на первом эпизоде.
+    // Порог 1,5 с при обходе раз в секунду: окно замера процессора короче
+    // 90 % молчания — первый эпизод не судится, действует предел эпизодов
+    // (P14a-4). Остановка — отказ окружения, не засчитана.
     assert.equal(first!.failureKind, 'environment', first!.error);
-    assert.match(first!.error!, /codex implement молчал \d+ с .*на первом эпизоде/);
+    assert.match(first!.error!, /codex implement в одном вызове 3 раза молчал/);
     assert.ok(Date.now() - started < 20_000, 'остановлен до конца вызова');
     const log = readFileSync(
       join(dirname(first!.liveness!.artifact!), 'implementation', 'runtime.log'),
@@ -297,10 +298,12 @@ test(
   'P14a-4: молчащий writer без процессора остановлен на первом эпизоде, не засчитан, очередь не на паузе; повтор — та же сессия',
   { timeout: 120_000 },
   async () => {
-    const ctx = thin([{ stderrPulses: { everyMs: 400, forMs: 60_000 } }, rec(implement())], {
+    // Порог 12 с при обходе раз в секунду: окно замера процессора покрывает
+    // больше 90 % молчания, как при умолчаниях (обход 30 с, порог 600 с).
+    const ctx = thin([{ stderrPulses: { everyMs: 3000, forMs: 90_000 } }, rec(implement())], {
       runtime: 'codex',
       policy: (p) => {
-        p.stallSweep = { intervalMs: 1000, quietMs: 1000, stalledMs: 2000, action: 'report' };
+        p.stallSweep = { intervalMs: 1000, quietMs: 2000, stalledMs: 12_000, action: 'report' };
       },
     });
     await runAll(ctx);
