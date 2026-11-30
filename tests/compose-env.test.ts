@@ -728,7 +728,13 @@ exit 0
   const execution = executionEnvironment([], {}, { PATH: process.env.PATH ?? '' });
   await assert.rejects(
     runSteps(
-      [{ id: 'services-down', command: ['sh', '-c', `cat ${join(dir, 'out.json')} || true`] }],
+      [
+        {
+          id: 'services-down',
+          command: ['sh', '-c', `cat ${join(dir, 'out.json')} || true`],
+          timeoutMs: 30_000,
+        },
+      ],
       dir,
       join(dir, 'teardown'),
       execution,
