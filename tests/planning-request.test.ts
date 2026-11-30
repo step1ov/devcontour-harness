@@ -576,11 +576,12 @@ test('alpha.75 R2: plan-check советует THIN_CHAIN для цепочки 
 // THIN_GATE_CONFIG; с gate в `gates` (или без пересечения области) — нет.
 test('P14a-5: plan-check советует THIN_GATE_CONFIG, когда работа пишет конфигурацию gate, которого нет в её gates', async () => {
   const { thinAdvice, gateConfigPaths } = await import('../src/planning/check.ts');
+  type RawGate = { id: string; command: string[]; cwd?: string };
   const raw = JSON.parse(
     JSON.stringify(generatePolicy({ profile: resolveProfile('npm-ci'), writer: 'claude' }).input),
-  );
-  const repo = raw.repositories[0];
-  const unit = repo.gates[0];
+  ) as { repositories: { id: string; gates: RawGate[] }[] };
+  const repo = raw.repositories[0]!;
+  const unit = repo.gates[0]!;
   repo.gates.push(
     {
       ...unit,
@@ -591,7 +592,7 @@ test('P14a-5: plan-check советует THIN_GATE_CONFIG, когда рабо�
     { ...unit, id: 'admin-browser', cwd: 'apps/admin', command: ['npx', 'playwright', 'test'] },
   );
   const thin = executionPolicySchema.parse({ ...raw, harnessMode: 'thin' });
-  const byId = (id: string) => repo.gates.find((g: { id: string }) => g.id === id);
+  const byId = (id: string) => repo.gates.find((g) => g.id === id)!;
   assert.deepEqual(gateConfigPaths(byId('site-browser')), ['test/playwright.config.ts']);
   assert.deepEqual(gateConfigPaths(byId('admin-browser')), [
     'apps/admin/playwright.config.ts',

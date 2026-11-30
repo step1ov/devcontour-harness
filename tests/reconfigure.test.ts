@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-explicit-any -- контекст простого текста блокировки собран частично. */
 import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -497,7 +496,10 @@ test('P14a-2: передача очереди — прежний controller не
   const plain = stale
     .filter((b) => b.code === 'APPROVAL_STALE' || b.code === 'PAUSED')
     .map((b) =>
-      plainBlocker(b, { status: 'ready', control: lead.read((v) => v.control()) } as any),
+      plainBlocker(b, {
+        status: 'ready',
+        control: lead.read((v) => v.control()),
+      } as unknown as Parameters<typeof plainBlocker>[1]),
     );
   assert.ok(plain.length > 0, JSON.stringify(stale));
   for (const p of plain) {

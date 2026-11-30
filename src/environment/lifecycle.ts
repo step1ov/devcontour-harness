@@ -248,7 +248,8 @@ export function envDownRefusal(stdout: string): string | undefined {
       };
       if (e.command !== 'env-down') continue;
       if (e.data?.ok !== false) return undefined;
-      return `env-down: стек ${String(e.data.project ?? '')} не убран (data.ok: false)${typeof e.data.error === 'string' ? ': ' + e.data.error.slice(0, 1000) : ''}`;
+      const project = typeof e.data.project === 'string' ? e.data.project : '';
+      return `env-down: стек ${project} не убран (data.ok: false)${typeof e.data.error === 'string' ? ': ' + e.data.error.slice(0, 1000) : ''}`;
     } catch {
       /* не конверт */
     }

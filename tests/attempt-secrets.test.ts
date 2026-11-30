@@ -219,8 +219,9 @@ process.exit(1);
       .events()
       .filter((e) => e.type === 'attempt.diagnosed')
       .at(-1);
+    const payload = diagnosed?.payload as { cause?: string; counted?: boolean } | undefined;
     assert.deepEqual(
-      { cause: (diagnosed?.payload as any).cause, counted: (diagnosed?.payload as any).counted },
+      { cause: payload?.cause, counted: payload?.counted },
       { cause: 'gate-environment', counted: false },
     );
   },
