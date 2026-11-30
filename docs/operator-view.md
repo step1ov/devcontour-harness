@@ -206,6 +206,8 @@ unpricedCalls, byAttempt[], byAttemptTruncated}` — для деталей ра�
   `settings.harnessMode.mode` принимает `thin`; строки попыток в деталях
   работы (`attempts[].writerSession`) называют сессию writer — `fresh`
   (новая), `resumed` (продолжена), `fallback` (новая вместо утраченной).
+  Поток тонкого режима (`thinFlow`, 0.1.0-alpha.79) вид не называет:
+  поле поток не меняет, его называет doctor ([thin-mode.md](thin-mode.md)).
 
 ## Гарантии
 

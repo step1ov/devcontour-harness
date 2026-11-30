@@ -291,7 +291,9 @@ const harnessProject = (project: string) => /^hx-[a-z0-9_-]+$/.test(project);
  * com.docker.compose.project=<проект>` (мосты браузерных проверок), compose
  * не снимает — они не его сервисы; сеть проекта остаётся, пока они к ней
  * подключены. Убираются контейнеры и сети с меткой проекта — только для
- * проекта `hx-*`. Отказ docker — в `error`, без исключения.
+ * проекта `hx-*`; сеть, которую держат контейнеры без метки, — после снятия
+ * подключённых к ней контейнеров с именем `<проект>-…` (alpha.79). Отказ
+ * docker — в `error`, без исключения.
  */
 export async function removeProjectLeftovers(
   project: string,
@@ -332,7 +334,39 @@ export async function removeProjectLeftovers(
   if (ls.code !== 0) errors.push(ls.stderr.trim());
   const nets = ls.code === 0 ? ids(ls.stdout) : [];
   if (nets.length) {
-    const rm = await run(['network', 'rm', ...nets], 30_000);
+    let rm = await run(['network', 'rm', ...nets], 30_000);
+    // Сеть держат контейнеры без метки проекта (P14a-7, alpha.79): мосты
+    // браузерных проверок, которые помощник продукта запустил `docker run
+    // --network <проект>_default --name <проект>-…` без метки. Убираются
+    // только подключённые к сетям этого проекта и только с именем
+    // `<проект>-…`; затем `network rm` ещё раз.
+    if (rm.code !== 0) {
+      const attached: string[] = [];
+      for (const net of nets) {
+        const ps = await run(
+          ['ps', '-a', '--filter', `network=${net}`, '--format', '{{.ID}}\t{{.Names}}'],
+          15_000,
+        );
+        if (ps.code !== 0) continue;
+        for (const line of ps.stdout.split('\n')) {
+          const [id, names = ''] = line.trim().split('\t');
+          if (
+            id &&
+            /^[0-9a-f]{6,64}$/.test(id) &&
+            names.split(',').some((n) => n.replace(/^\//, '').startsWith(project + '-')) &&
+            !attached.includes(id)
+          )
+            attached.push(id);
+        }
+      }
+      if (attached.length) {
+        const gone = await run(['rm', '-f', '-v', ...attached], 60_000);
+        if (gone.code === 0) {
+          containers += attached.length;
+          rm = await run(['network', 'rm', ...nets], 30_000);
+        } else errors.push(gone.stderr.trim());
+      }
+    }
     if (rm.code === 0) networks = nets.length;
     else errors.push(rm.stderr.trim());
   }

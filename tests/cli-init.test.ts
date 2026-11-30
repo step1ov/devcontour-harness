@@ -271,3 +271,31 @@ test('init --lead/--review/--model через CLI: неверные значен
   const foreign = p.harness('status', '--state', p.scratch, '--lead', 'codex');
   assert.equal(foreign.status, exitCodes.input, '--lead — флаг init');
 });
+
+test('alpha.79: init --harness-mode thin --thin-flow solo пишет thinFlow: solo; без --harness-mode thin — отказ INVALID_INPUT', () => {
+  const p = project();
+  for (const args of [
+    ['--thin-flow', 'solo'],
+    ['--harness-mode', 'light', '--thin-flow', 'solo'],
+    ['--harness-mode', 'thin', '--thin-flow', 'maybe'],
+  ]) {
+    const bad = p.harness('init', '--repository', p.root, '--plan', ...args);
+    assert.equal(bad.status, exitCodes.input, args.join(' ') + bad.stdout);
+    assert.equal(bad.json.error.code, 'INVALID_INPUT');
+    assert.equal(bad.json.error.issues[0].path[0], '--thin-flow');
+  }
+  const init = p.harness(
+    'init',
+    '--repository',
+    p.root,
+    '--harness-mode',
+    'thin',
+    '--thin-flow',
+    'solo',
+  );
+  assert.equal(init.status, exitCodes.ok, init.stderr + init.stdout);
+  const policy = JSON.parse(readFileSync(join(p.root, '.harness/policy.json'), 'utf8'));
+  assert.equal(policy.harnessMode, 'thin');
+  assert.equal(policy.thinFlow, 'solo');
+  assert.deepEqual(policy.review.passes, { code: 'off' });
+});

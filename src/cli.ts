@@ -302,6 +302,8 @@ const open = (state: string, b: Binding, readOnly: boolean | 'state', hooks?: Ru
     readOnly: Boolean(readOnly),
     ...(readOnly === 'state' ? { readOnlyState: true } : {}),
     ...(b.source ? { policySource: b.source } : {}),
+    // Передача очереди новой политике (P14a-2): только процессу с записью.
+    ...(readOnly ? {} : { policyHandover: true }),
     ...(hooks ? { hooks } : {}),
   });
 
@@ -583,6 +585,7 @@ const options = {
   diagnosis: { type: 'string' },
   recovery: { type: 'string' },
   'harness-mode': { type: 'string' },
+  'thin-flow': { type: 'string' },
   'diagnose-after': { type: 'string' },
   'lead-resets': { type: 'string' },
   file: { type: 'string' },
@@ -669,6 +672,7 @@ const flagOwners = {
   diagnosis: ['retry'],
   recovery: ['init'],
   'harness-mode': ['init'],
+  'thin-flow': ['init'],
   'diagnose-after': ['init'],
   'lead-resets': ['init'],
   'accept-limitation': ['review-plan', 'review-contract', 'review-accept'],
@@ -1199,15 +1203,30 @@ async function runUpdate(
 }
 
 /** `init --harness-mode light|strict|thin` (alpha.69, thin — alpha.73): режим новой политики. */
-function harnessModeFlag(value: string | undefined): {
+function harnessModeFlag(
+  value: string | undefined,
+  /** `--thin-flow works|solo` (alpha.79): поток тонкого режима, только с `--harness-mode thin`. */
+  flow?: string,
+): {
   harnessMode?: 'light' | 'strict' | 'thin';
+  thinFlow?: 'works' | 'solo';
 } {
+  if (flow !== undefined && flow !== 'works' && flow !== 'solo')
+    throw new HarnessError('INVALID_INPUT', '--thin-flow: ожидается works или solo', [
+      { path: ['--thin-flow'], message: flow },
+    ]);
+  if (flow !== undefined && value !== 'thin')
+    throw new HarnessError(
+      'INVALID_INPUT',
+      '--thin-flow действует только с --harness-mode thin (thinFlow — поток тонкого режима)',
+      [{ path: ['--thin-flow'], message: flow }],
+    );
   if (value === undefined) return {};
   if (value !== 'light' && value !== 'strict' && value !== 'thin')
     throw new HarnessError('INVALID_INPUT', '--harness-mode: ожидается light, strict или thin', [
       { path: ['--harness-mode'], message: value },
     ]);
-  return { harnessMode: value };
+  return { harnessMode: value, ...(flow ? { thinFlow: flow } : {}) };
 }
 /** `init --recovery lead|user --diagnose-after N --lead-resets N` → `policy.recovery`. */
 function recoveryFlags(v: {
@@ -1385,7 +1404,7 @@ async function run(
               connector.close();
             }
           } else h.engine.register(graph, { trusted: () => false, reachable: () => true });
-          // Советы тонкого плана (THIN_CHAIN, THIN_SCOPE_OVERLAP, THIN_PLAN_SIZE) —
+          // Советы тонкого плана (THIN_CHAIN, THIN_SCOPE_OVERLAP, THIN_PLAN_SIZE, THIN_GATE_CONFIG) —
           // и для графа из источника задач, а не только для plan-check --draft.
           for (const line of thinAdvice(b.policy, graph.orders))
             process.stderr.write(`harness: совет плана: ${line}\n`);
@@ -1975,6 +1994,9 @@ async function run(
             return { command, data: { ...data, readyNotRunning: warning } };
           }
         }
+        // Итог выпуска закрывает нити solo (alpha.79): их деревья и сессии
+        // убраны; сбой уборки итог не меняет (её доделает cleanup --run).
+        if (command === 'release-done') await h.runner.closeSoloThreads().catch(() => undefined);
         // Рекомендательное ревью выпуска не пройдено (alpha.69): выпуск закрыт, предупреждение.
         if (data.warning) process.stderr.write(`harness: RELEASE_REVIEW: ${data.warning}\n`);
         return { command, data };
@@ -2055,7 +2077,15 @@ async function run(
             .map(([, value]) => value),
         ),
       };
-      if (command === 'env-down') return { command, data: await composeDown(options) };
+      // Неудавшаяся уборка (P14a-7, alpha.79) — предупреждение в stderr и
+      // `data.ok: false`, код 0: шаг teardown с остатками не должен ронять
+      // проверенную сдачу; lifecycle сам записывает их заметкой очистки.
+      if (command === 'env-down') {
+        const data = await composeDown(options);
+        if (!data.ok)
+          process.stderr.write(`env-down: стек ${data.project} не убран: ${data.error ?? ''}\n`);
+        return { command, data };
+      }
       const data = await composeUp(options);
       if (data.readiness)
         process.stderr.write(
@@ -2288,7 +2318,7 @@ async function run(
         ...(v.lean ? { lean: true } : {}),
         ...(v['lead-technical-answers'] ? { leadTechnicalAnswers: true } : {}),
         ...((r) => (r ? { recovery: r } : {}))(recoveryFlags(v)),
-        ...harnessModeFlag(v['harness-mode']),
+        ...harnessModeFlag(v['harness-mode'], v['thin-flow']),
       });
       // Ведущий внутри песочницы (Codex seatbelt): предупреждение с флагами запуска.
       const sandboxed = leadSandboxCheck({

@@ -140,8 +140,10 @@ export function expandPorts(template: string, ports: Record<string, number>) {
  * Тестовые секреты попытки (alpha.72, P9-1): каждое имя из
  * `attemptEnv.secrets`, которому окружение политики (`values`, `secrets`,
  * `inherit` общего окружения и окружения репозитория) значения не даёт,
- * получает случайное значение на эту попытку и этот репозиторий — 24
- * случайных байта в hex (годится и для паролей, и для ключей в hex). Значения
+ * получает случайное значение на эту попытку и этот репозиторий — 32
+ * случайных байта в hex, 64 знака (0.1.0-alpha.79, P14a-1: прежние 48 знаков
+ * отвергал валидатор ключа imgproxy, которому нужны 64; 64 hex годятся и для
+ * паролей, и для ключей всех встреченных форматов). Значения
  * живут только в окружении попытки и её файле: в политику и состояние не
  * пишутся, в журналах маскируются (`ATTEMPT_SECRETS_KEY`).
  */
@@ -164,12 +166,64 @@ export function attemptSecrets(
   return Object.fromEntries(
     (policy?.secrets ?? [])
       .filter((name) => !provided.has(name))
-      .map((name) => [name, randomBytes(24).toString('hex')]),
+      .map((name) => [name, randomBytes(ATTEMPT_SECRET_BYTES).toString('hex')]),
   );
 }
 
+/** Байт случайного значения тестового секрета попытки (64 hex-знака). */
+export const ATTEMPT_SECRET_BYTES = 32;
+
 /** Переменная со списком имён тестовых секретов попытки (маска журналов, receipt). */
 export const ATTEMPT_SECRETS_KEY = 'HARNESS_ATTEMPT_SECRETS';
+
+/** Имена тестовых секретов попытки из её окружения (`HARNESS_ATTEMPT_SECRETS`). */
+export const attemptSecretNames = (env: NodeJS.ProcessEnv) =>
+  (env[ATTEMPT_SECRETS_KEY] ?? '').split(',').filter((n) => /^[A-Z_][A-Z0-9_]*$/.test(n));
+
+/**
+ * Тестовый секрет попытки, который отверг потребитель (P14a-1, alpha.79):
+ * вывод проверки называет переменную, значение которой сгенерировал harness,
+ * — `Invalid IMGPROXY_KEY …`, `IMGPROXY_KEY must be 64 hexadecimal
+ * characters`. Считается только строка ошибки: строка stderr или строка
+ * stdout с признаком ошибки (`Error`, `exception`, `fatal`, `throw`); строка
+ * — название теста (TAP `ok`/`not ok`, `✓`/`✗`, `PASS`/`FAIL`, `it(`/`test(`)
+ * не считается. Возвращает имена (по порядку `names`), иначе пусто.
+ */
+export function rejectedAttemptSecrets(
+  stderr: string,
+  stdout: string,
+  names: readonly string[],
+): string[] {
+  const title = (line: string) =>
+    /^\s*(?:not ok|ok)\b|^\s*[✓✔✗✘×√▶►›]|\b(?:PASS|FAIL)\s|^\s*(?:it|test|describe)\(|^\s*#\s/u.test(
+      line,
+    );
+  const errorLine = (line: string) =>
+    /\b(?:error|exception|fatal|throw[ns]?)\b|^\s*[A-Z]\w*Error\b/i.test(line);
+  const lines = [
+    ...stderr.split('\n').filter((l) => !title(l)),
+    ...stdout.split('\n').filter((l) => !title(l) && errorLine(l)),
+  ];
+  // Имя — [A-Z_][A-Z0-9_]* (`attemptSecretNames`): в регулярном выражении оно буквально.
+  return names.filter((n) => {
+    const re = new RegExp(
+      `\\binvalid\\s+[\`'"]?${n}\\b|\\b${n}[\`'"]?\\s*:?\\s+(?:must|should)\\b`,
+      'i',
+    );
+    return lines.some((l) => re.test(l));
+  });
+}
+
+/** Заметка исполнителю при засчитанном провале, вывод которого называет тестовый секрет. */
+export const attemptSecretNote = (names: readonly string[]) =>
+  `${names.join(', ')} in the attempt env ${names.length > 1 ? 'are harness-generated values' : 'is a harness-generated value'} (${ATTEMPT_SECRET_BYTES * 2} hex characters)`;
+
+/** Текст остановки ведущему: какой тестовый секрет отвергнут и что делать. */
+export const attemptSecretRejectedText = (names: readonly string[]) =>
+  `проверка отвергла тестовый секрет попытки ${names.join(', ')}: значение генерирует harness ` +
+  `(${ATTEMPT_SECRET_BYTES} случайных байта в hex), а потребителю нужен другой формат — это ` +
+  'не дефект кода исполнителя, попытка не засчитана. Ход ведущего: задайте значение в ' +
+  'environment политики (values, secrets или inherit) и повторите работу (retry --by lead)';
 
 /**
  * Переменные окружения попытки облегчённого режима: `HARNESS_ATTEMPT_ID`,

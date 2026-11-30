@@ -13,6 +13,7 @@ import {
 } from 'node:fs';
 import { toolchainBaseline } from '../environment/toolchain-pin.ts';
 import {
+  cp,
   lstat,
   mkdir,
   open,
@@ -78,6 +79,7 @@ import {
   derivedApplicabilityOn,
   gateApplicabilityLimits,
   harnessModeOf,
+  soloFlowOn,
   hostEnvironment,
   integrationReuseOn,
   writeGuardActive,
@@ -159,6 +161,7 @@ import {
   probeCommand,
   probeGates,
   probeLimits,
+  probeRunCapMs,
   probeRecord,
   readProbeJournal,
   recoverProbeLog,
@@ -185,6 +188,8 @@ import {
   writerStallEpisodesOf,
   isWriterCall,
   writerStallMessage,
+  writerIdleHang,
+  writerIdleMessage,
   livenessPayload,
   type ChangeOutcome,
   type LivenessChange,
@@ -293,7 +298,8 @@ import { requestsOf } from './input-requests.ts';
 import { thinFlow } from '../thin/flow.ts';
 import type { ThinKit } from '../thin/kit.ts';
 import { SessionLost } from '../thin/session.ts';
-import { discardWork } from '../thin/tree.ts';
+import { discardThread, discardWork } from '../thin/tree.ts';
+import { threadLive, threadTree } from '../thin/thread.ts';
 import { regressionReviewText } from '../thin/prompt.ts';
 import { evaluateInput, normalizeImplementation, type InputEvaluation } from './input-policy.ts';
 
@@ -454,6 +460,31 @@ export async function copyNoFollow(from: string, to: string, seen: Stats): Promi
 const SCRATCH_DIR = '.artifacts';
 /** Файлы рабочего каталога выходов больше этого в копию не переносятся. */
 const SCRATCH_FILE_LIMIT = 1024 * 1024;
+
+/**
+ * Число файлов и байт дерева без перехода по ссылкам; сверх предела обхода
+ * (SCRATCH_TOTAL_FILES + 1 файл) — `undefined` (копия не поместится).
+ */
+async function treeSize(root: string): Promise<{ files: number; bytes: number } | undefined> {
+  const total = { files: 0, bytes: 0 };
+  const walk = async (dir: string): Promise<boolean> => {
+    for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (!(await walk(path))) return false;
+      } else if (entry.isFile()) {
+        total.files++;
+        total.bytes += (await lstat(path).catch(() => undefined))?.size ?? 0;
+        if (total.files > SCRATCH_TOTAL_FILES) return false;
+      }
+    }
+    return true;
+  };
+  return (await walk(root)) ? total : undefined;
+}
+
+/** Каталоги выходов сборки: в копии проверок reviewer — свои записываемые (P14a-8). */
+const BUILD_OUTPUT_DIRS = new Set(['dist', '.next', 'build']);
 
 export const toolStateEntry = (entry: string) =>
   /^\.pnpm-task-run-state/.test(entry) || ['.cache', '.vite', '.vite-temp'].includes(entry);
@@ -715,6 +746,7 @@ export class Runner {
     // Эпизод с живой командой инструмента у агента (ожидание e2e в Docker)
     // не считается (ревью alpha.77 M1); `writerStallEpisodes: 0` — выкл.
     let writerEpisodes = 0;
+    let idle = false;
     const writerLimit = writerStallEpisodesOf(sweep);
     if (
       stalled &&
@@ -728,7 +760,11 @@ export class Runner {
       if (job.writerStalls?.call !== change.command)
         job.writerStalls = { call: change.command, episodes: new Set() };
       job.writerStalls.episodes.add(change.episode);
-      if (job.writerStalls.episodes.size >= writerLimit)
+      // Молчание без stdout, без команды инструмента и почти без процессора
+      // (P14a-4, alpha.79) — остановка на первом эпизоде, а не через
+      // `writerStallEpisodes`: в пилоте 14a это стоило 20 минут.
+      idle = writerIdleHang(change);
+      if (job.writerStalls.episodes.size >= writerLimit || idle)
         writerEpisodes = job.writerStalls.episodes.size;
     }
     const action: 'stop' | 'report' = writerEpisodes ? 'stop' : sweep.action;
@@ -772,11 +808,14 @@ export class Runner {
     const stop = () => {
       if (stalled && action === 'stop')
         job.controller.abort(
-          new StalledError(
-            writerEpisodes
-              ? writerStallMessage(change, sweep, writerEpisodes, artifact)
-              : stallMessage(change, sweep, artifact),
-          ),
+          writerEpisodes
+            ? new StalledError(
+                idle
+                  ? writerIdleMessage(change, sweep, artifact)
+                  : writerStallMessage(change, sweep, writerEpisodes, artifact),
+                true,
+              )
+            : new StalledError(stallMessage(change, sweep, artifact)),
         );
     };
     try {
@@ -1955,10 +1994,38 @@ export class Runner {
    */
   private keepsWorkTree(attempt: AttemptState, dir: string) {
     if (harnessModeOf(this.policy) !== 'thin' || !attempt.worktree) return false;
+    const key = (p: string) => worktreeKey(existsSync(p) ? realpathSync(p) : p);
+    // Нить solo (alpha.79) держится и после приёмки работы — до итога выпуска
+    // или отмены её последней работы.
+    const thread = this.soloThreadOf(attempt.repositoryId, dir);
+    if (thread) return this.engine.read((v) => threadLive(v, attempt.repositoryId));
     const status = this.engine.read((v) => v.work(attempt.workId)?.status);
     if (status === 'done' || status === 'cancelled') return false;
-    const key = (p: string) => worktreeKey(existsSync(p) ? realpathSync(p) : p);
     return key(dir) === key(attempt.worktree);
+  }
+
+  /** Каталог нити solo репозитория, если `dir` — её дерево (alpha.79). */
+  private soloThreadOf(repositoryId: string, dir: string) {
+    if (!soloFlowOn(this.policy)) return undefined;
+    const key = (p: string) => worktreeKey(existsSync(p) ? realpathSync(p) : p);
+    const thread = threadTree({ checkout: this.checkout.bind(this) }, repositoryId).dir;
+    return key(dir) === key(thread) ? thread : undefined;
+  }
+
+  /** Убрать нить solo репозитория: дерево, ветку текущей работы и сессии (alpha.79). */
+  private soloDiscard(repositoryId: string, workId?: string, branch?: string) {
+    const t = threadTree({ checkout: this.checkout.bind(this) }, repositoryId);
+    return discardThread(this.repoPath(this.repo(repositoryId)), t.dir, t.sessions, workId, branch);
+  }
+
+  /**
+   * Итог выпуска (`release done`, alpha.79): нити solo всех репозиториев
+   * больше не нужны — следующий выпуск начнёт свои.
+   */
+  async closeSoloThreads() {
+    if (!soloFlowOn(this.policy)) return;
+    for (const repo of this.policy.repositories)
+      await this.soloDiscard(repo.id).catch(() => undefined);
   }
 
   /** Убрать дерево, ветку и сессии работы тонкого режима (принята, отменена, сброс ведущего). */
@@ -2002,6 +2069,8 @@ export class Runner {
       implemented: (event) => this.options.hooks?.implemented?.(event),
       serialize: (attempt, fn) => this.serialized(attempt, fn),
       discard: (repositoryId, workId) => this.thinDiscard(repositoryId, workId),
+      discardThread: (repositoryId, workId) => this.soloDiscard(repositoryId, workId),
+      activeJob: (attemptId) => this.jobs.has(attemptId),
       proposalNotes,
       secretNames: (attempt) =>
         Object.keys(this.attemptSecrets.get(attempt.id)?.get(attempt.repositoryId) ?? {}),
@@ -2803,6 +2872,11 @@ export class Runner {
         (controller.signal.reason as Error | undefined)?.name === 'StalledError'
           ? (controller.signal.reason as Error).message
           : undefined;
+      // Остановленный вызов writer (P14a-4, alpha.79) — простой провайдера
+      // или среды: отказ окружения с причиной `stalled`, не засчитан; второй
+      // такой же подряд останавливает работу (repairPolicy.environment).
+      const stalledWriter =
+        !!stalled && (controller.signal.reason as StalledError | undefined)?.writer === true;
       const message =
         stalled ??
         (expired && !(origin instanceof TaskFailure)
@@ -2846,11 +2920,13 @@ export class Runner {
           return;
         }
       try {
-        const classified = stalled
-          ? 'stalled'
-          : expired && !(origin instanceof TaskFailure)
-            ? 'timeout'
-            : classifyFailure(error, message);
+        const classified = stalledWriter
+          ? 'environment'
+          : stalled
+            ? 'stalled'
+            : expired && !(origin instanceof TaskFailure)
+              ? 'timeout'
+              : classifyFailure(error, message);
         // Отказ до вызова исполнителя (P8-4, alpha.70): подготовка окружения
         // (lifecycle, docker/compose, установка) упала, кандидата нет, writer
         // не вызывался — это отказ окружения, а не «неизвестно»: попытка не
@@ -2881,7 +2957,9 @@ export class Runner {
         // могут ещё писать в дерево: снимок черновика был бы снимком чужой
         // записи на ходу. Попытка — отказ среды без черновика; следующая
         // начинает с базы в новом дереве.
-        const named = environmentCauseOf(stalled ? undefined : error, message, kind);
+        const named = stalledWriter
+          ? ('stalled' as const)
+          : environmentCauseOf(stalled ? undefined : error, message, kind);
         // Отказ до вызова исполнителя без названной причины — `preflight`.
         const cause = registry
           ? 'dependency-network'
@@ -3273,11 +3351,18 @@ export class Runner {
           }
           await recordRemoval(artifacts, entry, 'removing', prior);
           entry.removalStarted = true;
+          // Ветка нити solo — до удаления дерева: потом её уже не прочитать.
+          const threadBranch = this.soloThreadOf(owner.attempt.repositoryId, path)
+            ? await git(path, 'symbolic-ref', '-q', '--short', 'HEAD').catch(() => '')
+            : undefined;
           await removeTree(repoPath, path, Runner.cleanupRemovalMs);
           entry.action = 'removed';
           // Дерево работы тонкого режима (работа принята или отменена): с ним
           // уходят её ветка и сессии.
-          if (
+          // Нить solo (alpha.79) — её сессии и ветка текущей работы.
+          if (threadBranch !== undefined)
+            await this.soloDiscard(owner.attempt.repositoryId, undefined, threadBranch);
+          else if (
             harnessModeOf(this.policy) === 'thin' &&
             owner.attempt.worktree &&
             worktreeKey(owner.attempt.worktree) === path
@@ -4065,6 +4150,12 @@ export class Runner {
      * настоящие, файлы до 1 МБ — копии, ссылок на кандидата нет.
      */
     outputs: string[] = [],
+    /**
+     * Объявленные генерируемые пути репозитория (`generatedPaths`, P14a-8):
+     * игнорируемый каталог на этом пути или под ним — как каталоги сборки
+     * (`dist`, `.next`, `build`) — в копии свой пустой каталог, не ссылка.
+     */
+    generated: string[] = [],
   ): Promise<
     | { cwd: string; links: string[]; dropped?: ProbeCopyDropped; dispose: () => Promise<void> }
     | { skipped: string }
@@ -4129,9 +4220,22 @@ export class Runner {
       // `.last-run.json` Playwright — через ссылку на кандидата.
       const underScratch = (m: string) =>
         scratchPaths.some((p) => m === p || m.startsWith(p + '/'));
+      // Выходы сборки и генерации (P14a-8, alpha.79): проба reviewer
+      // пересобирает их (`prisma generate` удаляет и пишет
+      // `src/generated/prisma`, сборка — `dist/assets`), а ссылка на
+      // кандидата под песочницей давала EPERM. В копии — свой пустой каталог;
+      // внутри `node_modules` (там пакеты) — не трогаются.
+      const generatedPaths = generated
+        .map((g) => normal(g).replace(/\/$/, ''))
+        .filter((g) => g && !g.startsWith('..') && !isAbsolute(g));
+      const fresh = (m: string) =>
+        !m.split('/').includes('node_modules') &&
+        (BUILD_OUTPUT_DIRS.has(basename(m)) ||
+          generatedPaths.some((g) => m === g || m.startsWith(g + '/')));
       const holds = (m: string) =>
         reportPaths.some((r) => r === m || r.startsWith(m + '/')) ||
-        scratchPaths.some((p) => p.startsWith(m + '/'));
+        scratchPaths.some((p) => p.startsWith(m + '/')) ||
+        generatedPaths.some((g) => g.startsWith(m + '/'));
       /** Элемент рабочего каталога: каталог — пустой свой, файл — копия, ссылка — нет. */
       // Предел копии рабочих каталогов на вызов (ревью alpha.78 L1): диск
       // машины мал; не перенесённое записано в probe-copy.json и review.json.
@@ -4141,6 +4245,41 @@ export class Runner {
         dropped.count++;
         dropped.bytes += bytes;
         if (dropped.entries.length < 50) dropped.entries.push({ path, reason });
+      };
+      /**
+       * Каталог выходов сборки или генерации (P14a-8): записываемая копия в
+       * пределе копии рабочих каталогов — клоном APFS/reflink, где ФС умеет
+       * (`COPYFILE_FICLONE`, иначе обычная копия), ссылки внутри — как есть.
+       * Сверх предела или при отказе копии — свой пустой каталог, причина в
+       * `dropped` (`budget`, `emptied-dir`).
+       */
+      const outputCopy = async (m: string) => {
+        const size = await treeSize(join(cwd, m));
+        const fits =
+          size &&
+          budget.files + size.files <= SCRATCH_TOTAL_FILES &&
+          budget.bytes + size.bytes <= SCRATCH_TOTAL_BYTES;
+        if (fits) {
+          const copied = await cp(join(cwd, m), join(checkout, m), {
+            recursive: true,
+            verbatimSymlinks: true,
+            errorOnExist: true,
+            force: false,
+            mode: fsConstants.COPYFILE_FICLONE,
+          }).then(
+            () => true,
+            () => false,
+          );
+          if (copied) {
+            budget.files += size.files;
+            budget.bytes += size.bytes;
+            return;
+          }
+          await rm(join(checkout, m), { recursive: true, force: true });
+        }
+        await mkdir(join(checkout, m));
+        if (!size) drop(m, 'budget');
+        else if (size.files) drop(m, fits ? 'emptied-dir' : 'budget', size.bytes);
       };
       const scratch = async (m: string) => {
         const st = await lstat(join(cwd, m)).catch(() => undefined);
@@ -4165,6 +4304,10 @@ export class Runner {
         if (reportPaths.includes(m)) return false;
         const st = await lstat(join(cwd, m)).catch(() => undefined);
         if (!st) return false;
+        if (st.isDirectory() && fresh(m) && !underScratch(m)) {
+          await outputCopy(m);
+          return true;
+        }
         if (!st.isDirectory() && underScratch(m)) {
           await scratch(m);
           return existsSync(join(checkout, m));
@@ -4200,7 +4343,7 @@ export class Runner {
                 continue;
               }
             }
-            if (holds(child)) await place(child);
+            if (holds(child) || (!modules && fresh(child))) await place(child);
             else if (underScratch(child)) await scratch(child);
             else await link(join(cwd, child), join(checkout, child));
           }
@@ -4347,8 +4490,10 @@ export class Runner {
         ...probeCommand(specPath),
         env: spec.env,
         commandTimeoutMs: limits.commandTimeoutMs,
+        // Срок вызова инструмента покрывает и самый долгий gate (P14a-8).
+        runCapMs: probeRunCapMs(limits.commandTimeoutMs, budgetMs, spec.gates),
       } satisfies ProbeServer,
-      prompt: `Run checks with the ${probeTool} tool (argv, no shell; ${probeCwd ? 'checks run in a disposable writable copy of the same commit, discarded after your review — your verdict is about the candidate' : 'sources are read-only'}, temporary files go to TMPDIR). The controller stops each command after ${seconds(limits.commandTimeoutMs)} s and all checks share ${seconds(budgetMs)} s; ${seconds(limits.reserveMs)} s stay reserved for your verdict. A timeout is an observation about that command on that input, not proof of a defect: name the input and the limit if you report it, and give your verdict with what you have when the budget runs out. When a finding rests on a run, put its runId into reproduction.run.${spec.gates?.length ? ' ' + gateProbePrompt(spec.gates) : ''}`,
+      prompt: `Run checks with the ${probeTool} tool (argv, no shell; ${probeCwd ? 'checks run in a disposable writable copy of the same commit, discarded after your review — your verdict is about the candidate' : 'sources are read-only'}, temporary files go to TMPDIR). The controller stops each command after ${seconds(limits.commandTimeoutMs)} s and all checks share ${seconds(budgetMs)} s; ${seconds(limits.reserveMs)} s stay reserved for your verdict. A declared gate run is stopped after its own policy time limit instead, within the shared budget. A timeout is an observation about that command on that input, not proof of a defect: name the input and the limit if you report it, and give your verdict with what you have when the budget runs out. When a finding rests on a run, put its runId into reproduction.run.${spec.gates?.length ? ' ' + gateProbePrompt(spec.gates) : ''}`,
     };
   }
 
@@ -4818,6 +4963,7 @@ export class Runner {
               callDir,
               gates.flatMap((g) => (g.report ? [g.report.path] : [])),
               gateOutputPaths(gates).paths,
+              this.repo(attempt.repositoryId).generatedPaths ?? [],
             )
           : undefined;
       const copy = made && 'cwd' in made ? made : undefined;

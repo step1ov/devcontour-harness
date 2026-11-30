@@ -38,8 +38,8 @@ not try to prove that the writer could not cheat.
 ### Plan: 3–5 works
 
 `$H plan-request` asks for 3–5 tasks in thin mode. Each work is one coherent
-user scenario through every layer it needs (API, UI, data, tests). Split only by repository or into parts
-that are truly independent. `gates` lists only the work's own checks, one
+user scenario through every layer it needs (API, UI, data, tests). Split only by repository or into
+truly independent parts. `gates` lists only the work's own checks, one
 gate per suite it owns: the writer runs exactly these. Slow suites of other
 works it must not break go to `regressionGates` (the writer does not run
 them). `plan-check` advises `THIN_PLAN_SIZE` outside 3–5 works.
@@ -50,11 +50,12 @@ a UI work needs the API or SDK contract, not another UI work. Shared test
 infrastructure (browser config, fixtures, env helpers) belongs to the
 earliest contract work or one small work of its own. A check across two
 surfaces is the release's job. `plan-check` advises `THIN_CHAIN` (3+ works in
-one chain where some `dependsOn` link shares neither a write scope nor a
-declared contract: check whether that work really depends on the other) and `THIN_SCOPE_OVERLAP`
-(works that can run in parallel own overlapping write scopes). Give heavy
-gates timeout headroom. Plan review and approval work as in
-`guide review`.
+one chain with a `dependsOn` link sharing neither a write scope nor a
+contract: check that dependency), `THIN_SCOPE_OVERLAP`
+(parallel works own overlapping write scopes) and
+`THIN_GATE_CONFIG` (a work writes a gate's config file, e.g.
+`playwright.config.ts`, but lacks that gate). Give heavy gates timeout
+headroom. Plan review: `guide review`.
 
 ### Run and wait
 
@@ -72,9 +73,9 @@ loop). Under the lead driver (`HARNESS_LEAD_DRIVE=1`, `$H lead drive`, see
   handover, diagnose the failure (`guide recovery`: explain, `diagnose`,
   `retry --by lead`). After a lead diagnosis (`diagnose`, then `retry`
   without `--reset`), the next handover **resumes the same session** with
-  your diagnosis, the failure reason and the gate tails. After a changed
-  order or a changed runtime, the next handover is a **new session** with a
-  summary of the tree. `retry --reset` (the way back after the
+  your diagnosis, the failure reason and the gate tails. A changed order
+  (e.g. with owner answers) also **resumes the same session**, with the
+  order diff. A changed runtime gives a **new session** with a tree summary. `retry --reset` (the way back after the
   handovers or the neutral limit run out) resets the budget and keeps the
   tree and the branch; the next handover is a new session with the summary.
   Only `retry --start-over` (implies the reset) starts the work over from the
@@ -104,10 +105,8 @@ loop). Under the lead driver (`HARNESS_LEAD_DRIVE=1`, `$H lead drive`, see
   session.
 - **Release ready**: all works accepted.
 
-The target moving between the review and the CAS is not your event. The
-check is redone once without the writer. If the target moves again, the
-next handover re-checks the same candidate without the writer, and it is
-not counted.
+A target move between the review and the CAS is not your event: the
+harness re-checks the candidate without the writer, not counted.
 
 ### Release
 
@@ -121,6 +120,8 @@ the release has a docs step, that fixes work updates the docs too and you
 name it the docs work (`--docs-work <fix-id>`, the label alone is not
 enough); no separate docs work for the roots of its repository. Then
 `release done`.
+
+Solo flow (`thinFlow: solo`): `$H guide solo`.
 
 ### What thin mode does NOT have
 

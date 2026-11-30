@@ -16,6 +16,7 @@ import { Engine } from '../src/engine/engine.ts';
 import { standaloneHost } from '../src/engine/standalone.ts';
 import { SqliteExecutionStore } from '../src/storage/sqlite.ts';
 import { policySourceChanged, policySourceOf } from '../src/control/provenance.ts';
+import { plainBlocker } from '../src/control/blocker-plain.ts';
 import { engineOf, graphOf, policyOf, ready, sha } from './engine-fixture.ts';
 
 const refused = (code: ErrorCode, message?: RegExp) => (e: unknown) => {
@@ -452,4 +453,111 @@ test('A68-r1: состояние прежней версии без предел
   old.requestReconfigure('op-1', policyDigest(B));
   assert.equal(processOf(dir, B).applyReconfigure('p2').status, 'applied');
   assert.equal(store.events(0, 1000).filter((e) => e.type === 'budget.raised').length, 1);
+});
+
+/** Процесс CLI (P14a-2): отказ из-за живого controller с другой политикой записывает передачу очереди. */
+function cliProcessOf(dir: string, policy: ExecutionPolicy, now: () => number) {
+  const store = new SqliteExecutionStore(join(dir, 'state.sqlite'), 'test');
+  let n = 0;
+  return new Engine({
+    host: standaloneHost(store, policy),
+    policy,
+    now,
+    id: () => `h-${String(++n).padStart(6, '0')}-${Math.random().toString(16).slice(2, 8)}`,
+    policyHandover: true,
+  });
+}
+
+// P14a-2 (alpha.79): ведущий применил новую политику, пока прежний run вёл
+// долгую попытку. Прежде каждая выдача и каждое применение ответа отказывали
+// APPROVAL_STALE «перезапустите его», пока попытка не кончилась (25 мин в
+// пилоте). Теперь отказ записывает передачу очереди: прежний controller
+// больше не выдаёт, доводит идущее и выходит; run с новой политикой её применяет.
+test('P14a-2: передача очереди — прежний controller не выдаёт новых попыток, новый run применяет политику и выдаёт', () => {
+  const { engine: running, dir, clock } = engineOf(A);
+  ready(running, graphOf({ a: [], b: [] }));
+  const busy = running.claim('c1')!;
+  assert.equal(busy.workId, 'a');
+  const lead = cliProcessOf(dir, R, () => clock.now);
+  // Команда ведущего с новой политикой: отказ, но с записанной передачей.
+  assert.throws(
+    () => lead.approve('g', 'agent'),
+    refused(
+      'APPROVAL_STALE',
+      /передача очереди записана: controller c1 больше не выдаёт попыток.*шаг человека или ведущего не нужен/,
+    ),
+  );
+  const request = lead.policyState().reconfigure!;
+  assert.equal(request.operation, 'policy-handover');
+  assert.equal(request.digest, policyDigest(R));
+  // Повтор отказа запроса не плодит; блокировка готовой работы — ожидание, не шаг ведущего.
+  assert.throws(() => lead.approve('g', 'agent'), refused('APPROVAL_STALE', /передача очереди/));
+  const stale = lead.read((v) => lead.blockers(v.work('b')!, v));
+  const plain = stale
+    .filter((b) => b.code === 'APPROVAL_STALE' || b.code === 'PAUSED')
+    .map((b) =>
+      plainBlocker(b, {
+        status: 'ready',
+        control: lead.read((v) => v.control()),
+      } as unknown as Parameters<typeof plainBlocker>[1]),
+    );
+  assert.ok(plain.length > 0, JSON.stringify(stale));
+  // Без драйвера run с новой политикой запускает ведущий.
+  for (const p of plain) {
+    assert.equal(p.actor, 'lead', p.plain);
+    assert.match(p.plain, /затем ведущий запускает run с новой политикой/);
+  }
+  // Под живым lead drive — только ожидание: драйвер перезапустит run сам.
+  for (const b of stale.filter((x) => x.code === 'APPROVAL_STALE' || x.code === 'PAUSED')) {
+    const p = plainBlocker(b, {
+      status: 'ready',
+      control: lead.read((v) => v.control()),
+      leadDrive: true,
+    } as unknown as Parameters<typeof plainBlocker>[1]);
+    assert.equal(p.actor, 'controller', p.plain);
+    assert.match(p.plain, /шаг человека или ведущего не нужен, только ожидание/);
+  }
+  // Прежний controller: готовая работа b есть, но выдачи нет; идущую он доводит.
+  assert.equal(running.claim('c1'), undefined, 'прежний controller не выдаёт');
+  assert.equal(running.serveReconfigure('c1').status, 'none', 'чужую политику он не применяет');
+  passEvidence(running, busy.id, busy.token);
+  running.finish(busy.id, busy.token, sha('b'));
+  running.release('c1');
+  // Новый run с новой политикой применяет передачу и выдаёт.
+  clock.now += 60_000;
+  const next = cliProcessOf(dir, R, () => clock.now);
+  assert.equal(next.lead('c2'), true);
+  assert.equal(next.serveReconfigure('c2').status, 'applied');
+  assert.equal(next.policyState().applied?.digest, policyDigest(R));
+  assert.equal(next.claim('c2')?.workId, 'b');
+});
+
+test('P14a-2: передача очереди, которую новый controller с другой политикой не применит, снимается; без policyHandover отказ прежний', () => {
+  const { engine: running, dir, clock } = engineOf(A);
+  ready(running, graphOf({ a: [], b: [] }));
+  const lead = cliProcessOf(dir, R, () => clock.now);
+  assert.throws(() => lead.approve('g', 'agent'), refused('APPROVAL_STALE', /передача очереди/));
+  // Прежний controller получил роль до запроса — он сливает очередь, запрос не снимает.
+  assert.equal(running.serveReconfigure('c1').status, 'none');
+  assert.equal(running.policyState().reconfigure?.operation, 'policy-handover');
+  // Прежний controller заново получил роль во время слива (истёкшая аренда):
+  // его политика применена до запроса — запрос он не снимает.
+  running.release('c1');
+  clock.now += 1000;
+  assert.equal(running.lead('c1'), true);
+  running.serveReconfigure('c1');
+  assert.equal(running.policyState().reconfigure?.operation, 'policy-handover');
+  assert.equal(running.claim('c1'), undefined);
+  running.release('c1');
+  // Оператор перезапустил run с прежней политикой: запрос снят, выдача идёт.
+  clock.now += 60_000;
+  const rerun = cliProcessOf(dir, A, () => clock.now);
+  assert.equal(rerun.lead('c3'), true);
+  rerun.serveReconfigure('c3');
+  assert.equal(rerun.policyState().reconfigure, undefined, 'запрос снят');
+  assert.equal(rerun.claim('c3')?.workId, 'a');
+  // Процесс без policyHandover (хост со своим планировщиком) запроса не пишет.
+  const host = processOf(dir, R);
+  assert.throws(() => host.approve('g', 'agent'), refused('APPROVAL_STALE', /перезапустите его/));
+  assert.equal(host.policyState().reconfigure, undefined);
 });

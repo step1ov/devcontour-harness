@@ -12,6 +12,10 @@
 // Отказ — обычный отказ попытки (те же записи, фаза integration): следующая
 // сдача продолжит ту же сессию с находками. Принятие убирает дерево работы
 // и её сессии.
+//
+// Поток solo (alpha.79, `thinFlow: solo`): на шаге 5 ревью сдачи нет (и
+// регрессионных gates — их отклоняет validate), принятие дерево и сессии не
+// убирает — их продолжает следующая работа репозитория в выпуске (`thread.ts`).
 
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
@@ -28,6 +32,7 @@ import {
   type AttemptState,
   type RuntimeRequest,
   regressionAfterReview,
+  soloFlowOn,
 } from '../contracts/index.ts';
 import { gateFeedback } from '../engine/gate-feedback.ts';
 import { countedFailure } from '../projections/lead-recovery.ts';
@@ -44,15 +49,35 @@ import type { ThinHandover, ThinKit } from './kit.ts';
 import {
   handoverSummary,
   mergeText,
+  nextWorkPrompt,
+  orderDiffText,
   setupText,
   regressionGatesText,
   resumePrompt,
+  soloWriterText,
   THIN_WRITER_TEXT,
   type ThinDelta,
 } from './prompt.ts';
 import { thinEnvironment, thinGate } from './rerun.ts';
-import { diagnosisSince, intervention, lostSession, planSession, sessionHome } from './session.ts';
-import { commitWork, ensureWorkTree, integrationTree, mergeBase, mergeTarget } from './tree.ts';
+import {
+  diagnosisSince,
+  intervention,
+  lostSession,
+  orderChange,
+  planSession,
+  recordOrder,
+  sessionHome,
+} from './session.ts';
+import { chooseTree, threadTree, withTreeLock, workTree, type ThinTree } from './thread.ts';
+import {
+  commitWork,
+  ensureThreadTree,
+  ensureWorkTree,
+  integrationTree,
+  mergeBase,
+  mergeTarget,
+  releaseTree,
+} from './tree.ts';
 
 const text = (error: unknown) => (error instanceof Error ? error.message : String(error));
 /** Метка первого конфликта слияния при проверке: незасчитанный повтор (M4). */
@@ -65,6 +90,8 @@ async function writer(
   h: ThinHandover,
   attempt: AttemptState,
   tree: string,
+  /** Дерево сдачи: своё у работы или нить solo репозитория (сессии CLI). */
+  t: ThinTree,
   /** Свои gates работы: их writer видит и гоняет сам. */
   gates: Gates,
   /** Регрессионные gates: harness исполняет их после ревью, writer — нет. */
@@ -116,7 +143,11 @@ async function writer(
     previous?.failureKind === 'scope-violation' ? scopeRejectedPaths(previous.error) : undefined;
   // Новые файлы прошлой сдачи, которые harness не взял в кандидата как выходы gates.
   const dropped = previous ? await droppedGateOutputs(join(dirname(artifacts), previous.id)) : [];
+  // Постановка с прошлой сессии (alpha.79): та же работа с новой редакцией —
+  // разница; другая работа нити или принятая редакция — новая постановка.
+  const change = await orderChange(kit, attempt, work, artifacts, t);
   const delta: ThinDelta = {
+    ...(change?.kind === 'changed' ? { order: orderDiffText(change.previous, work.order) } : {}),
     ...(previous?.error ? { reason: previous.error } : {}),
     ...(dropped.length ? { dropped } : {}),
     ...(outside
@@ -161,7 +192,14 @@ async function writer(
       ...(repo.generators?.length ? [generatorNote(repo.generators)!] : []),
       ...((names) => (names.length ? [attemptSecretsNote(names)] : []))(kit.secretNames(attempt)),
       ...kit.proposalNotes(work),
-      THIN_WRITER_TEXT,
+      soloFlowOn(kit.policy)
+        ? soloWriterText(
+            t.thread,
+            repo.gates
+              .filter((g) => !gates.some((x) => x.id === g.id))
+              .map((g) => ({ id: g.id, command: g.command.map((a) => execution.redact(a)) })),
+          )
+        : THIN_WRITER_TEXT,
       ...(regression.length ? [regressionGatesText(regression)] : []),
       ...(merged ? [mergeText(merged)] : []),
       ...(setupError ? [setupText(setupError)] : []),
@@ -179,8 +217,10 @@ async function writer(
       diffStat: await git(tree, 'diff', '--stat', from).catch(() => ''),
     });
   };
-  const home = await sessionHome(kit, repo, work, attempt.runtime);
+  const home = await sessionHome(t, attempt.runtime);
   const dir = join(artifacts, 'implementation');
+  // Постановка этого вызова: по ней следующая сдача назовёт разницу.
+  await recordOrder(artifacts, work.order);
   const record = (id: string, mode: 'fresh' | 'resumed' | 'fallback', reason?: string) =>
     kit.engine.recordWriterSession(attempt.id, attempt.token, {
       runtime: attempt.runtime,
@@ -222,14 +262,25 @@ async function writer(
         ),
     );
   };
-  const plan = await planSession(kit, attempt, work);
+  const plan = await planSession(kit, attempt, work, t);
   try {
     // Разбор ведущего после прошлой сессии — в продолжение той же сессии
     // (R4); новой сессии он приходит заметкой полного запроса.
-    const lead = diagnosisSince(kit, attempt, work);
+    const lead = diagnosisSince(kit, attempt, work, t);
     return plan.kind === 'resume'
       ? await invoke(
-          resumePrompt({ ...delta, ...(lead ? { diagnosis: leadDiagnosisNote(lead) } : {}) }),
+          change?.kind === 'next'
+            ? // Следующая работа нити solo (или принятая редакция этой):
+              // полный запрос новой постановки в ту же сессию.
+              nextWorkPrompt({
+                previousWorkId: change.workId,
+                sameWork: change.sameWork,
+                ...(change.sameWork && change.previous
+                  ? { diff: orderDiffText(change.previous, work.order) }
+                  : {}),
+                full,
+              })
+            : resumePrompt({ ...delta, ...(lead ? { diagnosis: leadDiagnosisNote(lead) } : {}) }),
           { kind: 'continue', id: plan.id },
           'resumed',
         )
@@ -461,8 +512,11 @@ async function verify(
       await kit.consumers(at, cwd, sha, artifacts, signal);
       kit.requirements(at, work, repoPath, cwd, sha, 'integration');
       h.rearm();
-      // Ревью — всё слияние против цели: diff всей работы, а не последней сдачи.
-      await kit.review(at, work, cwd, target, sha, 'integration', artifacts, signal, context);
+      // Ревью — всё слияние против цели: diff всей работы, а не последней
+      // сдачи. Поток solo (alpha.79) ревью сдачи не делает: независимое ревью
+      // — у выпуска, один раз на принятой цели.
+      if (!soloFlowOn(kit.policy))
+        await kit.review(at, work, cwd, target, sha, 'integration', artifacts, signal, context);
       // Регрессионные gates (alpha.76, R3) — после одобренного ревью, в том же
       // дереве и окружении, до CAS. Провал — обычный провал gate: writer
       // получает хвост, следующая сдача — свои gates и новое ревью.
@@ -484,33 +538,63 @@ async function verify(
 export const thinFlow = {
   handover: async (kit: ThinKit, h: ThinHandover): Promise<string> => {
     const { work, repo, repoPath, base, artifacts, signal } = h;
-    // Сброс попыток ведущим — работа заново от цели: прежние дерево, ветка и сессии убраны.
-    if (intervention(kit, h.attempt, work)?.reset) await kit.discard(repo.id, work.id);
-    const dir = kit.checkout(repo.id, 'worktrees', `work-${work.id}`);
-    const { created } = await ensureWorkTree(repoPath, dir, work.id, base);
-    // Writer всегда в одном и том же дереве работы (настоящий путь): по нему
-    // CLI находит сессию прошлой сдачи.
-    const tree = realpathSync(dir);
-    // Незакоммиченные правки прошлой сдачи — в ветку до слияния цели.
-    if (!created)
-      await commitWork(tree, `${work.id}: work in progress`, gateOutputPaths(repo.gates));
-    const head = await git(tree, 'rev-parse', 'HEAD');
-    // Прошлая сдача упала только сдвигом цели после проверки, а дерево то же:
-    // проверка заново без writer (незасчитанный повтор).
-    const previous = kit
-      .history(h.attempt)
-      .filter((a) => a.id !== h.attempt.id)
-      .at(-1);
-    const recheckOnly =
-      previous?.failureKind === 'stale-base' &&
-      !previous.error?.startsWith(MERGE_REQUEUE) &&
-      previous.candidateSha === head
-        ? head
-        : undefined;
-    // Цель сдвинулась с прошлой сдачи: она сливается в ветку работы; конфликт
-    // остаётся в дереве, его разрешает исполнитель (не ход ведущего).
-    const merged = created || recheckOnly ? undefined : await mergeTarget(tree, base);
-    kit.engine.phase(h.attempt.id, h.attempt.token, 'running', { baseSha: base, worktree: dir });
+    // Дерево сдачи и его запись попыткой: в потоке solo нить репозитория
+    // выбирается под замком, чтобы две работы не взяли её одновременно.
+    const prepare = async () => {
+      const { tree: t, reset } = chooseTree(kit, h.attempt, work);
+      // Сброс попыток ведущим — работа заново от цели: прежние дерево, ветка и сессии убраны.
+      const startOver = intervention(kit, h.attempt, work, t)?.reset === true;
+      if (t.thread) {
+        if (reset || startOver) await kit.discardThread(repo.id, startOver ? work.id : undefined);
+      } else if (startOver) await kit.discard(repo.id, work.id);
+      const dir = t.dir;
+      // Своё дерево работы, оставшееся от попытки, упавшей до записи фазы,
+      // держит ветку работы: нить её не переключит (L2). Его правки — в
+      // ветку, дерево убрано; ветка переходит в нить.
+      if (t.thread)
+        await releaseTree(
+          repoPath,
+          workTree(kit, repo.id, work.id).dir,
+          gateOutputPaths(repo.gates),
+        );
+      const { created } = t.thread
+        ? await ensureThreadTree(repoPath, dir, work.id, base)
+        : await ensureWorkTree(repoPath, dir, work.id, base);
+      // Writer всегда в одном и том же дереве (настоящий путь): по нему CLI
+      // находит сессию прошлой сдачи.
+      const tree = realpathSync(dir);
+      // Незакоммиченные правки прошлой сдачи — в ветку до слияния цели.
+      if (!created)
+        await commitWork(tree, `${work.id}: work in progress`, gateOutputPaths(repo.gates));
+      const head = await git(tree, 'rev-parse', 'HEAD');
+      // Прошлая сдача упала только сдвигом цели после проверки, а дерево то же:
+      // проверка заново без writer (незасчитанный повтор).
+      const previous = kit
+        .history(h.attempt)
+        .filter((a) => a.id !== h.attempt.id)
+        .at(-1);
+      const recheckOnly =
+        previous?.failureKind === 'stale-base' &&
+        !previous.error?.startsWith(MERGE_REQUEUE) &&
+        previous.candidateSha === head
+          ? head
+          : undefined;
+      // Цель сдвинулась с прошлой сдачи: она сливается в ветку работы; конфликт
+      // остаётся в дереве, его разрешает исполнитель (не ход ведущего).
+      const merged = created || recheckOnly ? undefined : await mergeTarget(tree, base);
+      // Взятие нити — той же записью, что дерево попытки (владелец — по взятию).
+      kit.engine.phase(
+        h.attempt.id,
+        h.attempt.token,
+        'running',
+        { baseSha: base, worktree: dir },
+        t.thread ? { reset: reset || startOver } : undefined,
+      );
+      return { t, dir, created, tree, recheckOnly, merged };
+    };
+    const { t, dir, created, tree, recheckOnly, merged } = soloFlowOn(kit.policy)
+      ? await withTreeLock(threadTree(kit, repo.id).dir, prepare)
+      : await prepare();
     let attempt: AttemptState = { ...h.attempt, baseSha: base, worktree: dir };
     const gates = orderedScope(repo.gates, attempt.requiredGates ?? repo.gates.map((g) => g.id));
     // Writer видит и гоняет только свои gates; регрессионные — у harness (alpha.76).
@@ -541,7 +625,7 @@ export const thinFlow = {
             h,
             attempt,
             tree,
-            await writer(kit, h, attempt, tree, own, regression, merged, setupError),
+            await writer(kit, h, attempt, tree, t, own, regression, merged, setupError),
           ),
       ));
     // База попытки — общая с целью база кандидата.
@@ -564,8 +648,9 @@ export const thinFlow = {
             throw error;
         }
     });
-    // Принято: дерево работы, её ветка и сессии больше не нужны.
-    await kit.discard(repo.id, work.id);
+    // Принято: дерево работы, её ветка и сессии больше не нужны. Нить solo
+    // остаётся следующей работе репозитория до итога выпуска.
+    if (!t.thread) await kit.discard(repo.id, work.id);
     return sha;
   },
 };

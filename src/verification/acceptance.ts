@@ -6,6 +6,7 @@ import {
   digestOf,
   integrationReuseOn,
   acceptancePhases,
+  soloFlowOn,
   expandGateRefs,
   orderGateScope,
   selectReviewer,
@@ -175,7 +176,11 @@ export type ReceiverPolicy = Pick<ExecutionPolicy, 'repositories' | 'roles' | 'r
   Partial<
     Pick<
       ExecutionPolicy,
-      'integrationReuse' | 'harnessMode' | 'derivedApplicability' | 'trustDerivedRecords'
+      | 'integrationReuse'
+      | 'harnessMode'
+      | 'thinFlow'
+      | 'derivedApplicability'
+      | 'trustDerivedRecords'
     >
   >;
 
@@ -771,7 +776,16 @@ export function resultProblems(result: RunResult, context: ReceiverContext): str
         last('test', phase, gate) ??
         (named.has(gate) ? undefined : last(['not-applicable'] as const, phase, gate)),
     })),
-    { phase, gate: 'independent-review', check: last('review', phase, 'independent-review') },
+    // Поток solo (alpha.79): ревью сдачи нет — независимое ревью у выпуска.
+    ...(soloFlowOn(policy)
+      ? []
+      : [
+          {
+            phase,
+            gate: 'independent-review',
+            check: last('review', phase, 'independent-review'),
+          },
+        ]),
   ]);
   for (const { phase, gate, check } of decisiveAll) {
     // Запись, взятая из кандидата, — PASS интеграции только по правилу

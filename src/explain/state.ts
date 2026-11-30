@@ -1,6 +1,12 @@
 import { HarnessError } from '../contracts/errors.ts';
 import { stageOfStep } from '../control/stage.ts';
-import { blocksWork, harnessModeOf, inputPolicyOf, leadAnswerBasis } from '../contracts/index.ts';
+import {
+  blocksWork,
+  harnessModeOf,
+  inputPolicyOf,
+  leadAnswerBasis,
+  pausedByLead,
+} from '../contracts/index.ts';
 import {
   MAX_NEUTRAL_FAILURES,
   failedBeforeWork,
@@ -769,7 +775,8 @@ function outlookOf(
       case 'awaiting-lead':
         // Условия резервирования разбора; разбор тратит единицу общего бюджета.
         if (
-          !(control.paused && control.pauseReason === 'operator') &&
+          // Пауза ведущего — не пауза человека (P14a-3), как в `Harness.advance`.
+          !(control.paused && control.pauseReason === 'operator' && !pausedByLead(control)) &&
           used < options.repairBudget &&
           w.attempt < options.maxAttempts &&
           r.calls < 1 &&

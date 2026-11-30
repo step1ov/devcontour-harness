@@ -3003,6 +3003,13 @@
         "thin"
       ]
     },
+    "thinFlow": {
+      "type": "string",
+      "enum": [
+        "works",
+        "solo"
+      ]
+    },
     "writeGuard": {
       "type": "object",
       "properties": {

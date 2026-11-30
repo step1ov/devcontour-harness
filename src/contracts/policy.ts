@@ -29,6 +29,7 @@ import {
   gatewaySchema,
   harnessModeSchema,
   releasePolicySchema,
+  thinFlowSchema,
   uiGateSchema,
   writeGuardSchema,
   type HarnessMode,
@@ -675,6 +676,12 @@ export const executionPolicySchema = z.strictObject({
    * `executionDigest`, ни в `isolationDigest`.
    */
   harnessMode: harnessModeSchema.optional(),
+  /**
+   * Поток тонкого режима (alpha.79, `thinFlowSchema`): нет поля — `works`;
+   * `solo` — только при `harnessMode: thin` (`policyIssues`). Не входит ни в
+   * `executionDigest`, ни в `isolationDigest`, как и режим.
+   */
+  thinFlow: thinFlowSchema.optional(),
   /** Граница записи облегчённого режима (`writeGuardSchema`); не входит в digests. */
   writeGuard: writeGuardSchema.optional(),
   /** Окружение попытки облегчённого режима: выделенные порты (`attemptEnvSchema`). */
@@ -758,6 +765,7 @@ export const executionDigest = (policy: ExecutionPolicy) =>
     // Режим, граница записи и приёмка выпуска (alpha.69) — надзор: смена
     // режима не делает согласования устаревшими (решение владельца).
     harnessMode: undefined,
+    thinFlow: undefined,
     writeGuard: undefined,
     release: undefined,
     // Второй проход ревью (alpha.70) — надзор ревью, не условие исполнения.
@@ -798,6 +806,19 @@ export const derivedApplicabilityOn = (policy: {
     : policy.derivedApplicability !== undefined
       ? policy.derivedApplicability === 'on'
       : harnessModeOf(policy) === 'light';
+
+/**
+ * Поток solo тонкого режима (alpha.79): `harnessMode: thin` и `thinFlow:
+ * solo`. Вне тонкого режима поле не действует (и `policyIssues` его отклоняет).
+ */
+export const soloFlowOn = (policy: {
+  harnessMode?: HarnessMode | undefined;
+  thinFlow?: 'works' | 'solo' | undefined;
+}): boolean => policy.harnessMode === 'thin' && policy.thinFlow === 'solo';
+
+/** Отказ `thinFlow: solo` вне тонкого режима (validate и doctor). */
+export const SOLO_OUTSIDE_THIN =
+  'thinFlow: solo действует только в тонком режиме: задайте harnessMode: thin или уберите поле thinFlow';
 
 /** Действующий режим политики: нет поля — `light` (alpha.69). */
 export const harnessModeOf = (policy: { harnessMode?: HarnessMode | undefined }): HarnessMode =>
@@ -1244,6 +1265,15 @@ export function policyIssues(policy: ExecutionPolicy): Issue[] {
   const add = (code: ErrorCode, path: (string | number)[], message: string) =>
     issues.push({ code, path, message });
   const repos = new Map<string, Repo>();
+  if (policy.thinFlow === 'solo' && policy.harnessMode !== 'thin')
+    add('INVALID_INPUT', ['thinFlow'], SOLO_OUTSIDE_THIN);
+  // Ревью выпуска в solo — единственное независимое ревью кода (alpha.79).
+  if (soloFlowOn(policy) && policy.release?.review === 'advisory')
+    add(
+      'INVALID_INPUT',
+      ['release', 'review'],
+      'thinFlow: solo требует обязательного ревью выпуска: ревью сдач в нём нет, и release.review: advisory оставил бы код без независимого ревью — уберите поле или задайте required',
+    );
   // Нижняя граница предела gate не длиннее предела вызова: иначе одна
   // проверка законно переживала бы весь срок вызова, который её запустил.
   if (policy.gateTimeoutFloorMs !== undefined && policy.gateTimeoutFloorMs > policy.runTimeoutMs)

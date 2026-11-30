@@ -7,12 +7,113 @@
 import { pinnedBytes, type ContextSnapshot } from '../contracts/index.ts';
 import { findingsText } from '../engine/prompt.ts';
 import { scopePathList } from '../engine/scope.ts';
-import type { CodeReviewHistory } from '../contracts/index.ts';
+import type { CodeReviewHistory, WorkOrder } from '../contracts/index.ts';
 import { droppedOutputsWriterText } from '../verification/gate-outputs.ts';
 
 /** Правило тонкого режима в запросе новой сессии. */
 export const THIN_WRITER_TEXT =
   'Thin mode: this is the one writer session for the whole work order, and it will be resumed with the controller findings if a handover is rejected. Work like a developer in this worktree: run the gates listed above yourself (the exact commands; only these), fix what fails and repeat until they pass, then hand back (completed=true). The harness commits your worktree, merges it into the current target on a clean checkout (untracked and ignored files such as build output do not travel), reruns these gates there and asks one independent review. Do not switch branches or rewrite history.';
+
+/**
+ * Правило потока solo (alpha.79) в запросе новой сессии вместо
+ * `THIN_WRITER_TEXT`: ревью сдачи нет, тяжёлые наборы исполнитель гоняет сам.
+ * `thread` — сессия нити репозитория (весь выпуск), иначе — своя у работы
+ * (нить занята другой работой). `heavy` — прочие gates репозитория с
+ * командами (замаскированными).
+ */
+export function soloWriterText(
+  thread: boolean,
+  heavy: readonly { id: string; command: readonly string[] }[],
+): string {
+  return [
+    thread
+      ? 'Solo flow: you own the whole release in this repository. This is the one writer session for it: it is resumed after a rejected handover and again for every later work order of this release in this repository (release-review fixes included), in this same worktree.'
+      : 'Solo flow: this is the one writer session for this work order; it is resumed with the reason if a handover is rejected.',
+    'Your attempt environment has real services: ports, the compose project and test secrets (read HARNESS_ATTEMPT_ENV_FILE). Work like a developer in this worktree: run the gates listed above yourself (the exact commands), and before you hand back also run the heavy suites that your change touches (end-to-end, browser, full integration) yourself and fix what fails. The harness commits your worktree, merges it into the current target on a clean checkout (untracked and ignored files such as build output do not travel), reruns only the gates listed above there and accepts without a review of the handover; the full gates and the independent review run once, at release. Hand back (completed=true) only when your gates and the heavy suites you ran pass. Do not switch branches or rewrite history.',
+    heavy.length
+      ? 'Other checks of this repository (heavy suites; run the ones your change touches): ' +
+        heavy
+          .map((g) => `${g.id}: ${g.command.join(' ')}`)
+          .join('; ')
+          .slice(0, 3000)
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+const list = (items: readonly string[]) => items.map((x, i) => `${i + 1}. ${x}`).join('\n');
+
+/** Постановка работы целиком, коротко: для продолжения сессии новой работой нити. */
+export function orderText(order: WorkOrder): string {
+  return [
+    `Work order ${order.id}: ${order.title}`,
+    'Goal:\n' + order.goal.slice(0, 8000),
+    'Acceptance criteria:\n' + list(order.acceptance),
+    'Write scope: ' + order.writeScope.join(', '),
+    order.gates?.length ? 'Gates: ' + order.gates.join(', ') : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+/**
+ * Разница постановок (alpha.79): что изменилось с прошлой сессии — название,
+ * цель, критерии, область записи, gates. Прежняя постановка не записана —
+ * нынешняя целиком.
+ */
+export function orderDiffText(previous: WorkOrder | undefined, order: WorkOrder): string {
+  const head = 'The work order changed since your last turn';
+  if (!previous)
+    return `${head} (the earlier version is not on record). The current work order:\n\n${orderText(order)}`;
+  const parts: string[] = [];
+  if (previous.title !== order.title) parts.push(`Title: "${previous.title}" → "${order.title}"`);
+  if (previous.goal !== order.goal) parts.push('Goal (now):\n' + order.goal.slice(0, 8000));
+  const added = order.acceptance.filter((c) => !previous.acceptance.includes(c));
+  const removed = previous.acceptance.filter((c) => !order.acceptance.includes(c));
+  if (added.length) parts.push('Acceptance criteria added:\n' + list(added));
+  if (removed.length) parts.push('Acceptance criteria removed:\n' + list(removed));
+  const same = (a: readonly string[] = [], b: readonly string[] = []) =>
+    a.length === b.length && a.every((x, i) => x === b[i]);
+  if (!same(previous.writeScope, order.writeScope))
+    parts.push(`Write scope: ${previous.writeScope.join(', ')} → ${order.writeScope.join(', ')}`);
+  if (!same(previous.gates, order.gates))
+    parts.push(
+      `Gates: ${(previous.gates ?? ['all']).join(', ')} → ${(order.gates ?? ['all']).join(', ')}`,
+    );
+  if (!same(previous.regressionGates, order.regressionGates))
+    parts.push(
+      `Regression gates: ${(previous.regressionGates ?? ['none']).join(', ')} → ${(order.regressionGates ?? ['none']).join(', ')}`,
+    );
+  return parts.length
+    ? `${head} (a new approved revision, for example with the owner's answers). What changed:\n\n${parts.join('\n\n')}\n\nWork to the order as it is now; the full current acceptance criteria:\n${list(order.acceptance)}`
+    : `${head}: it was approved again with no change to its title, goal, criteria, write scope or gates. Continue to the same order.`;
+}
+
+/**
+ * Продолжение сессии следующей работой (alpha.79, нить solo): прошлая
+ * работа принята и слита в цель, дерево переключено на ветку новой работы.
+ * `full` — полный запрос новой работы (постановка, gates, заметки, формат
+ * ответа), как у новой сессии.
+ */
+export function nextWorkPrompt(p: {
+  previousWorkId: string;
+  sameWork: boolean;
+  diff?: string;
+  full: string;
+}): string {
+  return [
+    p.sameWork
+      ? `Your previous handover of work order ${p.previousWorkId} was accepted and merged into the target. The order was reopened with a new revision; this worktree is on its branch at the current target, so your accepted work is already in it.`
+      : `Your previous work order ${p.previousWorkId} was accepted and merged into the target. This worktree is now on a new branch for the next work order of this release, started at the current target, so your accepted work is already in it; files outside git (dependencies, build output) are as you left them.`,
+    p.diff ?? '',
+    ENV_CHANGED_TEXT,
+    'The next work order follows in full. Implement it in this worktree, run its gates (and the heavy suites your change touches) until they pass, then hand back with its JSON response format (completed=true).',
+    p.full,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
 
 /** Текст ответов на вопросы исполнителя из закреплённого контекста (`input/<id>.md`). */
 export function answersText(context: ContextSnapshot | undefined, only?: string): string {
@@ -59,6 +160,8 @@ export interface ThinDelta {
   diagnosis?: string;
   /** Новые файлы прошлой сдачи, убранные из кандидата как выходы gates (P11-5). */
   dropped?: string[];
+  /** Постановка изменилась с прошлой сессии (`orderDiffText`, alpha.79). */
+  order?: string;
 }
 
 /**
@@ -115,6 +218,7 @@ export const SCOPE_ONLY_TEXT =
  */
 const scopeOnly = (d: ThinDelta) =>
   d.scope &&
+  !d.order &&
   !d.merged &&
   !d.setupError &&
   !d.answer &&
@@ -126,6 +230,7 @@ const deltaParts = (d: ThinDelta) => [
   d.reason
     ? `${d.stopped ? 'The previous handover did not complete' : 'The previous handover was rejected'}: ${d.reason.slice(0, 2000)}`
     : '',
+  d.order ?? '',
   d.scope ? scopeText(d.scope) : '',
   d.diagnosis ?? '',
   d.dropped?.length ? droppedOutputsWriterText(d.dropped) : '',

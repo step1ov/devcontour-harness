@@ -8,7 +8,13 @@
 // шаблоном движка, ничего своего в текст не добавляет — само сообщение
 // остаётся в `message`.
 
-import type { ControlState, ExecutionPolicy, WorkState } from '../contracts/index.ts';
+import {
+  POLICY_HANDOVER_NOTE,
+  POLICY_HANDOVER_OPERATION,
+  type ControlState,
+  type ExecutionPolicy,
+  type WorkState,
+} from '../contracts/index.ts';
 import type { Engine } from '../engine/engine.ts';
 import type { Actor, NextAction } from '../projections/index.ts';
 import { holdLine } from '../projections/blocker-line.ts';
@@ -24,6 +30,24 @@ export interface PlainBlocker {
 }
 
 type Text = { ru: string; en: string; actor: Actor };
+
+/**
+ * Передача очереди процессу с новой политикой (P14a-2, alpha.79). Под живым
+ * `lead drive` — только ожидание: драйвер сам перезапустит run. Без него run
+ * с новой политикой запускает ведущий, когда прежний выйдет.
+ */
+const handoverText = (ctx: BlockerContext): Text =>
+  ctx.leadDrive
+    ? {
+        ru: 'harness передаёт очередь процессу с новой политикой: идущие попытки доводятся до конца, затем lead drive перезапускает run с ней — шаг человека или ведущего не нужен, только ожидание',
+        en: 'harness hands the queue over to a process with the new policy: running attempts finish, then lead drive restarts the run with it — no human or lead step is needed, only waiting',
+        actor: 'controller',
+      }
+    : {
+        ru: 'harness передаёт очередь процессу с новой политикой: прежний run доводит идущие попытки и выходит, затем ведущий запускает run с новой политикой (run --detach)',
+        en: 'harness hands the queue over to a process with the new policy: the old run finishes its attempts and exits, then the lead starts a run with the new policy (run --detach)',
+        actor: 'lead',
+      };
 
 /**
  * Общий текст кода — когда разновидность не распознана (сообщение хоста,
@@ -208,6 +232,8 @@ export interface BlockerContext {
   active?: boolean;
   /** Ревью плана графа идёт в живом `harness run`: согласование ведёт harness. */
   planReview?: boolean;
+  /** Идёт `lead drive` (P14a-2): передачу очереди он доведёт сам. */
+  leadDrive?: boolean;
 }
 
 function dependencyText(id: string, ctx: BlockerContext): Text {
@@ -320,6 +346,8 @@ function textOf(b: { code: BlockerCode; message: string }, ctx: BlockerContext):
     case 'PAUSED':
       if (m.startsWith('Очередь ждёт подтверждения перенесённой базы'))
         return pauseText({ ...ctx.control, pauseReason: 'base-check' });
+      if (m === `Операция ${POLICY_HANDOVER_OPERATION} применяет политику`)
+        return handoverText(ctx);
       if (/^Операция .+ применяет политику$/.test(m))
         return pauseText({ ...ctx.control, pauseReason: 'reconfigure', pauseFailures: [] });
       if (m.startsWith('Очередь на паузе')) return pauseText(ctx.control);
@@ -345,6 +373,12 @@ function textOf(b: { code: BlockerCode; message: string }, ctx: BlockerContext):
         };
       return blockerCodeText.APPROVAL_REQUIRED;
     case 'APPROVAL_STALE':
+      // Передача очереди записана (P14a-2): ни человеку, ни ведущему делать нечего.
+      if (
+        m.startsWith('Процесс работает не с применённой политикой') &&
+        m.includes(POLICY_HANDOVER_NOTE)
+      )
+        return handoverText(ctx);
       if (m.startsWith('Процесс работает не с применённой политикой'))
         return {
           ru: 'процесс harness работает со старой политикой — перезапустите его с применённой',

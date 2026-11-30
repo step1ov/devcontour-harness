@@ -10,6 +10,8 @@ export interface PlanningInput {
   recommendedTasks?: number;
   /** Тонкий режим (alpha.73): 3–5 работ, `THIN_TASK_SIZE_SECTION` вместо обычного размера. */
   thin?: boolean;
+  /** Поток solo (alpha.79): одна работа на репозиторий, `SOLO_TASK_SIZE_SECTION`. */
+  solo?: boolean;
 }
 export interface PlanningRequest {
   prompt: string;
@@ -44,6 +46,17 @@ export const THIN_TASKS = { min: 3, max: 5 } as const;
 export const THIN_TASK_SIZE_SECTION = `Thin mode: plan ${THIN_TASKS.min}–${THIN_TASKS.max} tasks for the feature. Each task is one long writer session that runs its own gates until they pass, so make each task one coherent user scenario through every layer it needs (API, UI, data, tests). Split only by repository or into parts that are truly independent and can be accepted separately. Each task lists in gates its exact own checks: the gates that prove its acceptance criteria, one gate per suite it owns, never a glob or group that bundles another task's tests. The writer runs exactly these commands, and the harness reruns them on a clean checkout before the review. The slow suites of other tasks that this task must not break go to regressionGates: the harness runs them after the review approves and before accepting; the writer does not run them. Tasks without a path between them in dependsOn run in parallel, so add dependsOn only for a real build or runtime interface: a UI task depends on the API or SDK contract it consumes, not on another UI task. Shared test infrastructure (browser test config, fixtures, test environment helpers) belongs to the earliest contract task or to one small task of its own that the others depend on; never let two tasks that may run in parallel own or extend the same files. Browser test setup that several UI tasks use (the Playwright config, its global setup, shared fixtures and auth state) must be listed in the writePaths of that earliest contract task or of that one small shared task: a shared file in no task's writePaths is invisible to the plan check, and two parallel UI tasks then fail the same browser gate on it. A check that spans two surfaces (data entered in one UI, seen in another) is the release's job; inside a task, seed the data it needs through the API or SDK instead of depending on another UI task.`;
 
 /**
+ * Размер работы потока solo (alpha.79, `thinFlow: solo`): одна работа на
+ * репозиторий — весь выпуск в нём одной связной работой, одна сессия
+ * исполнителя с настоящими службами. `gates` — быстрые проверки сдачи; тяжёлые
+ * наборы исполнитель гоняет сам, полный прогон и ревью — у выпуска.
+ * `regressionGates` поток отклоняет. Совет, не проверка; plan-check советует
+ * `THIN_SOLO_PLAN_SIZE`, когда у репозитория больше одной работы.
+ */
+export const SOLO_TASK_SIZE_SECTION =
+  'Thin mode, solo flow: plan exactly one task per repository that the feature changes. That task is the whole release in its repository as one coherent work through every layer it needs (API, UI, data, tests), built by one writer session that has real services in its environment; never split one repository into several tasks. Tasks of different repositories depend on each other only through a real build or runtime interface (dependsOn). Each task lists in gates the fast handover checks: type check, lint, build, unit tests and the fast acceptance test of the work itself. The harness reruns exactly these on a clean checkout of the merge at every handover and accepts without a review of the handover; the writer runs the heavy suites (end-to-end, browser, full integration) itself before handing over, and the release runs every gate and the independent review once. Do not set regressionGates: the solo flow refuses them.';
+
+/**
  * Область gates задачи (alpha.71): только gates, покрывающие её критерии и
  * затронутые пакеты, — совет, не проверка.
  */
@@ -55,10 +68,15 @@ export const GATE_SCOPE_SECTION =
  * продуктовых строк хоста. Host-инструкции идут отдельным блоком перед brief,
  * brief — последним.
  */
-function sharedSections(facts: PlanningFacts, recommendedTasks: number, thin = false): string[] {
+function sharedSections(
+  facts: PlanningFacts,
+  recommendedTasks: number,
+  thin = false,
+  solo = false,
+): string[] {
   return [
     `Inspect the repository read-only. Propose a small first vertical slice, at most ${recommendedTasks} tasks. Do not edit files, run implementation agents, commit, or mark tasks done. Independent plan review follows; the coordinator handles approval according to project policy.`,
-    thin ? THIN_TASK_SIZE_SECTION : TASK_SIZE_SECTION,
+    solo ? SOLO_TASK_SIZE_SECTION : thin ? THIN_TASK_SIZE_SECTION : TASK_SIZE_SECTION,
     "Declared roles, by repository. A task may only use a role declared for its own repository; no other role exists. Where a role has writePaths, the task's writePaths must lie inside them, or the executor can change nothing. A role marked requiresContract needs an approved contract bound to its task: " +
       JSON.stringify(facts.roles),
     'Configured checks, by repository. A task proves itself with gates: a subset of these that must include a test gate; a named group is referenced as "@name" instead of listing its members, and nothing is inherited implicitly. A task in a library proves its consumers only when it declares them: consumers lists dependent components and their gates or groups, run against the integrated result of the task. Requirements link to a test gate from that same subset: ' +
@@ -85,7 +103,14 @@ function sharedSections(facts: PlanningFacts, recommendedTasks: number, thin = f
 /** Read-only запрос планирования (OP-PLAN-01): чистая функция, модель не вызывает. */
 export function planningRequest(input: PlanningInput): PlanningRequest {
   const { brief, facts } = input;
-  const recommendedTasks = input.recommendedTasks ?? (input.thin ? THIN_TASKS.max : 5);
+  // Поток solo (alpha.79): по работе на репозиторий.
+  const recommendedTasks =
+    input.recommendedTasks ??
+    (input.solo
+      ? Math.min(30, Math.max(1, facts.repositories.length))
+      : input.thin
+        ? THIN_TASKS.max
+        : 5);
   if (!facts.roles.some((r) => r.roles.length > 0))
     throw new HarnessError(
       'INVALID_INPUT',
@@ -97,7 +122,7 @@ export function planningRequest(input: PlanningInput): PlanningRequest {
     throw new HarnessError('INVALID_INPUT', 'recommendedTasks: ожидается целое 1–30');
   const host = (input.hostInstructions ?? []).filter((line) => line.trim() !== '');
   const prompt = [
-    ...sharedSections(facts, recommendedTasks, input.thin),
+    ...sharedSections(facts, recommendedTasks, input.thin, input.solo),
     ...(host.length ? ['Host instructions:\n' + host.join('\n\n')] : []),
     'User brief:\n' + brief,
   ].join('\n\n');

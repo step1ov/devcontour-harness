@@ -72,6 +72,12 @@ import {
 import { keepGateArtifacts } from './gate-artifacts.ts';
 import { uiFailureArtifacts, uiGateEnvironment } from './ui-gates.ts';
 import { ReapedGate } from './reaped.ts';
+import {
+  attemptSecretNames,
+  attemptSecretNote,
+  attemptSecretRejectedText,
+  rejectedAttemptSecrets,
+} from '../environment/attempt-ports.ts';
 import { GATE_TOOL_MISSING, toolMissingFailure, toolMissingVerdict } from './gate-tooling.ts';
 import {
   processListCall,
@@ -1268,6 +1274,33 @@ export class GateTimeout extends TaskFailure {
   }
 }
 
+/**
+ * Имена, которых нет ни в одном файле, изменённом между `base` и `sha`
+ * (P14a-1): правка попытки их не трогала. Отказ git — как будто трогала.
+ */
+async function untouchedNames(root: string, base: string, sha: string, names: string[]) {
+  let changed: string[];
+  try {
+    changed = (await git(root, 'diff', '--name-only', '--no-renames', base, sha))
+      .split('\n')
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+  if (!changed.length) return [...names];
+  if (changed.length > 500) return [];
+  const out: string[] = [];
+  for (const name of names) {
+    // Нет совпадений — git grep выходит с кодом 1 без вывода (`git grep:`).
+    const hits = await git(root, 'grep', '-l', '-F', '-e', name, sha, '--', ...changed).then(
+      (o) => o.trim(),
+      (e: unknown) => (String((e as Error)?.message).trim() === 'git grep:' ? '' : 'error'),
+    );
+    if (!hits) out.push(name);
+  }
+  return out;
+}
+
 /** Что нужно для запуска gate попытки. */
 export interface GateRun {
   policy: Pick<ExecutionPolicy, 'isolation' | 'gateTimeoutFloorMs'> &
@@ -1410,6 +1443,8 @@ export async function runGate(run: GateRun): Promise<EvidenceRecord> {
   let loadBefore: HostLoad | undefined;
   /** Провалы, записанные в JUnit до таймаута: повтор их не отменяет. */
   let timedOutFailures = '';
+  /** Вывод команды gate с маской — для распознавания отвергнутого тестового секрета. */
+  let output = { stdout: '', stderr: '' };
   // Заголовок лога — фактические каталог и argv запуска: digest лога входит в
   // evidence, и запись называет, где и чем проверка исполнялась.
   /** Отказ уборки каталогов завершившейся проверки (`completedCheck`). */
@@ -1491,6 +1526,7 @@ export async function runGate(run: GateRun): Promise<EvidenceRecord> {
     });
     exitCode = result.code;
     log += result.stdout + '\n' + result.stderr;
+    output = { stdout: redact(result.stdout), stderr: redact(result.stderr) };
     // Путь, который после проверки не прочитать, проверка и закрыла: это
     // нарушение области, а не отказ среды (снимок до проверки прочитался).
     let planted: string[] = [];
@@ -2111,13 +2147,41 @@ export async function runGate(run: GateRun): Promise<EvidenceRecord> {
       ...(report?.corpus?.failed.map((c) => c.property) ?? []),
     ];
     const declared = new Set(expected?.properties.map((p) => p.id) ?? []);
-    const message = `${phase}/${run.consumer ? run.consumer + ':' : ''}${gate.id}: ${evidence.summary}`;
+    let message = `${phase}/${run.consumer ? run.consumer + ':' : ''}${gate.id}: ${evidence.summary}`;
     const properties = failing.length
       ? {
           bound: [...new Set(failing.filter((id) => declared.has(id)))],
           unbound: [...new Set(failing.filter((id) => !declared.has(id)))],
         }
       : undefined;
+    // Проверка отвергла тестовый секрет попытки (P14a-1, alpha.79): строка
+    // ошибки называет переменную, значение которой сгенерировал harness
+    // (`Invalid IMGPROXY_KEY`, `IMGPROXY_KEY must …`), а правка попытки
+    // (база..проверяемый SHA) не трогает ни одного файла с этим именем — это
+    // формат значения harness, не дефект кода: ход ведущего
+    // (`gate-environment`), не засчитано. Правка с этим именем (свой
+    // валидатор исполнителя) или неизвестная база — обычный засчитанный
+    // провал с заметкой исполнителю о формате значения.
+    const named =
+      !reaped && kind === 'gate' && !failing.length
+        ? rejectedAttemptSecrets(
+            output.stderr,
+            output.stdout,
+            attemptSecretNames(run.execution.env),
+          )
+        : [];
+    const untouched =
+      named.length && run.trustedBase
+        ? await untouchedNames(root, run.trustedBase, sha, named)
+        : [];
+    if (untouched.length)
+      throw new TaskFailure(
+        'needs-lead',
+        `${message}; ${attemptSecretRejectedText(untouched)}`,
+        undefined,
+        'gate-environment',
+      );
+    if (named.length) message = `${message}; ${attemptSecretNote(named)}`;
     if (reaped) {
       // Потомки команды не остановлены. Провал, который назвала команда
       // (код выхода, упавшие тесты, контрпример свойства), — свидетельство о

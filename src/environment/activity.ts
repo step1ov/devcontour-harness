@@ -9,6 +9,12 @@ export interface TrackedCommand {
   outputBytes: number;
   /** Хвост вывода после маски: в снимок зависания он идёт как есть. */
   tail: string;
+  /**
+   * Последний вывод, который был движением (stdout агента), — до 300 знаков
+   * (P14a-4, alpha.79): по нему зависание writer отличает переподключение
+   * провайдера («Reconnecting…») от молчания посреди работы.
+   */
+  lastMove?: string;
   /** Маска команды: ею закрываются строки команд процессов в снимке. */
   readonly redact?: (text: string) => string;
 }
@@ -49,7 +55,11 @@ export class ActivityScope {
     if (!text) return;
     tracked.outputBytes += Buffer.byteLength(text);
     tracked.tail = (tracked.tail + text).slice(-TAIL);
-    if (moves) this.moved();
+    if (moves) {
+      const last = text.trim().split('\n').at(-1)?.trim();
+      if (last) tracked.lastMove = last.slice(-300);
+      this.moved();
+    }
   }
   end(tracked: TrackedCommand) {
     if (this.running.delete(tracked)) this.moved();

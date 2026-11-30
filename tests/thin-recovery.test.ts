@@ -93,17 +93,32 @@ test('R4: разбор ведущего после отказа — та же с
   assert.match(resume, /rerun your gates in this worktree until they pass/);
 });
 
-test('R4: разбор, затем новая постановка — новая сессия (смена задачи главнее разбора)', async () => {
+// alpha.79: новая постановка той же работы больше не даёт новую сессию —
+// та же сессия продолжается с разницей постановок (так ответ владельца,
+// пришедший новой редакцией, доходит до той же сессии).
+test('alpha.79: разбор, затем новая постановка — та же сессия продолжена с разницей постановок и разбором', async () => {
   const ctx = thin([rec(implement({ 'src/greet.js': wrong })), rec(implement())]);
   await runAll(ctx);
   const [first] = ctx.attempts();
   assert.equal(first!.failureKind, 'gate');
   ctx.engine.diagnose(ctx.work, { cause: 'approach', hypothesis: 'другая строка' });
-  // Постановка, записанная сессией, — уже не согласованная (как после перепланирования).
+  // Постановка, записанная сессией, — уже не согласованная (как после
+  // перепланирования), и в ней новый критерий.
   const { thinFlow: flow } = await import('../src/thin/flow.ts');
   const original = flow.handover;
   flow.handover = (kit, h) =>
-    original(kit, { ...h, work: { ...h.work, approvedDigest: '0'.repeat(64) } });
+    original(kit, {
+      ...h,
+      work: {
+        ...h.work,
+        approvedDigest: '0'.repeat(64),
+        order: {
+          ...h.work.order,
+          title: 'Add a greeting function v2',
+          acceptance: [...h.work.order.acceptance, 'greet() without a name returns Hello, guest!'],
+        },
+      },
+    });
   try {
     ctx.engine.retry(ctx.work, undefined, 'lead');
     await ctx.again();
@@ -113,12 +128,21 @@ test('R4: разбор, затем новая постановка — нова�
   const [, second] = ctx.attempts();
   assert.equal(
     second!.writerSession?.mode,
-    'fresh',
+    'resumed',
     JSON.stringify([second?.status, second?.error]),
   );
-  assert.match(second!.writerSession?.reason ?? '', /постановка работы изменилась/);
-  assert.match(ctx.prompt(1), /Handover summary/);
-  assert.match(ctx.prompt(1), /другая строка/, 'разбор — заметкой полного запроса');
+  assert.equal(second!.writerSession?.id, first!.writerSession?.id);
+  const resume = ctx.prompt(1);
+  assert.doesNotMatch(resume, /Handover summary/);
+  assert.match(resume, /The work order changed since your last turn/);
+  assert.match(resume, /Title: "Add a greeting function" → "Add a greeting function v2"/);
+  assert.match(
+    resume,
+    /Acceptance criteria added:\n1\. greet\(\) without a name returns Hello, guest!/,
+  );
+  assert.doesNotMatch(resume, /Acceptance criteria removed/);
+  assert.match(resume, /другая строка/, 'разбор — в продолжении');
+  assert.match(resume, /got Hi Ada/, 'хвост провала gate в продолжении');
 });
 
 for (const startOver of [false, true])
@@ -238,13 +262,15 @@ test(
     const started = Date.now();
     await runAll(ctx);
     const [first] = ctx.attempts();
-    assert.equal(first!.failureKind, 'stalled', first!.error);
+    // Остановка вызова writer — простой провайдера (P14a-4): отказ окружения
+    // с причиной stalled, не засчитан.
+    assert.equal(first!.failureKind, 'environment', first!.error);
     assert.match(first!.error!, /codex implement в одном вызове 3 раза молчал/);
     assert.equal(first!.liveness?.action, 'stop');
     assert.ok(Date.now() - started < 35_000, 'остановлен до конца вызова');
     assert.ok(first!.writerSession?.id, 'сессия зависшего вызова записана');
-    // Однократный повтор восстановления (repairPolicy.stalled), как его назначает `harness run`.
-    assert.equal(repairPolicy.stalled.action, 'retry');
+    // Однократный повтор восстановления (repairPolicy.environment), как его назначает `harness run`.
+    assert.equal(repairPolicy.environment.action, 'retry');
     ctx.engine.retry(ctx.work, undefined, 'recovery');
     await ctx.again();
     const [, second] = ctx.attempts();
@@ -272,14 +298,76 @@ test(
     const started = Date.now();
     await runAll(ctx);
     const [first] = ctx.attempts();
-    assert.equal(first!.failureKind, 'stalled', first!.error);
-    assert.match(first!.error!, /codex implement в одном вызове 3 раза молчал/);
+    // Порог 1,5 с при обходе раз в секунду: окно замера процессора короче
+    // 90 % молчания — первый эпизод не судится, действует предел эпизодов
+    // (P14a-4). Остановка — отказ окружения, не засчитана.
+    assert.equal(first!.failureKind, 'environment', first!.error);
+    // Под нагрузкой обход может прийти поздно: окно замера покрывает молчание,
+    // и правило первого эпизода (простой без процессора) срабатывает раньше —
+    // это тоже верная остановка; иначе — предел эпизодов.
+    assert.match(
+      first!.error!,
+      /codex implement в одном вызове 3 раза молчал|остановил вызов на первом эпизоде/,
+    );
     assert.ok(Date.now() - started < 20_000, 'остановлен до конца вызова');
     const log = readFileSync(
       join(dirname(first!.liveness!.artifact!), 'implementation', 'runtime.log'),
       'utf8',
     );
     assert.match(log, /stderr\] ERROR codex_models_manager/, 'stderr записан');
+  },
+);
+
+// P14a-4 (alpha.79): writer поработал, затем замолчал целиком — нет stdout,
+// команды инструмента и расхода процессора (в stderr — только служебная
+// строка). Прежде — три эпизода по stalledMs (в пилоте 30 мин) и засчитанная
+// попытка; теперь — остановка на первом эпизоде, отказ окружения `stalled`
+// без засчёта и без паузы очереди, повтор продолжает ту же сессию; второй
+// такой же подряд останавливает работу (repairPolicy.environment).
+test(
+  'P14a-4: молчащий writer без процессора остановлен на первом эпизоде, не засчитан, очередь не на паузе; повтор — та же сессия',
+  { timeout: 120_000 },
+  async () => {
+    // Порог 12 с при обходе раз в секунду: окно замера процессора покрывает
+    // больше 90 % молчания, как при умолчаниях (обход 30 с, порог 600 с).
+    const ctx = thin([{ stderrPulses: { everyMs: 3000, forMs: 90_000 } }, rec(implement())], {
+      runtime: 'codex',
+      policy: (p) => {
+        p.stallSweep = { intervalMs: 1000, quietMs: 2000, stalledMs: 12_000, action: 'report' };
+      },
+    });
+    await runAll(ctx);
+    const [first] = ctx.attempts();
+    assert.equal(first!.failureKind, 'environment', first!.error);
+    assert.match(first!.error!, /на первом эпизоде/);
+    assert.match(first!.error!, /попытка не засчитана/);
+    // Снимок первого эпизода — и он последний: второго эпизода не было.
+    assert.match(first!.liveness?.artifact ?? '', /stall-1\.json$/);
+    assert.equal(existsSync(join(dirname(first!.liveness!.artifact!), 'stall-2.json')), false);
+    const diagnosed = ctx.store
+      .events()
+      .filter((e) => e.type === 'attempt.diagnosed')
+      .at(-1)?.payload as { cause?: string; counted?: boolean } | undefined;
+    assert.deepEqual(
+      { cause: diagnosed?.cause, counted: diagnosed?.counted },
+      {
+        cause: 'stalled',
+        counted: false,
+      },
+    );
+    const work = ctx.engine.read((v) => v.work(ctx.work)!);
+    assert.equal(work.attempt, 0, 'попытка не засчитана');
+    assert.equal(
+      ctx.engine.read((v) => v.control().paused),
+      false,
+      'очередь не на паузе',
+    );
+    ctx.engine.retry(ctx.work, undefined, 'recovery');
+    await ctx.again();
+    const [, second] = ctx.attempts();
+    assert.equal(second!.status, 'succeeded', second!.error);
+    assert.equal(second!.writerSession?.mode, 'resumed');
+    assert.equal(second!.writerSession?.id, first!.writerSession?.id);
   },
 );
 

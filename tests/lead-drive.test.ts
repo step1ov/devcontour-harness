@@ -320,6 +320,127 @@ test('lead drive: новое состояние (пауза первого за�
   paused.store.close();
 });
 
+// P14a-3 (alpha.79): пауза ведущего (`pause --by lead`) — не пауза оператора.
+// Прежде драйвер выходил с кодом owner (20) «очередь на паузе оператора», и
+// оператор снимал собственную паузу ведущего руками.
+test('P14a-3: пауза ведущего — не выход owner: пока попытка идёт, ждём; попыток нет — сессия ведущего «снимите свою паузу»', async () => {
+  const env = engineOf();
+  // Сроки попытки и роли — по настоящим часам: драйвер судит по ним.
+  env.clock.now = Date.now();
+  ready(env.engine, graphOf({ a: [], b: [] }));
+  const a = env.engine.claim('c1')!;
+  env.engine.pause('operator', 'lead');
+  const { dir, promise } = driveOf(env, {}, { idleSessions: 1 });
+  await new Promise((r) => setTimeout(r, 800));
+  assert.deepEqual(sessionFiles(dir), [], 'пока попытка идёт, ведущего не будят');
+  accept(env.engine, a.id, a.token);
+  env.engine.release('c1');
+  const first = await sessionRecord(dir, 1);
+  assert.match(first.stdin, /на вашей паузе \(pause --by lead\), идущих попыток больше нет/);
+  assert.match(first.stdin, /Следующий шаг по explain: lead resume-queue/);
+  const data = await promise;
+  assert.notEqual(data.outcome, 'owner', data.message);
+  assert.equal(data.sessions[0]!.kind, 'stopped');
+  env.store.close();
+
+  // Пауза ведущего уже без попыток при первом ожидании — сразу сессия ведущего.
+  const idle = engineOf();
+  ready(idle.engine, graphOf({ a: [] }));
+  idle.engine.release('c1');
+  idle.engine.pause('operator', 'lead');
+  const second = driveOf(idle, {}, { idleSessions: 1 });
+  const record = await sessionRecord(second.dir, 1);
+  assert.match(record.stdin, /на вашей паузе/);
+  const done = await second.promise;
+  assert.notEqual(done.outcome, 'owner', done.message);
+  idle.store.close();
+
+  // Брошенная попытка: controller умер, срок аренды вышел (часы фикстуры в
+  // прошлом) — пауза ведущего уже слита, драйвер не ждёт её вечно.
+  const orphan = engineOf();
+  ready(orphan.engine, graphOf({ a: [] }));
+  orphan.engine.claim('c1');
+  orphan.engine.pause('operator', 'lead');
+  const third = driveOf(orphan, {}, { idleSessions: 1 });
+  assert.match((await sessionRecord(third.dir, 1)).stdin, /на вашей паузе/);
+  await third.promise;
+  orphan.store.close();
+});
+
+// P14a-2 (alpha.79): прежний controller слил очередь ради новой политики и
+// вышел — драйвер сам запускает run прошлого `run --detach` (тем же вызовом,
+// аргументами и журналом), без сессии ведущего; один раз на запрос передачи.
+test('P14a-2: передача очереди ждёт нового run — драйвер перезапускает прошлый run --detach сам, без сессии ведущего', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [] }));
+  const { Engine: EngineClass } = await import('../src/engine/engine.ts');
+  const { standaloneHost } = await import('../src/engine/standalone.ts');
+  const { SqliteExecutionStore } = await import('../src/storage/sqlite.ts');
+  const next = policyOf(
+    (p: Record<string, unknown>) => (p.budgets = { work: { usd: 100 }, onUnknown: 'stop' }),
+  );
+  const lead = new EngineClass({
+    host: standaloneHost(new SqliteExecutionStore(join(env.dir, 'state.sqlite'), 'test'), next),
+    policy: next,
+    now: () => env.clock.now,
+    policyHandover: true,
+  });
+  assert.throws(() => lead.approve('g', 'agent'), /передача очереди записана/);
+  env.engine.release('c1');
+  // Запись прошлого `run --detach`: вызов — скрипт, который отмечает запуск.
+  const work = mkdtempSync(join(tmpdir(), 'harness-handover-'));
+  const marker = join(work, 'started.json');
+  const script = join(work, 'fake-harness.mjs');
+  writeFileSync(
+    script,
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, JSON.stringify(process.argv.slice(2)));\n`,
+  );
+  writeFileSync(
+    join(env.dir, 'run-detach.json'),
+    JSON.stringify({
+      invocation: [process.execPath, script],
+      args: ['--graph', 'g.json', '--state', env.dir],
+      cwd: work,
+      log: join(work, 'run.log'),
+      pid: 1,
+      at: new Date().toISOString(),
+      confirmed: true,
+    }),
+  );
+  const lines: string[] = [];
+  const { dir, promise } = driveOf(env, {}, { idleSessions: 1, onLog: (l) => lines.push(l) });
+  await promise;
+  assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), [
+    'run',
+    '--graph',
+    'g.json',
+    '--state',
+    env.dir,
+  ]);
+  assert.ok(
+    lines.some((l) => /передача очереди новой политике: .*драйвер запустил run --detach/.test(l)),
+    lines.join('\n'),
+  );
+  // Запуск — один раз на запрос: дальше (run «вышел», передача не применена) — обычная сессия ведущего.
+  assert.equal(
+    lines.filter((l) => /драйвер запустил run --detach/.test(l)).length,
+    1,
+    lines.join('\n'),
+  );
+  assert.ok(sessionFiles(dir).length <= 1);
+  env.store.close();
+});
+
+test('P14a-2: метка идущего lead drive — по ней текст передачи очереди «только ожидание»', async () => {
+  const { leadDriveActive, markLeadDrive } = await import('../src/control/detach.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'harness-drive-mark-'));
+  assert.equal(leadDriveActive(dir), false);
+  const unmark = markLeadDrive(dir);
+  assert.equal(leadDriveActive(dir), true);
+  unmark();
+  assert.equal(leadDriveActive(dir), false);
+});
+
 const ownerPolicy = () =>
   policyOf((p: Record<string, unknown>) => {
     p.inputPolicy = { threshold: 7 };

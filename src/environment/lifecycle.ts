@@ -220,6 +220,8 @@ export interface StepOutcome {
   log?: string;
   /** Пояснение стадии без команды (исход хранилища зависимостей). */
   detail?: string;
+  /** Шаг прошёл, но оставил остатки (`env-down` с `data.ok: false`, P14a-7). */
+  warning?: string;
   /**
    * Подпись сетевого отказа реестра в выводе упавшей установки
    * (`registryFailureLine`) — без сверки входов с базой: только для
@@ -231,6 +233,31 @@ export interface StepOutcome {
    * (промах, отказ сборки seed). Не отказ — и не «пройдено».
    */
   unused?: boolean;
+}
+
+/**
+ * Последний конверт `harness env-down` в выводе шага с `data.ok: false` —
+ * текст остатков (P14a-7, alpha.79); иначе `undefined`. Остатки — заметка
+ * очистки (`cleanup-leftovers` в замерах, `cleanupWarnings` в receipt), а не
+ * отказ: проверенная сдача из-за них не падает, очередь не на паузе.
+ */
+export function envDownRefusal(stdout: string): string | undefined {
+  const lines = stdout.split('\n').filter((l) => l.trimStart().startsWith('{'));
+  for (const line of lines.reverse().slice(0, 20)) {
+    try {
+      const e = JSON.parse(line) as {
+        command?: unknown;
+        data?: { ok?: unknown; project?: unknown; error?: unknown };
+      };
+      if (e.command !== 'env-down') continue;
+      if (e.data?.ok !== false) return undefined;
+      const project = typeof e.data.project === 'string' ? e.data.project : '';
+      return `env-down: стек ${project} не убран (data.ok: false)${typeof e.data.error === 'string' ? ': ' + e.data.error.slice(0, 1000) : ''}`;
+    } catch {
+      /* не конверт */
+    }
+  }
+  return undefined;
 }
 
 export async function runSteps(
@@ -274,6 +301,10 @@ export async function runSteps(
       result.code && !result.timedOut && !signal.aborted
         ? registryFailureLine(step.command, result.code, result.stdout + '\n' + result.stderr)
         : undefined;
+    // `harness env-down` вернул `data.ok: false` (P14a-7, alpha.79): шаг
+    // прошёл (код выхода шага решает), остатки — заметка очистки.
+    const leftovers =
+      !result.code && !result.timedOut ? envDownRefusal(result.stdout) : undefined;
     const failed = Boolean(result.code || result.timedOut || signal.aborted);
     // Причина упавшего шага — в тексте отказа, receipt и smoke, а не только в
     // логе: сигнал процесса и хвост вывода с маской (0.1.0-alpha.68).
@@ -293,6 +324,7 @@ export async function runSteps(
       ...(exitSignal ? { signal: exitSignal } : {}),
       ...(tail ? { tail } : {}),
       ...(registry ? { registryFailure: execution.redact(registry) } : {}),
+      ...(leftovers ? { warning: execution.redact(leftovers).slice(0, 2000) } : {}),
     });
     if (failed) {
       const message =
@@ -730,9 +762,11 @@ async function phaseEnvironment<T>(
   // Упавшие шаги фазы — в receipt (0.1.0-alpha.68): какой шаг, код или
   // сигнал, предел и хвост вывода с маской; teardown — отдельно.
   const failedSteps: StepOutcome[] = [];
+  const warnings: string[] = [];
   const observe = execution.onStep;
   execution.onStep = (s) => {
     if (!s.ok) failedSteps.push(s);
+    if (s.warning) warnings.push(`${s.stage}/${s.id}: ${s.warning}`);
     observe?.(s);
   };
   let result: T | undefined, failure: Error | undefined;
@@ -785,6 +819,14 @@ async function phaseEnvironment<T>(
   const cleanupFailures = failedSteps.filter((s) => s.stage === 'teardown');
   if (stepFailure) receiptFile.data.failure = stepReceipt(stepFailure);
   if (cleanupFailures.length) receiptFile.data.cleanupFailure = cleanupFailures.map(stepReceipt);
+  if (warnings.length) {
+    receiptFile.data.cleanupWarnings = warnings.slice(0, 20);
+    // Видимая заметка в замерах попытки: стадия `cleanup-leftovers` с исходом
+    // `failed`, но без отказа попытки (её отказ гасится здесь).
+    await measure('cleanup-leftovers', () =>
+      Promise.reject(new Error(warnings.join('; ').slice(0, 2000))),
+    ).catch(() => undefined);
+  }
   await writePrivate(receiptPath, JSON.stringify(receiptFile.data, null, 2));
   if (failure) throw failure;
   return result as T;

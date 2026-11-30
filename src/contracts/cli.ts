@@ -857,6 +857,13 @@ export const cliCommands = {
           'Режим harness новой политики (alpha.69): light — по умолчанию (исполнитель и gates на хосте с Docker, браузером и сетью; одна граница — запись только в своё дерево попытки, временный каталог и кеши); strict — прежняя песочница ОС, заморожен, выбор владельца для чужого кода или секретов production (harnessMode: strict); thin (alpha.73) — окружение light, одна сессия исполнителя на работу, сдача на чистом checkout и одно ревью (harnessMode: thin, review.passes.code: off)',
       },
       {
+        name: '--thin-flow',
+        value: 'text',
+        required: false,
+        description:
+          'Поток тонкого режима новой политики (alpha.79), только с --harness-mode thin: works — по умолчанию (3–5 работ, ревью на каждой сдаче); solo — одна работа и одна сессия исполнителя на репозиторий за выпуск, сдача без ревью, полный прогон и ревью у выпуска (thinFlow: solo)',
+      },
+      {
         name: '--recovery',
         value: 'text',
         required: false,
@@ -1895,7 +1902,7 @@ export const cliCommands = {
   },
   'env-down': {
     description:
-      'Убрать сервисы попытки (0.1.0-alpha.70): docker compose down -v --remove-orphans -t 2 под именем проекта попытки, затем (alpha.78) контейнеры и сети с меткой com.docker.compose.project этого проекта hx-*, которые compose не снимает (docker run тестовых помощников), — data.leftovers; для шага teardown',
+      'Убрать сервисы попытки (0.1.0-alpha.70): docker compose down -v --remove-orphans -t 2 под именем проекта попытки, затем (alpha.78) контейнеры и сети с меткой com.docker.compose.project этого проекта hx-*, которые compose не снимает (docker run тестовых помощников), — data.leftovers; сеть, которую держат контейнеры без метки, — после снятия подключённых к ней контейнеров с именем <проект>-… (alpha.79); неудавшаяся уборка — data.ok: false и предупреждение в stderr при коде 0: в шаге teardown остатки — заметка очистки (стадия cleanup-leftovers), не отказ попытки (alpha.79); для шага teardown',
     writes: true,
     idempotency: 'Повтор без стека — без изменений',
     args: [
@@ -1926,7 +1933,7 @@ export const cliCommands = {
   },
   guide: {
     description:
-      'Раздел инструкции ведущего по теме (alpha.71): session (читается первой в каждой сессии), setup, plan, review, run, recovery, release, relay, thin (тонкий режим, alpha.73); печатает текст раздела без конверта, `--json` — конверт с текстом и заголовками; только чтение файлов пакета',
+      'Раздел инструкции ведущего по теме (alpha.71): session (читается первой в каждой сессии), setup, plan, review, run, recovery, release, relay, thin (тонкий режим, alpha.73), solo (поток solo тонкого режима, alpha.79); печатает текст раздела без конверта, `--json` — конверт с текстом и заголовками; только чтение файлов пакета',
     writes: false,
     idempotency: 'Только чтение. Та же версия пакета и тема дают тот же текст',
     args: [
@@ -1935,7 +1942,7 @@ export const cliCommands = {
         value: 'text',
         required: true,
         description:
-          'Тема: session, setup, plan, review, run, recovery, release, relay, thin; можно позиционно: `harness guide run`',
+          'Тема: session, setup, plan, review, run, recovery, release, relay, thin, solo; можно позиционно: `harness guide run`',
       },
       { name: '--json', value: 'flag', required: false, description: 'JSON-конверт вместо текста' },
     ],
@@ -2721,6 +2728,7 @@ export const guideDataSchema = z.strictObject({
     'release',
     'relay',
     'thin',
+    'solo',
   ]),
   title: z.string().min(1).max(300),
   headings: z.array(z.string().max(300)).max(100),

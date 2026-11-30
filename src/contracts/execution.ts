@@ -1158,6 +1158,16 @@ export const pauseReasons = [
 ] as const;
 export type PauseReason = (typeof pauseReasons)[number];
 
+/**
+ * Операция передачи очереди процессу с новой политикой (P14a-2, alpha.79):
+ * её записывает процесс с другой политикой, которому отказал живой
+ * controller прежней. Controller больше не выдаёт попыток, доводит идущие и
+ * выходит; run с новой политикой (под `lead drive` — драйвер сам) применяет её.
+ */
+export const POLICY_HANDOVER_OPERATION = 'policy-handover';
+/** Метка текста отказа и блокировки: передача очереди записана. */
+export const POLICY_HANDOVER_NOTE = 'передача очереди записана';
+
 /** Пауза `operator`, которую поставил ведущий (`pausedBy: lead`). */
 export const pausedByLead = (control: { pauseReason?: PauseReason; pausedBy?: 'lead' }) =>
   control.pauseReason === 'operator' && control.pausedBy === 'lead';
@@ -1741,6 +1751,20 @@ export const localSchemas = {
         }),
       )
       .max(10),
+  }),
+  /**
+   * Нить solo тонкого режима (alpha.79, `thinFlow: solo`): запись у
+   * `@workspace` по ID репозитория — кто взял нить последним (работа и
+   * попытка, `at` — когда) и с какого момента идёт её нынешний отрезок
+   * (`since` — начало попытки, начавшей нить заново: новый выпуск, отменённый
+   * владелец, `--start-over`). Пишет запись фазы `running` той же
+   * транзакцией; читает выбор дерева сдачи (`src/thin/thread.ts`).
+   */
+  'solo-thread': z.strictObject({
+    workId: idSchema,
+    attemptId: z.string().min(1).max(200),
+    at: isoTimeSchema,
+    since: isoTimeSchema,
   }),
   'round-epochs': z.strictObject({
     epochs: z.array(z.strictObject({ at: isoTimeSchema, workId: idSchema })).max(100),

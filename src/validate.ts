@@ -2,6 +2,7 @@ import type { z } from 'zod';
 import {
   roleBinding,
   HarnessError,
+  soloFlowOn,
   executionPolicySchema,
   expandGateRefs,
   graphIssues,
@@ -135,6 +136,14 @@ export function crossIssues(graph: WorkGraph, policy: ExecutionPolicy): CodedIss
     // области; их предпосылки — в одной из двух областей (исполняются после
     // своих gates в том же дереве), свои gates от регрессионных не зависят.
     let regression: string[] = [];
+    // Поток solo (alpha.79): ревью сдачи нет, и регрессионным gates, которые
+    // исполняются после него, места нет — полный прогон делает выпуск.
+    if (order.regressionGates && soloFlowOn(policy))
+      add(
+        'INVALID_INPUT',
+        at('regressionGates'),
+        'thinFlow: solo не исполняет regressionGates: ревью сдачи нет, полный прогон gates и ревью — у выпуска (review-release); уберите regressionGates, а тяжёлые наборы исполнитель гоняет сам перед сдачей',
+      );
     if (order.regressionGates) {
       try {
         regression = expandGateRefs(repo, order.regressionGates);

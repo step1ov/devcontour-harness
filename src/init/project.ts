@@ -174,6 +174,8 @@ export interface InitOptions {
   recovery?: { mode: 'lead' | 'user'; diagnoseAfter?: number; leadResets?: number };
   /** Режим harness новой политики (`--harness-mode`, alpha.69); нет — облегчённый. */
   harnessMode?: 'light' | 'strict' | 'thin';
+  /** Поток тонкого режима (`init --thin-flow`, alpha.79): только с `harnessMode: thin`. */
+  thinFlow?: 'works' | 'solo';
   env?: NodeJS.ProcessEnv;
   probe?: ToolProbe;
 }
@@ -378,6 +380,7 @@ export async function planProject(options: InitOptions): Promise<InitPlanned> {
     ...(options.leadTechnicalAnswers ? { leadTechnicalAnswers: true } : {}),
     ...(options.recovery ? { recovery: options.recovery } : {}),
     ...(options.harnessMode ? { harnessMode: options.harnessMode } : {}),
+    ...(options.thinFlow ? { thinFlow: options.thinFlow } : {}),
   });
   const policyPath = join(root, PROJECT_POLICY_PATH);
   const policy = savedPolicy ?? executionPolicySchema.parse(generated.input);
