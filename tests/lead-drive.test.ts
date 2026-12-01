@@ -137,7 +137,7 @@ function driveOf(
     waitTimeoutMs: 300,
     repeatWaitMs: 300,
     // Проба сети в тестах не ходит в сеть: провайдер «достижим» (alpha.81).
-    probe: async () => true,
+    probe: () => Promise.resolve(true),
     ...extra,
   });
   return { dir, promise };
@@ -197,7 +197,7 @@ function driveLeadOf(
     waitTimeoutMs: 300,
     repeatWaitMs: 300,
     // Проба сети в тестах не ходит в сеть: провайдер «достижим» (alpha.81).
-    probe: async () => true,
+    probe: () => Promise.resolve(true),
     ...extra,
   });
   return { dir, promise };
@@ -1918,11 +1918,10 @@ test('alpha.81: сессия ведущего упала без сети — н�
     {
       idleSessions: 1,
       networkBackoffMs: [20],
-      probe: async () => {
+      probe: () => {
         probes++;
-        if (probes < 3) return false;
-        writeFileSync(join(agentDir, 'net.ok'), '');
-        return true;
+        if (probes >= 3) writeFileSync(join(agentDir, 'net.ok'), '');
+        return Promise.resolve(probes >= 3);
       },
       onLog: (l) => lines.push(l),
     },
@@ -1938,7 +1937,9 @@ test('alpha.81: сессия ведущего упала без сети — н�
   assert.equal(data.sessions[1]!.networkDown, undefined);
   assert.equal(probes, 3, 'проба после каждой паузы, пока сеть не вернулась');
   assert.ok(
-    lines.some((l) => /^сеть недоступна — жду \(сессия 1, код выхода 1: .*error sending request for url/.test(l)),
+    lines.some((l) =>
+      /^сеть недоступна — жду \(сессия 1, код выхода 1: .*error sending request for url/.test(l),
+    ),
     lines.join('\n'),
   );
   assert.ok(lines.includes('сеть вернулась — продолжаю'), lines.join('\n'));
@@ -1952,7 +1953,12 @@ test('alpha.81: сеть недоступна дольше --network-wait — и
   const { promise } = driveOf(
     env,
     { mode: 'network-down' },
-    { idleSessions: 1, networkBackoffMs: [20], networkWaitMs: 200, probe: async () => false },
+    {
+      idleSessions: 1,
+      networkBackoffMs: [20],
+      networkWaitMs: 200,
+      probe: () => Promise.resolve(false),
+    },
   );
   const data = await promise;
   assert.equal(data.outcome, 'environment', data.message);
@@ -1975,7 +1981,7 @@ test('alpha.81: упавшая сессия без признаков сети �
       idleSessions: 1,
       networkBackoffMs: [20],
       networkWaitMs: 150,
-      probe: async () => (probes++, false),
+      probe: () => (probes++, Promise.resolve(false)),
     },
   ).promise;
   assert.equal(down.outcome, 'environment', down.message);
@@ -1991,7 +1997,10 @@ test('alpha.81: недоступность — по stderr и событию о�
   const started = { type: 'thread.started', thread_id: 't-1' };
   assert.match(
     providerUnreachableOf(
-      ...sessionOutput([started], 'WARN x\nERROR failed to refresh available models: request timed out\n'),
+      ...sessionOutput(
+        [started],
+        'WARN x\nERROR failed to refresh available models: request timed out\n',
+      ),
     ) ?? '',
     /request timed out/,
   );
@@ -2011,7 +2020,10 @@ test('alpha.81: недоступность — по stderr и событию о�
         started,
         {
           type: 'item.completed',
-          item: { type: 'command_execution', aggregated_output: 'connect ECONNREFUSED 127.0.0.1:5432' },
+          item: {
+            type: 'command_execution',
+            aggregated_output: 'connect ECONNREFUSED 127.0.0.1:5432',
+          },
         },
       ]),
     ),

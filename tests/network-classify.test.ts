@@ -168,7 +168,11 @@ test('alpha.81: недоступный провайдер codex — environment 
     'stream disconnected before completion: error sending request',
   ])
     assert.equal(providerUnreachable(runtime(reason)), true, reason);
-  for (const reason of ['the build timed out', 'test "request timed outs" failed', 'Selected model is at capacity'])
+  for (const reason of [
+    'the build timed out',
+    'test "request timed outs" failed',
+    'Selected model is at capacity',
+  ])
     assert.equal(providerUnreachable(runtime(reason)), false, reason);
   assert.equal(kindOf(runtime('the build timed out')), 'unknown');
   // Лимит провайдера рядом с сетевым текстом — отказ провайдера.

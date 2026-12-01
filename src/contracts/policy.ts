@@ -34,7 +34,11 @@ import {
   writeGuardSchema,
   type HarnessMode,
 } from './light.ts';
-import { reviewPassesPolicySchema, sensitiveLabelOf, type ReviewPassesPolicy } from './review-passes.ts';
+import {
+  reviewPassesPolicySchema,
+  sensitiveLabelOf,
+  type ReviewPassesPolicy,
+} from './review-passes.ts';
 
 const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 /** Переменные `HARNESS_*` и исторические `DEVCONTOUR_*` задаёт сам harness, не политика. */

@@ -223,7 +223,10 @@ test('поток works прежний: принятая работа убира�
   assert.equal(ctx.calls('codex', 'reviewer'), 3, 'ревью плана и по ревью на сдачу');
   assert.match(ctx.prompt(0), /Thin mode: this is the one writer session/);
   assert.match(
-    ctx.h().status().works.find((w) => w.id === 'add-farewell')!.stage!.line,
+    ctx
+      .h()
+      .status()
+      .works.find((w) => w.id === 'add-farewell')!.stage.line,
     /^add-farewell: принято;/,
     'поток works: строка итога без «ревью — на выпуске»',
   );
@@ -582,7 +585,10 @@ test('solo (alpha.81): чувствительная работа — ревью 
   const record = a!.evidence.find((e) => e.kind === 'review')!;
   assert.equal(record.reviewPasses?.mode, 'always');
   assert.equal(record.reviewPasses?.sensitive, 'payments');
-  assert.match(ctx.prompt(0), /labelled "payments": sensitive works are reviewed at every handover/);
+  assert.match(
+    ctx.prompt(0),
+    /labelled "payments": sensitive works are reviewed at every handover/,
+  );
   assert.doesNotMatch(ctx.prompt(0), /accepts without a review of the handover/);
   // Проверка у получателя: чувствительная работа требует записи ревью и в solo.
   const read = (work: string) =>
@@ -613,7 +619,7 @@ test('solo (alpha.81): чувствительная работа — ревью 
   // Честная строка итога: обычная работа solo принята механическими
   // проверками сдачи, ревью — у выпуска; чувствительная — с ревью сдачи.
   const status = ctx.h().status();
-  const line = (id: string) => status.works.find((w) => w.id === id)!.stage!;
+  const line = (id: string) => status.works.find((w) => w.id === id)!.stage;
   assert.match(line('add-farewell').line, /^add-farewell: принято \(ревью — на выпуске\);/);
   assert.match(line('add-farewell').lineEn, /^add-farewell: accepted \(review at release\);/);
   assert.match(line('add-greeting').line, /^add-greeting: принято;/);
@@ -639,5 +645,8 @@ test('solo (alpha.81): review.passes.sensitiveLabels задаёт свои ме�
   assert.equal(a!.status, 'succeeded', a!.error);
   assert.equal(b!.status, 'succeeded', b!.error);
   assert.ok(a!.evidence.some((e) => e.kind === 'review' && e.passed));
-  assert.equal(b!.evidence.some((e) => e.kind === 'review'), false);
+  assert.equal(
+    b!.evidence.some((e) => e.kind === 'review'),
+    false,
+  );
 });
