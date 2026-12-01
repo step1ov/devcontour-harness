@@ -3497,9 +3497,12 @@ export class Engine {
         // засчитан как попытка.
         // Недоступный провайдер (alpha.81) — свой счёт подряд и свой предел
         // (`PROVIDER_BACKOFF_MS`), общий предел незасчитанных отказов не тратит.
-        ...(unreachable && !interrupted
-          ? { providerUnreachable: (w.providerUnreachable ?? 0) + 1 }
-          : { providerUnreachable: undefined }),
+        // Прерванная штатной остановкой попытка счёт не меняет.
+        ...(interrupted
+          ? {}
+          : unreachable
+            ? { providerUnreachable: (w.providerUnreachable ?? 0) + 1 }
+            : { providerUnreachable: undefined }),
         ...(uncounted(kind, blocked, uncountedStop) && !blocked && !interrupted && !unreachable
           ? { neutralFailures: (w.neutralFailures ?? 0) + 1 }
           : {}),

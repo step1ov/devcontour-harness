@@ -1364,7 +1364,12 @@ export class Harness {
           this.workflows.finish(job);
           continue;
         }
-        await this.providerBackoff(job, graphId);
+        // Пауза прервана (пауза очереди, остановка, утрата роли): повтора нет,
+        // работа остаётся как есть, задание ждёт следующего run.
+        if (!(await this.providerBackoff(job, graphId))) {
+          this.workflows.finish(job, true);
+          return;
+        }
         if ((await this.recoverProperties(job, graphId)) || this.repair(job, graphId)) {
           this.workflows.finish(job, true);
           continue;
@@ -1392,7 +1397,7 @@ export class Harness {
     const wait = this.engine.read((v) =>
       providerBackoffMs(v, v.works(graphId), this.engine.clock(), schedule),
     );
-    if (wait <= 0) return;
+    if (wait <= 0) return true;
     try {
       this.workflows.note(
         job,
@@ -1401,7 +1406,7 @@ export class Harness {
     } catch {
       /* запись — пояснение, не условие паузы */
     }
-    await this.runner.hold(wait);
+    return this.runner.hold(wait);
   }
 
   /**

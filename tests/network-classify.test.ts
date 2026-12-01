@@ -147,7 +147,6 @@ test('NET08: «timeout=false» в сообщении шага — не прев�
 test('alpha.81: недоступный провайдер — одно правило для вызова runtime; причину provider-unreachable ставит только runner; отказ до старта — preflight', () => {
   for (const reason of [
     'workspace routing discovery timed out',
-    'codex_models_manager::manager: failed to refresh available models: request timed out',
     'error sending request for url (https://chatgpt.com/backend-api/codex/responses)',
     'ERROR: Request timed out',
   ]) {
@@ -177,9 +176,17 @@ test('alpha.81: недоступный провайдер — одно прав�
     'the build timed out',
     'test "request timed outs" failed',
     'Selected model is at capacity',
+    // Шум codex и при сети — и вся строка, и часть отказа через «; ».
+    'codex_models_manager::manager: failed to refresh available models: request timed out',
+    'exit; failed to refresh available models: request timed out',
   ])
     assert.equal(providerUnreachable(runtime(reason)), false, reason);
   assert.equal(kindOf(runtime('the build timed out')), 'unknown');
+  assert.equal(
+    kindOf(runtime('failed to refresh available models: request timed out')),
+    'unknown',
+    'шум обновления моделей — не сеть: отказ засчитан',
+  );
   assert.equal(kindOf(runtime('Rate limit reached; request timed out')), 'provider-auth');
   // Runtime не начал вызов (недоступен) — отказ до работы, как прежде.
   const before = 'codex: runtime недоступен: код 1: workspace routing discovery timed out';

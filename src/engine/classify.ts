@@ -76,8 +76,21 @@ const providerStream = (message: string) =>
  */
 const providerOffline = (message: string) =>
   /workspace routing discovery timed out|\brequest timed out\b|error sending request for url/i.test(
-    message,
+    withoutNoise(message),
   );
+
+/**
+ * Текст без строк, которые о сети провайдера не говорят: локальный адрес
+ * (отказ соединения с сервером MCP или приложения) и обновление списка
+ * моделей codex («failed to refresh available models: request timed out» —
+ * шум и при сети). Отказ runtime — одна строка: части через «; » и « | » —
+ * тоже отдельные строки.
+ */
+const withoutNoise = (full: string) =>
+  full
+    .split(/\n|; | \| /)
+    .filter((l) => !LOOPBACK.test(l) && !MODELS_REFRESH.test(l))
+    .join('\n');
 
 /**
  * Отказ вызова runtime из-за недоступного провайдера (alpha.81) — одно
@@ -92,12 +105,7 @@ const providerOffline = (message: string) =>
  * классифицируются как прежде.
  */
 export const providerUnreachable = (full: string) => {
-  // Строка с локальным адресом (отказ соединения с сервером MCP или
-  // приложения) — не сеть провайдера.
-  const message = full
-    .split('\n')
-    .filter((l) => !LOOPBACK.test(l))
-    .join('\n');
+  const message = withoutNoise(full);
   return (
     providerOffline(message) ||
     transportFailure(message) ||
@@ -106,6 +114,9 @@ export const providerUnreachable = (full: string) => {
     )
   );
 };
+
+/** Шум codex и при сети: обновление списка моделей не удалось. */
+export const MODELS_REFRESH = /failed to refresh available models/i;
 
 /** Локальный адрес в строке: 127.x, localhost, 0.0.0.0, [::1]:порт. */
 export const LOOPBACK = /\b(?:127\.\d+\.\d+\.\d+|localhost|0\.0\.0\.0)\b|\[?::1\]?:\d/i;

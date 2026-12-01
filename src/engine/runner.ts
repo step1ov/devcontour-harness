@@ -910,11 +910,12 @@ export class Runner {
    * Подождать `ms`, продлевая роль controller (alpha.81, пауза перед
    * повтором после недоступного провайдера): очередь не выглядит брошенной.
    * Роль утрачена, очередь на паузе или штатная остановка (`stop`) —
-   * ожидание не начинается или кончается сразу.
+   * ожидание не начинается или кончается сразу: false (повтора не будет).
    */
-  async hold(ms: number) {
+  async hold(ms: number): Promise<boolean> {
     const paused = () => this.engine.read((v) => v.control().paused);
-    if (ms <= 0 || this.stopped || paused() || !this.engine.lead(this.owner)) return;
+    if (ms <= 0) return true;
+    if (this.stopped || paused() || !this.engine.lead(this.owner)) return false;
     const controller = new AbortController();
     this.holding = controller;
     const timer = setInterval(
@@ -935,6 +936,7 @@ export class Runner {
       clearInterval(timer);
       if (this.holding === controller) this.holding = undefined;
     }
+    return !controller.signal.aborted;
   }
 
   /** Освободить роль controller: процесс больше не ведёт очередь. */

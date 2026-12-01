@@ -2066,7 +2066,7 @@ test('ревью alpha.81 HIGH-1: шум «failed to refresh available models» 
   env.store.close();
 });
 
-test('ревью alpha.81 MEDIUM-2: сеть вернулась — простой сети и номер паузы начинаются заново', async () => {
+test('ревью alpha.81 MEDIUM-2: проба прошла — паузы снова с первой, срок простоя идёт до сессии не из-за сети', async () => {
   const env = engineOf();
   ready(env.engine, graphOf({ a: [] }));
   const answers = [false, true, false, true];
@@ -2078,7 +2078,7 @@ test('ревью alpha.81 MEDIUM-2: сеть вернулась — просто
     {
       idleSessions: 1,
       networkBackoffMs: [150, 5000],
-      networkWaitMs: 280,
+      networkWaitMs: 4000,
       probe: () => {
         const next = answers.shift() ?? true;
         if (!answers.length) writeFileSync(join(agentDir, 'net.ok'), '');
@@ -2088,15 +2088,38 @@ test('ревью alpha.81 MEDIUM-2: сеть вернулась — просто
     },
   );
   agentDir = dir;
+  const started = Date.now();
   const data = await promise;
-  // Без сброса второй простой продолжил бы срок первого (environment) и
-  // ждал бы вторую паузу (5 с).
+  // Без сброса паузы второй простой ждал бы 5 с (вторая пауза) и упёрся бы в срок.
   assert.equal(data.outcome, 'no-progress', data.message + '\n' + lines.join('\n'));
+  assert.ok(Date.now() - started < 3500, 'вторая пауза — снова первая (150 мс)');
   assert.deepEqual(
     data.sessions.map((s) => s.networkDown === true),
     [true, true, false],
   );
   assert.equal(lines.filter((l) => l === 'сеть вернулась — продолжаю').length, 2);
+  env.store.close();
+});
+
+test('ревью alpha.81: мигающая сеть (проба проходит, сессия снова без сети) — не бесконечно: после 6 сессий подряд исход environment', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [] }));
+  let n = 0;
+  const data = await driveOf(
+    env,
+    { mode: 'network-down' },
+    {
+      idleSessions: 1,
+      maxSessions: 2,
+      networkBackoffMs: [10],
+      // После сессии — нет сети, после паузы — есть.
+      probe: () => Promise.resolve(n++ % 2 === 1),
+    },
+  ).promise;
+  assert.equal(data.outcome, 'environment', data.message);
+  assert.equal(data.sessions.length, 7);
+  assert.ok(data.sessions.every((s) => s.networkDown));
+  assert.match(data.message, /^7 сессий ведущего подряд упали без сети/);
   env.store.close();
 });
 
@@ -2156,6 +2179,75 @@ test('ревью alpha.81 MEDIUM-3: проба через HTTP-прокси (CON
     await providerReachable(['api.openai.com'], { HTTPS_PROXY: 'not a url' }),
     undefined,
   );
+  // Ревью alpha.81: прокси принял и закрыл без ответа, или прислал байты без
+  // конца строки и закрыл — проба кончается false, а не висит.
+  const silent = await proxy('');
+  let t = Date.now();
+  assert.equal(
+    await providerReachable(['api.openai.com'], { HTTPS_PROXY: silent.url }, 3000),
+    false,
+  );
+  assert.ok(Date.now() - t < 2500, 'закрытие — сразу false');
+  silent.close();
+  const partial = await proxy('HTTP/1.1 2');
+  assert.equal(
+    await providerReachable(['api.openai.com'], { HTTPS_PROXY: partial.url }, 3000),
+    false,
+  );
+  partial.close();
+  // Прокси молчит и не закрывает — абсолютный срок.
+  const { createServer: listen } = await import('node:net');
+  const mute = listen(() => {});
+  await new Promise<void>((r) => mute.listen(0, '127.0.0.1', r));
+  t = Date.now();
+  assert.equal(
+    await providerReachable(
+      ['api.openai.com'],
+      { HTTPS_PROXY: `http://127.0.0.1:${(mute.address() as { port: number }).port}` },
+      300,
+    ),
+    false,
+  );
+  assert.ok(Date.now() - t < 2000);
+  mute.close();
+  // 407 — решить нельзя; неразбираемые учётные данные — тоже.
+  const auth = await proxy('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+  assert.equal(await providerReachable(['api.openai.com'], { HTTPS_PROXY: auth.url }), undefined);
+  auth.close();
+  assert.equal(
+    await providerReachable(['api.openai.com'], { HTTPS_PROXY: 'http://u:%E0%A4%A@127.0.0.1:1' }),
+    undefined,
+  );
+  // NO_PROXY: хост пробы — напрямую, мимо прокси.
+  const bypassed = await proxy('HTTP/1.1 200 Connection established\r\n\r\n');
+  assert.equal(
+    await providerReachable(
+      ['nonexistent.invalid'],
+      { HTTPS_PROXY: bypassed.url, NO_PROXY: '.invalid' },
+      2000,
+    ),
+    false,
+    'мимо прокси: прямое соединение с несуществующим хостом не удалось',
+  );
+  assert.deepEqual(bypassed.seen, [], 'прокси не спрашивали');
+  bypassed.close();
+  // IPv6-адрес прокси в скобках.
+  const v6 = await new Promise<{ port: number; close: () => void } | undefined>((done) => {
+    const server = listen((socket) =>
+      socket.once('data', () => socket.end('HTTP/1.1 200 Connection established\r\n\r\n')),
+    );
+    server.once('error', () => done(undefined));
+    server.listen(0, '::1', () =>
+      done({ port: (server.address() as { port: number }).port, close: () => server.close() }),
+    );
+  });
+  if (v6) {
+    assert.equal(
+      await providerReachable(['api.openai.com'], { HTTPS_PROXY: `http://[::1]:${v6.port}` }, 2000),
+      true,
+    );
+    v6.close();
+  }
 });
 
 test('ревью alpha.81 MEDIUM-3: пробы нет — решают признаки: с признаками ждать сеть, без них — обычный простой', async () => {
@@ -2181,5 +2273,26 @@ test('ревью alpha.81 MEDIUM-3: пробы нет — решают приз�
   ).promise;
   assert.equal(plain.outcome, 'no-progress');
   assert.equal(plain.sessions[0]!.networkDown, undefined);
+  env.store.close();
+});
+
+test('ревью alpha.81: зависшая проба не держит драйвер — сигнал кончает его исходом aborted', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [] }));
+  const abort = new AbortController();
+  const { promise } = driveOf(
+    env,
+    { code: 1 },
+    {
+      idleSessions: 1,
+      signal: abort.signal,
+      probe: () => {
+        setTimeout(() => abort.abort(), 50);
+        return new Promise<boolean>(() => {});
+      },
+    },
+  );
+  const data = await promise;
+  assert.equal(data.outcome, 'aborted');
   env.store.close();
 });

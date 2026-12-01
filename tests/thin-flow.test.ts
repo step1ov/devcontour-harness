@@ -592,7 +592,9 @@ test('alpha.81: провайдер недоступен (workspace routing disco
 });
 
 test('alpha.81: провайдер недоступен подряд — свой предел пауз (5), общий предел незасчитанных отказов и бюджет восстановлений не тратятся; затем остановка для ведущего', async () => {
-  const down = { providerError: 'failed to refresh available models: request timed out' };
+  const down = {
+    providerError: 'stream disconnected before completion: workspace routing discovery timed out',
+  };
   const ctx = thin({
     writer: 'codex',
     vendor: 'same-vendor-allowed',
@@ -625,6 +627,88 @@ test('alpha.81: провайдер недоступен подряд — сво�
   assert.equal(
     ctx.h().engine.read((v) => v.work(ctx.work)!.providerUnreachable),
     undefined,
+  );
+});
+
+test('ревью alpha.81: падение writer, чья причина — шум обновления моделей codex, — засчитанный отказ, не недоступный провайдер', async () => {
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    maxAttempts: 1,
+    scenario: {
+      writer: [
+        {
+          providerError:
+            'codex_models_manager::manager: failed to refresh available models: request timed out',
+        },
+      ],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [a] = ctx.attempts();
+  assert.equal(a!.failureKind, 'unknown', a!.error);
+  const work = ctx.h().engine.read((v) => v.work(ctx.work)!);
+  assert.equal(work.attempt, 1, 'попытка засчитана');
+  assert.equal(work.providerUnreachable, undefined);
+});
+
+/** Ждать условия опросом (до 20 с). */
+async function until(check: () => boolean) {
+  const end = Date.now() + 20_000;
+  while (!check()) {
+    if (Date.now() > end) throw new Error('условие не наступило');
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+test('ревью alpha.81: штатная остановка на паузе перед повтором — повтора нет, работа как есть', async () => {
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    providerBackoffMs: [60_000],
+    scenario: {
+      writer: [{ providerError: 'workspace routing discovery timed out' }, rec(implement())],
+      reviewer: approve(),
+    },
+  });
+  const started = Date.now();
+  const running = ctx.run();
+  await until(() => ctx.h().engine.read((v) => v.work(ctx.work)!.status === 'failed'));
+  await new Promise((r) => setTimeout(r, 200));
+  await ctx.h().runner.stop();
+  await running;
+  assert.ok(Date.now() - started < 30_000, 'пауза прервана');
+  assert.equal(ctx.attempts().length, 1, 'повтора нет');
+  const work = ctx.h().engine.read((v) => v.work(ctx.work)!);
+  assert.equal(work.status, 'failed');
+  assert.equal(work.providerUnreachable, 1);
+});
+
+test('ревью alpha.81: попытка, прерванная штатной остановкой, счёт недоступного провайдера не обнуляет', async () => {
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    providerBackoffMs: [10],
+    scenario: {
+      writer: [
+        { providerError: 'workspace routing discovery timed out' },
+        { ...rec(implement()), sleepMs: 10_000 },
+      ],
+      reviewer: approve(),
+    },
+  });
+  const running = ctx.run();
+  await until(() => ctx.h().engine.read((v) => v.attempts(ctx.work).length === 2));
+  await new Promise((r) => setTimeout(r, 300));
+  await ctx.h().runner.stop();
+  // После остановки drain может отказать CONTROLLER_BUSY — роль отдана.
+  await running.catch(() => undefined);
+  const [, second] = ctx.attempts();
+  assert.equal(second!.interrupted, 'shutdown', JSON.stringify(second));
+  assert.equal(
+    ctx.h().engine.read((v) => v.work(ctx.work)!.providerUnreachable),
+    1,
   );
 });
 
