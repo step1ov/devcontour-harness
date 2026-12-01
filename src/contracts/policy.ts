@@ -34,7 +34,7 @@ import {
   writeGuardSchema,
   type HarnessMode,
 } from './light.ts';
-import { reviewPassesPolicySchema } from './review-passes.ts';
+import { reviewPassesPolicySchema, sensitiveLabelOf, type ReviewPassesPolicy } from './review-passes.ts';
 
 const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 /** Переменные `HARNESS_*` и исторические `DEVCONTOUR_*` задаёт сам harness, не политика. */
@@ -815,6 +815,22 @@ export const soloFlowOn = (policy: {
   harnessMode?: HarnessMode | undefined;
   thinFlow?: 'works' | 'solo' | undefined;
 }): boolean => policy.harnessMode === 'thin' && policy.thinFlow === 'solo';
+
+/**
+ * Независимое ревью сдачи (alpha.81). Вне потока solo — всегда; в solo —
+ * только у чувствительной работы (метка из `review.passes.sensitiveLabels`,
+ * без поля — `SENSITIVE_WORK_LABELS`): её сдача проходит то же ревью, что в
+ * потоке works, второй проход — по режиму `sensitive`. Одно правило для
+ * сдачи (`thinFlow.verify`), приёмки движка и проверки у получателя.
+ */
+export const handoverReviewOn = (
+  policy: {
+    harnessMode?: HarnessMode | undefined;
+    thinFlow?: 'works' | 'solo' | undefined;
+    review?: { passes?: ReviewPassesPolicy | undefined } | undefined;
+  },
+  labels: readonly string[] | undefined,
+): boolean => !soloFlowOn(policy) || sensitiveLabelOf(policy.review?.passes, labels) !== undefined;
 
 /** Отказ `thinFlow: solo` вне тонкого режима (validate и doctor). */
 export const SOLO_OUTSIDE_THIN =

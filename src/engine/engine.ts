@@ -94,7 +94,7 @@ import {
   hostEnvironment,
   acceptancePhases,
   harnessModeOf,
-  soloFlowOn,
+  handoverReviewOn,
   strictSandbox,
   PROPOSAL_LIMITS,
   RESEARCH_LIMIT,
@@ -3148,7 +3148,8 @@ export class Engine {
         }
       // Поток solo тонкого режима (alpha.79): ревью сдачи нет — независимое
       // ревью делает выпуск (`review-release`) один раз на принятой цели.
-      if (!soloFlowOn(this.policy))
+      // Чувствительная работа (alpha.81) — ревью сдачи, как в потоке works.
+      if (handoverReviewOn(this.policy, w.order.labels))
         for (const phase of acceptancePhases(this.policy))
           if (
             !last(

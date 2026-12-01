@@ -44,6 +44,19 @@ export interface ReviewPassChoice {
   sensitive?: string;
 }
 
+/**
+ * Чувствительная метка работы (`sensitiveLabels`, без поля —
+ * `SENSITIVE_WORK_LABELS`): первая метка работы из списка, иначе undefined.
+ */
+export function sensitiveLabelOf(
+  passes: ReviewPassesPolicy | undefined,
+  labels: readonly string[] | undefined,
+): string | undefined {
+  const object = typeof passes === 'object' ? passes : undefined;
+  const sensitive: readonly string[] = object?.sensitiveLabels ?? SENSITIVE_WORK_LABELS;
+  return labels?.find((l) => sensitive.includes(l));
+}
+
 /** Действующий режим второго прохода для ревью кода попытки или приёмки выпуска. */
 export function reviewPassModeOf(
   passes: ReviewPassesPolicy | undefined,
@@ -54,8 +67,7 @@ export function reviewPassModeOf(
     return object?.release
       ? { mode: object.release, source: 'policy' }
       : { mode: 'always', source: 'default' };
-  const labels: readonly string[] = object?.sensitiveLabels ?? SENSITIVE_WORK_LABELS;
-  const sensitive = subject.labels?.find((l) => labels.includes(l));
+  const sensitive = sensitiveLabelOf(passes, subject.labels);
   if (sensitive)
     return object?.sensitive
       ? { mode: object.sensitive, source: 'policy', sensitive }

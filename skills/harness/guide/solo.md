@@ -22,7 +22,12 @@ The default flow (`works`, no field) is unchanged.
   writer is told it owns the release, has real services and must run the
   heavy suites its change touches before handing over.
 - **A handover** is the thin handover without the review: own gates on a
-  clean checkout of the merge, consumers, requirements, then the CAS. A gate
+  clean checkout of the merge, consumers, requirements, then the CAS.
+  **Sensitive works are reviewed at handover** (alpha.81): a work labelled
+  with one of `review.passes.sensitiveLabels` (default `security`,
+  `payments`, `auth`) gets the per-handover independent review as in the
+  works flow, its second pass per `review.passes.sensitive` (default
+  `always`). Label such works when you register them. A gate
   outside the order whose definition the work changed (its runner config,
   `--config` file or `package.json` script) runs there too, after the own
   gates (stage `integration-gate-config-changed:<gate>`).
@@ -32,6 +37,11 @@ The default flow (`works`, no field) is unchanged.
   branch at the current target and **resumes the same session** with the
   full new order. `release done`, cancelling its last work and
   `retry --start-over` discard the thread.
+- **"Accepted" means the mechanical handover checks passed**, not
+  "reviewed": a plain solo work is reviewed only by the approved release
+  review of its repository. Until then `status` shows it as
+  «принято (ревью — на выпуске)» / "accepted (review at release)". Do not
+  report the release as reviewed before `review-release` approves it.
 - **Release, as usual:** `review-release` (the full gates and the release
   review with its second pass). Findings → one fixes work per repository per
   round; it continues the same writer session by itself. Then

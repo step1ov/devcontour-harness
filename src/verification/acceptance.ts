@@ -6,7 +6,7 @@ import {
   digestOf,
   integrationReuseOn,
   acceptancePhases,
-  soloFlowOn,
+  handoverReviewOn,
   expandGateRefs,
   orderGateScope,
   selectReviewer,
@@ -776,8 +776,9 @@ export function resultProblems(result: RunResult, context: ReceiverContext): str
         last('test', phase, gate) ??
         (named.has(gate) ? undefined : last(['not-applicable'] as const, phase, gate)),
     })),
-    // Поток solo (alpha.79): ревью сдачи нет — независимое ревью у выпуска.
-    ...(soloFlowOn(policy)
+    // Поток solo (alpha.79): ревью сдачи нет — независимое ревью у выпуска;
+    // у чувствительной работы (alpha.81) ревью сдачи требуется, как в works.
+    ...(!handoverReviewOn(policy, order.labels)
       ? []
       : [
           {
