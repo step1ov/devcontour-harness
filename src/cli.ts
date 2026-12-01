@@ -597,6 +597,7 @@ const options = {
   'idle-sessions': { type: 'string' },
   'session-timeout': { type: 'string' },
   'repeat-wait': { type: 'string' },
+  'network-wait': { type: 'string' },
   detach: { type: 'boolean' },
   waiting: { type: 'string' },
   log: { type: 'string' },
@@ -633,6 +634,7 @@ const flagOwners = {
   'idle-sessions': ['lead-drive'],
   'session-timeout': ['lead-drive'],
   'repeat-wait': ['lead-drive'],
+  'network-wait': ['lead-drive'],
   detach: ['run-detach', 'review-release-detach'],
   waiting: ['lead-end'],
   log: ['lead-drive', 'run-detach', 'review-release-detach'],
@@ -1745,6 +1747,14 @@ async function run(
                 repeatWaitMs: parseDurationFlag('repeat-wait', v['repeat-wait'], {
                   minMs: 1000,
                   maxMs: 24 * 3_600_000,
+                }),
+              }),
+          ...(v['network-wait'] === undefined
+            ? {}
+            : {
+                networkWaitMs: parseDurationFlag('network-wait', v['network-wait'], {
+                  minMs: 1000,
+                  maxMs: 7 * 24 * 3_600_000,
                 }),
               }),
           ...optional('logDir', v.log),

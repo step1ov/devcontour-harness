@@ -9,6 +9,9 @@
 // пишет в унаследованный stdout и оставляет late.done (как фоновый `harness run`).
 // `provider-limit` — как codex при исчерпанном лимите: событие `error` в
 // JSONL stdout и выход с кодом из аргумента.
+// `network-down` (alpha.81) — как codex без сети: строки недоступности
+// провайдера в stderr и выход 1, пока тест не создаст <dir>/net.ok; затем
+// выход с кодом из аргумента.
 import { spawn } from 'node:child_process';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -65,6 +68,15 @@ if (mode === 'provider-limit') {
       message: "You've hit your usage limit. Upgrade to Pro or try again at 3:05 PM.",
     }) + '\n',
   );
+}
+if (mode === 'network-down' && !existsSync(join(dir, 'net.ok'))) {
+  process.stderr.write(
+    'ERROR codex_models_manager::manager: failed to refresh available models: request timed out\n',
+  );
+  process.stderr.write(
+    'ERROR codex_core::client: error sending request for url (https://chatgpt.com/backend-api/codex/responses)\n',
+  );
+  process.exit(1);
 }
 if (mode === 'hang' || mode === 'grandchild-hang') {
   process.on('SIGTERM', () => process.stderr.write('fake lead ignores SIGTERM\n'));

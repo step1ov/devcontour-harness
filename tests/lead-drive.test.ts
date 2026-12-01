@@ -23,7 +23,9 @@ import {
   driveLead,
   eventSummary,
   parseAgentTemplate,
+  providerHostsOf,
   providerRefusalOf,
+  providerUnreachableOf,
   rememberDriveGoals,
   writeHarnessWrapper,
 } from '../src/control/drive.ts';
@@ -97,7 +99,14 @@ interface AgentRecord {
 function driveOf(
   env: Env | { dir: string; engine: { policy: Engine['policy'] } },
   options: {
-    mode?: 'wait-go' | 'exit' | 'hang' | 'grandchild-hang' | 'background-writer' | 'provider-limit';
+    mode?:
+      | 'wait-go'
+      | 'exit'
+      | 'hang'
+      | 'grandchild-hang'
+      | 'background-writer'
+      | 'provider-limit'
+      | 'network-down';
     code?: number;
     extraArgs?: string[];
     /** false — без записи целей прошлого запуска (alpha.74, P10-3). */
@@ -127,6 +136,8 @@ function driveOf(
     graceMs: 0,
     waitTimeoutMs: 300,
     repeatWaitMs: 300,
+    // Проба сети в тестах не ходит в сеть: провайдер «достижим» (alpha.81).
+    probe: async () => true,
     ...extra,
   });
   return { dir, promise };
@@ -185,6 +196,8 @@ function driveLeadOf(
     graceMs: 0,
     waitTimeoutMs: 300,
     repeatWaitMs: 300,
+    // Проба сети в тестах не ходит в сеть: провайдер «достижим» (alpha.81).
+    probe: async () => true,
     ...extra,
   });
   return { dir, promise };
@@ -1889,3 +1902,125 @@ test(
     env.store.close();
   },
 );
+
+// alpha.81 (пилот solo): ночью пропала сеть — три сессии ведущего упали за
+// минуты («failed to refresh available models: request timed out»), драйвер
+// вышел no-progress (21), и выпуск простоял 8 ч.
+test('alpha.81: сессия ведущего упала без сети — не простой; «сеть недоступна — жду», проба с паузами, «сеть вернулась» и продолжение', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [] }));
+  const lines: string[] = [];
+  let probes = 0;
+  let agentDir = '';
+  const { dir, promise } = driveOf(
+    env,
+    { mode: 'network-down', code: 0 },
+    {
+      idleSessions: 1,
+      networkBackoffMs: [20],
+      probe: async () => {
+        probes++;
+        if (probes < 3) return false;
+        writeFileSync(join(agentDir, 'net.ok'), '');
+        return true;
+      },
+      onLog: (l) => lines.push(l),
+    },
+  );
+  agentDir = dir;
+  const data = await promise;
+  // Сессия без сети не в счёт простоя: после сети — обычная сессия без
+  // решения, и только она кончает драйвер по --idle-sessions 1.
+  assert.equal(data.outcome, 'no-progress', data.message);
+  assert.equal(data.sessions.length, 2);
+  assert.equal(data.sessions[0]!.networkDown, true);
+  assert.equal(data.sessions[0]!.exitCode, 1);
+  assert.equal(data.sessions[1]!.networkDown, undefined);
+  assert.equal(probes, 3, 'проба после каждой паузы, пока сеть не вернулась');
+  assert.ok(
+    lines.some((l) => /^сеть недоступна — жду \(сессия 1, код выхода 1: .*error sending request for url/.test(l)),
+    lines.join('\n'),
+  );
+  assert.ok(lines.includes('сеть вернулась — продолжаю'), lines.join('\n'));
+  leadDriveDataSchema.parse(data);
+  env.store.close();
+});
+
+test('alpha.81: сеть недоступна дольше --network-wait — исход environment (24), не no-progress', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [] }));
+  const { promise } = driveOf(
+    env,
+    { mode: 'network-down' },
+    { idleSessions: 1, networkBackoffMs: [20], networkWaitMs: 200, probe: async () => false },
+  );
+  const data = await promise;
+  assert.equal(data.outcome, 'environment', data.message);
+  assert.equal(DRIVE_EXIT_CODES[data.outcome], 24);
+  assert.equal(data.sessions.length, 1, 'пока сети нет, новых сессий нет');
+  assert.match(data.message, /^сеть или провайдер недоступны дольше 1 с/);
+  assert.match(data.message, /верните сеть и запустите драйвер снова/);
+  leadDriveDataSchema.parse(data);
+  env.store.close();
+});
+
+test('alpha.81: упавшая сессия без признаков сети — проба провайдера решает: не прошла — ждать сеть; прошла — обычный простой', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [] }));
+  let probes = 0;
+  const down = await driveOf(
+    env,
+    { code: 1 },
+    {
+      idleSessions: 1,
+      networkBackoffMs: [20],
+      networkWaitMs: 150,
+      probe: async () => (probes++, false),
+    },
+  ).promise;
+  assert.equal(down.outcome, 'environment', down.message);
+  assert.match(down.message, /проба провайдера не прошла/);
+  assert.ok(probes >= 2);
+  const plain = await driveOf(env, { code: 1 }, { idleSessions: 1 }).promise;
+  assert.equal(plain.outcome, 'no-progress');
+  assert.equal(plain.sessions[0]!.networkDown, undefined);
+  env.store.close();
+});
+
+test('alpha.81: недоступность — по stderr и событию отказа, не по выводу команд ведущего; отказ провайдера сильнее', () => {
+  const started = { type: 'thread.started', thread_id: 't-1' };
+  assert.match(
+    providerUnreachableOf(
+      ...sessionOutput([started], 'WARN x\nERROR failed to refresh available models: request timed out\n'),
+    ) ?? '',
+    /request timed out/,
+  );
+  assert.match(
+    providerUnreachableOf(
+      ...sessionOutput([
+        started,
+        { type: 'turn.failed', error: { message: 'stream disconnected before completion' } },
+      ]),
+    ) ?? '',
+    /stream disconnected/,
+  );
+  // Вывод команды ведущего (тест приложения про ECONNREFUSED) — не недоступность.
+  assert.equal(
+    providerUnreachableOf(
+      ...sessionOutput([
+        started,
+        {
+          type: 'item.completed',
+          item: { type: 'command_execution', aggregated_output: 'connect ECONNREFUSED 127.0.0.1:5432' },
+        },
+      ]),
+    ),
+    undefined,
+  );
+  assert.equal(
+    providerUnreachableOf(...sessionOutput([started], 'Rate limit reached; request timed out\n')),
+    undefined,
+  );
+  assert.deepEqual(providerHostsOf(['codex', 'exec', '-']), ['chatgpt.com', 'api.openai.com']);
+  assert.deepEqual(providerHostsOf(['/usr/local/bin/claude', '-p']), ['api.anthropic.com']);
+});

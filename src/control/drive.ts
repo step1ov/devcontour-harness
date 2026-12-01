@@ -35,6 +35,7 @@
 // владельца в целях не ждут следующего отказа. Те же цели — сессии нет.
 
 import { spawn } from 'node:child_process';
+import { connect } from 'node:net';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -67,7 +68,7 @@ import {
 import type { NotPromise } from '../contracts/ports.ts';
 import { CODEX_CONTEXT_PATTERNS } from '../agents/cli-adapter.ts';
 import { runtimeEvents } from '../agents/runtime-events.ts';
-import { providerLimit, providerRefusal } from '../engine/classify.ts';
+import { providerLimit, providerRefusal, providerUnreachable } from '../engine/classify.ts';
 import { diagnoseState } from '../explain/diagnose.ts';
 import { SqliteExecutionStore } from '../storage/sqlite.ts';
 import { LEAD_WAITING_OWNER } from './lead.ts';
@@ -89,6 +90,8 @@ export const DRIVE_EXIT_CODES = {
   'no-progress': 21,
   'max-sessions': 22,
   'agent-error': 23,
+  /** Сеть или провайдер недоступны дольше `--network-wait` (alpha.81). */
+  environment: 24,
 } as const;
 export type DriveOutcome = keyof typeof DRIVE_EXIT_CODES;
 
@@ -174,6 +177,11 @@ export interface DriveSession {
   progressed: boolean;
   /** Сессия превысила `--session-timeout` и снята (SIGTERM, затем SIGKILL группе процессов). */
   timedOut?: true;
+  /**
+   * Сессия упала, когда провайдер был недоступен (alpha.81): не простой и не
+   * в счёт `--max-sessions`; драйвер ждал сеть.
+   */
+  networkDown?: true;
   ms: number;
 }
 
@@ -234,6 +242,18 @@ export interface DriveInput {
   /** После сессии ведущего `stopped` перепроверяется не раньше этого (по умолчанию 30 с). */
   graceMs?: number;
   pollMs?: number;
+  /**
+   * Сеть недоступна (alpha.81): сколько ждать её возвращения подряд, с
+   * первой упавшей так сессии (по умолчанию 12 ч); дольше — исход `environment`.
+   */
+  networkWaitMs?: number;
+  /** Паузы между пробами сети (по умолчанию 1, 2, 5, 10 мин; дальше — последняя). */
+  networkBackoffMs?: readonly number[];
+  /**
+   * Проба провайдера: true — достижим. По умолчанию — TCP-соединение с
+   * хостом провайдера команды ведущего на порту 443 (`providerReachable`).
+   */
+  probe?: () => Promise<boolean>;
   /** Каталог журналов: prompt, stdout и stderr каждой сессии. */
   logDir?: string;
   cwd?: string;
@@ -869,6 +889,13 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   let waits = 0;
   let cursor: number | undefined;
   let idle = 0;
+  /** Сеть недоступна (alpha.81): начало текущего простоя сети и номер следующей паузы. */
+  let outage: { since: number; step: number } | undefined;
+  const probe = input.probe ?? (() => providerReachable(providerHostsOf(input.agent)));
+  const networkWaitMs = input.networkWaitMs ?? 12 * 3_600_000;
+  const networkBackoff = input.networkBackoffMs?.length
+    ? input.networkBackoffMs
+    : NETWORK_BACKOFF_MS;
   let lastAgentEnd: number | undefined;
   let last: DriveData['last'];
   /** Ключ прошлой сессии (вид, работа, событие, решения) и как она кончилась. */
@@ -1266,7 +1293,7 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
             `повтор сессии не поможет. ${logHint(input.logDir, sessions.length)}`,
         );
       }
-      if (sessions.length >= maxSessions)
+      if (sessions.filter((s) => !s.networkDown).length >= maxSessions)
         return result(
           'max-sessions',
           `предел сессий ведущего (${maxSessions}) исчерпан; последнее событие: ${sessionKind}${w.workId ? ` ${w.workId}` : ''}`,
@@ -1374,6 +1401,15 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
       const errFile = join(promptDir, `session-${session}.err`);
       const refusal =
         run.exitCode !== 0 && !run.timedOut ? providerRefusalOf(outFile, errFile) : undefined;
+      // Сеть или провайдер недоступны (alpha.81, пилот solo: ночью пропала
+      // сеть, три сессии упали за минуты, драйвер вышел no-progress и выпуск
+      // простоял 8 ч): признаки недоступности в stderr или в событии отказа
+      // stdout, либо не прошла проба провайдера. Такая сессия — не простой.
+      const unreachable =
+        run.exitCode !== 0 && !run.timedOut && !refusal && !progressed
+          ? (providerUnreachableOf(outFile, errFile) ??
+            ((await probe().catch(() => false)) ? undefined : 'проба провайдера не прошла'))
+          : undefined;
       // Без --log вывод нужен только этой проверке: фоновый процесс сессии,
       // унаследовавший его, не копит файлы драйвера между сессиями.
       if (!input.logDir) for (const f of [outFile, errFile]) rmSync(f, { force: true });
@@ -1382,6 +1418,41 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
           'agent-error',
           `${providerLimit(refusal) ? 'лимит провайдера' : 'отказ провайдера'}: ${refusal} (сессия ${session}, код выхода ${run.exitCode ?? 'сигнал'}). ${logHint(input.logDir, session)}`,
         );
+      if (unreachable) {
+        sessions.at(-1)!.networkDown = true;
+        // Ключ прошлой сессии снят: то же состояние после сети — не повтор без решения.
+        previous = undefined;
+        outage ??= { since: Date.now(), step: 0 };
+        log(
+          `сеть недоступна — жду (сессия ${session}, код выхода ${run.exitCode ?? 'сигнал'}: ${unreachable.slice(0, 200)})`,
+        );
+        // Хотя бы одна пауза, затем проба, пока провайдер не ответит.
+        for (;;) {
+          const left = outage.since + networkWaitMs - Date.now();
+          if (left <= 0)
+            return result(
+              'environment',
+              `сеть или провайдер недоступны дольше ${spanText(networkWaitMs)} (с ${new Date(outage.since).toISOString()}; последняя сессия ${session}: ${unreachable.slice(0, 300)}). Это не решение ведущего и не исчерпанный выпуск: верните сеть и запустите драйвер снова. ${logHint(input.logDir, session)}`,
+            );
+          const pause = Math.min(
+            networkBackoff[Math.min(outage.step, networkBackoff.length - 1)]!,
+            left,
+          );
+          outage.step++;
+          await sleep(pause, input.signal);
+          if (input.signal?.aborted) return result('aborted', 'драйвер остановлен сигналом');
+          input.onTick?.();
+          if (await probe().catch(() => false)) break;
+          log(`сеть недоступна — жду (ещё ${spanText(left)} до выхода environment)`);
+        }
+        log('сеть вернулась — продолжаю');
+        // Событие упавшей сессии ведущий не получил: что его ждёт —
+        // заново по состоянию, как при первом ожидании.
+        cursor = undefined;
+        continue;
+      }
+      // Сессия без признаков недоступности: простой сети кончился.
+      outage = undefined;
       // Передача вопроса владельцу — не простой (вопросов может быть много);
       // снятая по сроку сессия — неудачная, даже если что-то успела записать.
       if (sessionKind !== 'owner-question' || run.timedOut)
@@ -1504,3 +1575,79 @@ const logHint = (logDir: string | undefined, session: number) =>
   logDir
     ? `Вывод сессии: ${join(resolve(logDir), `session-${session}.err`)} и .out`
     : 'Вывод сессий не сохранялся: запустите драйвер с --log <каталог>';
+
+/** Паузы между пробами сети в `lead drive` (alpha.81): 1, 2, 5, затем каждые 10 мин. */
+export const NETWORK_BACKOFF_MS: readonly number[] = [60_000, 120_000, 300_000, 600_000];
+
+/**
+ * Текст недоступности провайдера упавшей сессии ведущего (alpha.81), или
+ * undefined: те же признаки, что у вызовов исполнителя (`providerUnreachable`),
+ * в хвосте stderr (codex пишет туда «failed to refresh available models:
+ * request timed out», «error sending request for url») или в завершающем
+ * событии отказа JSONL stdout. Вывод команд ведущего (в stdout) не читается:
+ * сетевой текст теста приложения недоступностью не считается.
+ */
+export function providerUnreachableOf(outPath: string, errPath: string): string | undefined {
+  const { events } = runtimeEvents(tailOf(outPath));
+  type Failure = { message?: unknown; error?: { message?: unknown }; result?: unknown };
+  const lastSuccess = events.findLastIndex((e) => successEvent(e.type));
+  const failures = events
+    .filter(
+      (e, i) =>
+        e.type === 'turn.failed' ||
+        (e.type === 'result' && e.is_error === true) ||
+        (e.type === 'error' && i > lastSuccess),
+    )
+    .map((e) => {
+      const f = e as Failure;
+      const text = f.message ?? f.error?.message ?? f.result;
+      return typeof text === 'string' ? text : '';
+    });
+  const hit = [
+    ...failures,
+    ...tailOf(errPath)
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .reverse(),
+  ].find((t) => providerUnreachable(t) && !providerRefusal(t));
+  return hit?.slice(0, 300);
+}
+
+/** Хосты провайдера команды ведущего: codex — OpenAI, claude — Anthropic, иначе оба. */
+export function providerHostsOf(agent: readonly string[]): string[] {
+  const words = agent.map((a) => a.split('/').at(-1) ?? a).join(' ');
+  const openai = ['chatgpt.com', 'api.openai.com'];
+  const anthropic = ['api.anthropic.com'];
+  if (/\bcodex\b/.test(words)) return openai;
+  if (/\bclaude\b/.test(words)) return anthropic;
+  return [...openai, ...anthropic];
+}
+
+/**
+ * Дешёвая проба сети (alpha.81): TCP-соединение с одним из хостов на порту
+ * 443 за `timeoutMs`; удалось хоть с одним — провайдер достижим.
+ */
+export async function providerReachable(
+  hosts: readonly string[],
+  timeoutMs = 5000,
+): Promise<boolean> {
+  for (const host of hosts) {
+    const ok = await new Promise<boolean>((done) => {
+      const socket = connect({ host, port: 443 });
+      const end = (value: boolean) => {
+        socket.destroy();
+        done(value);
+      };
+      socket.setTimeout(timeoutMs, () => end(false));
+      socket.once('connect', () => end(true));
+      socket.once('error', () => end(false));
+    });
+    if (ok) return true;
+  }
+  return false;
+}
+
+/** Срок словами для строк ожидания сети: минуты, а меньше минуты — секунды. */
+const spanText = (ms: number) =>
+  ms >= 60_000 ? `${Math.round(ms / 60_000)} мин` : `${Math.ceil(ms / 1000)} с`;
