@@ -78,6 +78,14 @@ if (mode === 'network-down' && !existsSync(join(dir, 'net.ok'))) {
   );
   process.exit(1);
 }
+// `refresh-noise` (alpha.81) — шум codex при живой сети: строки «failed to
+// refresh available models» и отказ MCP на локальном адресе в stderr.
+if (mode === 'refresh-noise') {
+  process.stderr.write(
+    'ERROR codex_models_manager::manager: failed to refresh available models: request timed out\n',
+  );
+  process.stderr.write('ERROR rmcp: connect ECONNREFUSED 127.0.0.1:8931\n');
+}
 if (mode === 'hang' || mode === 'grandchild-hang') {
   process.on('SIGTERM', () => process.stderr.write('fake lead ignores SIGTERM\n'));
   await new Promise((r) => setTimeout(r, 60_000));

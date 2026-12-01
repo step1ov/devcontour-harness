@@ -24,6 +24,7 @@ import {
   eventSummary,
   parseAgentTemplate,
   providerHostsOf,
+  providerReachable,
   providerRefusalOf,
   providerUnreachableOf,
   rememberDriveGoals,
@@ -106,7 +107,8 @@ function driveOf(
       | 'grandchild-hang'
       | 'background-writer'
       | 'provider-limit'
-      | 'network-down';
+      | 'network-down'
+      | 'refresh-noise';
     code?: number;
     extraArgs?: string[];
     /** false — без записи целей прошлого запуска (alpha.74, P10-3). */
@@ -1999,10 +2001,20 @@ test('alpha.81: недоступность — по stderr и событию о�
     providerUnreachableOf(
       ...sessionOutput(
         [started],
-        'WARN x\nERROR failed to refresh available models: request timed out\n',
+        'WARN x\nERROR error sending request for url (https://chatgpt.com/backend-api/codex/responses)\n',
       ),
     ) ?? '',
-    /request timed out/,
+    /error sending request for url/,
+  );
+  // Шум codex и отказ MCP на локальном адресе — не признаки.
+  assert.equal(
+    providerUnreachableOf(
+      ...sessionOutput(
+        [started],
+        'ERROR failed to refresh available models: request timed out\nERROR connect ECONNREFUSED 127.0.0.1:8931\n',
+      ),
+    ),
+    undefined,
   );
   assert.match(
     providerUnreachableOf(
@@ -2035,4 +2047,139 @@ test('alpha.81: недоступность — по stderr и событию о�
   );
   assert.deepEqual(providerHostsOf(['codex', 'exec', '-']), ['chatgpt.com', 'api.openai.com']);
   assert.deepEqual(providerHostsOf(['/usr/local/bin/claude', '-p']), ['api.anthropic.com']);
+});
+
+test('ревью alpha.81 HIGH-1: шум «failed to refresh available models» и отказ MCP на 127.0.0.1 при достижимом провайдере — обычный простой, выход 21', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [] }));
+  let probes = 0;
+  const data = await driveOf(
+    env,
+    { mode: 'refresh-noise', code: 1 },
+    { idleSessions: 2, probe: () => (probes++, Promise.resolve(true)) },
+  ).promise;
+  assert.equal(data.outcome, 'no-progress', data.message);
+  assert.equal(DRIVE_EXIT_CODES[data.outcome], 21);
+  assert.equal(data.sessions.length, 2);
+  assert.ok(data.sessions.every((s) => s.networkDown === undefined));
+  assert.equal(probes, 2, 'проба после каждой упавшей сессии');
+  env.store.close();
+});
+
+test('ревью alpha.81 MEDIUM-2: сеть вернулась — простой сети и номер паузы начинаются заново', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [] }));
+  const answers = [false, true, false, true];
+  let agentDir = '';
+  const lines: string[] = [];
+  const { dir, promise } = driveOf(
+    env,
+    { mode: 'network-down', code: 0 },
+    {
+      idleSessions: 1,
+      networkBackoffMs: [150, 5000],
+      networkWaitMs: 280,
+      probe: () => {
+        const next = answers.shift() ?? true;
+        if (!answers.length) writeFileSync(join(agentDir, 'net.ok'), '');
+        return Promise.resolve(next);
+      },
+      onLog: (l) => lines.push(l),
+    },
+  );
+  agentDir = dir;
+  const data = await promise;
+  // Без сброса второй простой продолжил бы срок первого (environment) и
+  // ждал бы вторую паузу (5 с).
+  assert.equal(data.outcome, 'no-progress', data.message + '\n' + lines.join('\n'));
+  assert.deepEqual(
+    data.sessions.map((s) => s.networkDown === true),
+    [true, true, false],
+  );
+  assert.equal(lines.filter((l) => l === 'сеть вернулась — продолжаю').length, 2);
+  env.store.close();
+});
+
+test('ревью alpha.81 MEDIUM-6: снятая по сроку сессия при недоступном провайдере — тоже ожидание сети', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [] }));
+  const answers = [false, true];
+  const data = await driveOf(
+    env,
+    { mode: 'hang' },
+    {
+      idleSessions: 1,
+      sessionTimeoutMs: 300,
+      killGraceMs: 100,
+      networkBackoffMs: [20],
+      probe: () => Promise.resolve(answers.shift() ?? true),
+    },
+  ).promise;
+  assert.equal(data.outcome, 'no-progress', data.message);
+  assert.equal(data.sessions[0]!.timedOut, true);
+  assert.equal(data.sessions[0]!.networkDown, true);
+  assert.equal(data.sessions[1]!.networkDown, undefined, 'сеть есть — обычная снятая сессия');
+  env.store.close();
+});
+
+test('ревью alpha.81 MEDIUM-3: проба через HTTP-прокси (CONNECT); SOCKS и неразобранный прокси — пробы нет', async () => {
+  const { createServer } = await import('node:net');
+  const proxy = (reply: string) =>
+    new Promise<{ url: string; close: () => void; seen: string[] }>((done) => {
+      const seen: string[] = [];
+      const server = createServer((socket) => {
+        socket.once('data', (d) => {
+          seen.push(d.toString('latin1').split('\r\n')[0]!);
+          socket.end(reply);
+        });
+      });
+      server.listen(0, '127.0.0.1', () => {
+        const port = (server.address() as { port: number }).port;
+        done({ url: `http://127.0.0.1:${port}`, close: () => server.close(), seen });
+      });
+    });
+  const ok = await proxy('HTTP/1.1 200 Connection established\r\n\r\n');
+  assert.equal(await providerReachable(['api.openai.com'], { HTTPS_PROXY: ok.url }), true);
+  assert.deepEqual(ok.seen, ['CONNECT api.openai.com:443 HTTP/1.1']);
+  ok.close();
+  const denied = await proxy('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+  assert.equal(
+    await providerReachable(['api.openai.com'], { https_proxy: denied.url }, 2000),
+    false,
+  );
+  denied.close();
+  assert.equal(
+    await providerReachable(['api.openai.com'], { ALL_PROXY: 'socks5://127.0.0.1:1080' }),
+    undefined,
+  );
+  assert.equal(
+    await providerReachable(['api.openai.com'], { HTTPS_PROXY: 'not a url' }),
+    undefined,
+  );
+});
+
+test('ревью alpha.81 MEDIUM-3: пробы нет — решают признаки: с признаками ждать сеть, без них — обычный простой', async () => {
+  const env = engineOf();
+  ready(env.engine, graphOf({ a: [] }));
+  const down = await driveOf(
+    env,
+    { mode: 'network-down' },
+    {
+      idleSessions: 1,
+      networkBackoffMs: [20],
+      networkWaitMs: 150,
+      probe: () => Promise.resolve(undefined),
+    },
+  ).promise;
+  // Без пробы после паузы — новая сессия, но срок простоя идёт дальше.
+  assert.equal(down.outcome, 'environment', down.message);
+  assert.ok(down.sessions.length >= 2 && down.sessions.every((s) => s.networkDown));
+  const plain = await driveOf(
+    env,
+    { code: 1 },
+    { idleSessions: 1, probe: () => Promise.resolve(undefined) },
+  ).promise;
+  assert.equal(plain.outcome, 'no-progress');
+  assert.equal(plain.sessions[0]!.networkDown, undefined);
+  env.store.close();
 });

@@ -36,6 +36,7 @@
 
 import { spawn } from 'node:child_process';
 import { connect } from 'node:net';
+import { connect as tlsConnect } from 'node:tls';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -250,10 +251,12 @@ export interface DriveInput {
   /** Паузы между пробами сети (по умолчанию 1, 2, 5, 10 мин; дальше — последняя). */
   networkBackoffMs?: readonly number[];
   /**
-   * Проба провайдера: true — достижим. По умолчанию — TCP-соединение с
-   * хостом провайдера команды ведущего на порту 443 (`providerReachable`).
+   * Проба провайдера: true — достижим, false — нет, undefined — пробы нет
+   * (прокси SOCKS или неразобранный). По умолчанию — `providerReachable`.
    */
-  probe?: () => Promise<boolean>;
+  probe?: () => Promise<boolean | undefined>;
+  /** Хосты пробы (`--network-probe-host`); нет — по команде ведущего (`providerHostsOf`). */
+  probeHosts?: readonly string[];
   /** Каталог журналов: prompt, stdout и stderr каждой сессии. */
   logDir?: string;
   cwd?: string;
@@ -891,7 +894,13 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   let idle = 0;
   /** Сеть недоступна (alpha.81): начало текущего простоя сети и номер следующей паузы. */
   let outage: { since: number; step: number } | undefined;
-  const probe = input.probe ?? (() => providerReachable(providerHostsOf(input.agent)));
+  const probe =
+    input.probe ??
+    (() =>
+      providerReachable(
+        input.probeHosts?.length ? input.probeHosts : providerHostsOf(input.agent),
+        input.env ?? process.env,
+      ));
   const networkWaitMs = input.networkWaitMs ?? 12 * 3_600_000;
   const networkBackoff = input.networkBackoffMs?.length
     ? input.networkBackoffMs
@@ -1405,11 +1414,20 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
       // сеть, три сессии упали за минуты, драйвер вышел no-progress и выпуск
       // простоял 8 ч): признаки недоступности в stderr или в событии отказа
       // stdout, либо не прошла проба провайдера. Такая сессия — не простой.
-      const unreachable =
-        run.exitCode !== 0 && !run.timedOut && !refusal && !progressed
-          ? (providerUnreachableOf(outFile, errFile) ??
-            ((await probe().catch(() => false)) ? undefined : 'проба провайдера не прошла'))
-          : undefined;
+      // Решает проба провайдера: признаки в выводе только поводом назвать
+      // причину. Пробы нет (SOCKS или неразобранный прокси) — решают признаки.
+      // Снятая по сроку сессия проверяется так же.
+      let unreachable: string | undefined;
+      if ((run.exitCode !== 0 || run.timedOut) && !refusal && !progressed) {
+        const signal = providerUnreachableOf(outFile, errFile);
+        const reachable = await probe().catch(() => false);
+        unreachable =
+          reachable === false
+            ? (signal ?? 'проба провайдера не прошла')
+            : reachable === undefined
+              ? signal
+              : undefined;
+      }
       // Без --log вывод нужен только этой проверке: фоновый процесс сессии,
       // унаследовавший его, не копит файлы драйвера между сессиями.
       if (!input.logDir) for (const f of [outFile, errFile]) rmSync(f, { force: true });
@@ -1427,6 +1445,7 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
           `сеть недоступна — жду (сессия ${session}, код выхода ${run.exitCode ?? 'сигнал'}: ${unreachable.slice(0, 200)})`,
         );
         // Хотя бы одна пауза, затем проба, пока провайдер не ответит.
+        let back: boolean | undefined = false;
         for (;;) {
           const left = outage.since + networkWaitMs - Date.now();
           if (left <= 0)
@@ -1442,10 +1461,15 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
           await sleep(pause, input.signal);
           if (input.signal?.aborted) return result('aborted', 'драйвер остановлен сигналом');
           input.onTick?.();
-          if (await probe().catch(() => false)) break;
+          // Пробы нет (прокси без CONNECT) — после паузы пробуем сессию снова,
+          // но простой сети не кончается: его срок идёт дальше.
+          back = await probe().catch(() => false);
+          if (back !== false) break;
           log(`сеть недоступна — жду (ещё ${spanText(left)} до выхода environment)`);
         }
-        log('сеть вернулась — продолжаю');
+        log(back ? 'сеть вернулась — продолжаю' : 'пробы сети нет — пробую сессию снова');
+        // Проба прошла — простой кончился: следующий начнётся с первой паузы и своего срока.
+        if (back) outage = undefined;
         // Событие упавшей сессии ведущий не получил: что его ждёт —
         // заново по состоянию, как при первом ожидании.
         cursor = undefined;
@@ -1580,12 +1604,13 @@ const logHint = (logDir: string | undefined, session: number) =>
 export const NETWORK_BACKOFF_MS: readonly number[] = [60_000, 120_000, 300_000, 600_000];
 
 /**
- * Текст недоступности провайдера упавшей сессии ведущего (alpha.81), или
+ * Признак недоступности провайдера упавшей сессии ведущего (alpha.81), или
  * undefined: те же признаки, что у вызовов исполнителя (`providerUnreachable`),
- * в хвосте stderr (codex пишет туда «failed to refresh available models:
- * request timed out», «error sending request for url») или в завершающем
- * событии отказа JSONL stdout. Вывод команд ведущего (в stdout) не читается:
- * сетевой текст теста приложения недоступностью не считается.
+ * в хвосте stderr (codex: «error sending request for url») или в
+ * завершающем событии отказа JSONL stdout. Это повод, а не решение: сессию
+ * без сети признаёт проба провайдера. Вывод команд ведущего (в stdout) не
+ * читается; шум codex «failed to refresh available models» (бывает и при
+ * сети) и отказ соединения с локальным адресом (серверы MCP) — не признаки.
  */
 export function providerUnreachableOf(outPath: string, errPath: string): string | undefined {
   const { events } = runtimeEvents(tailOf(outPath));
@@ -1610,7 +1635,12 @@ export function providerUnreachableOf(outPath: string, errPath: string): string 
       .map((l) => l.trim())
       .filter(Boolean)
       .reverse(),
-  ].find((t) => providerUnreachable(t) && !providerRefusal(t));
+  ].find(
+    (t) =>
+      !/failed to refresh available models/i.test(t) &&
+      providerUnreachable(t) &&
+      !providerRefusal(t),
+  );
   return hit?.slice(0, 300);
 }
 
@@ -1626,22 +1656,60 @@ export function providerHostsOf(agent: readonly string[]): string[] {
 
 /**
  * Дешёвая проба сети (alpha.81): TCP-соединение с одним из хостов на порту
- * 443 за `timeoutMs`; удалось хоть с одним — провайдер достижим.
+ * 443 за `timeoutMs`; удалось хоть с одним — провайдер достижим. С прокси
+ * (`HTTPS_PROXY`, `ALL_PROXY`, и в нижнем регистре) — `CONNECT host:443`
+ * через прокси `http://` (или `https://`, по TLS): ответ 200 — достижим.
+ * Прокси SOCKS или неразобранный — undefined: пробы нет, решают признаки.
  */
 export async function providerReachable(
   hosts: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
   timeoutMs = 5000,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
+  const raw = env.HTTPS_PROXY || env.https_proxy || env.ALL_PROXY || env.all_proxy || undefined;
+  let proxy: URL | undefined;
+  if (raw) {
+    try {
+      proxy = new URL(raw);
+    } catch {
+      return undefined;
+    }
+    if (proxy.protocol !== 'http:' && proxy.protocol !== 'https:') return undefined;
+  }
   for (const host of hosts) {
     const ok = await new Promise<boolean>((done) => {
-      const socket = connect({ host, port: 443 });
+      const socket = proxy
+        ? proxy.protocol === 'https:'
+          ? tlsConnect({
+              host: proxy.hostname,
+              port: Number(proxy.port || 443),
+              servername: proxy.hostname,
+            })
+          : connect({ host: proxy.hostname, port: Number(proxy.port || 80) })
+        : connect({ host, port: 443 });
       const end = (value: boolean) => {
         socket.destroy();
         done(value);
       };
       socket.setTimeout(timeoutMs, () => end(false));
-      socket.once('connect', () => end(true));
       socket.once('error', () => end(false));
+      if (!proxy) {
+        socket.once('connect', () => end(true));
+        return;
+      }
+      const auth =
+        proxy.username || proxy.password
+          ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString('base64')}\r\n`
+          : '';
+      socket.once(proxy.protocol === 'https:' ? 'secureConnect' : 'connect', () =>
+        socket.write(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n${auth}\r\n`),
+      );
+      let head = '';
+      socket.on('data', (chunk: Buffer) => {
+        head += chunk.toString('latin1');
+        const line = head.split('\r\n')[0];
+        if (head.includes('\r\n')) end(/^HTTP\/1\.[01] 200\b/.test(line ?? ''));
+      });
     });
     if (ok) return true;
   }

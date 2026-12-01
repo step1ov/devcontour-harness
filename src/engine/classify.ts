@@ -69,12 +69,13 @@ const providerStream = (message: string) =>
 /**
  * Провайдер недоступен по сети (alpha.81): codex «workspace routing
  * discovery timed out», «request timed out», «error sending request for
- * url …», «failed to refresh available models». В пилоте ночью пропала сеть,
+ * url …». Сама строка «failed to refresh available models» — шум codex и
+ * при сети: признаком она не считается. В пилоте ночью пропала сеть,
  * и вызов writer с таким текстом засчитался неизвестным отказом. Признаки
  * узкие, текстом runtime: голое «timed out» сюда не входит.
  */
 const providerOffline = (message: string) =>
-  /workspace routing discovery timed out|failed to refresh available models|\brequest timed out\b|error sending request for url/i.test(
+  /workspace routing discovery timed out|\brequest timed out\b|error sending request for url/i.test(
     message,
   );
 
@@ -90,12 +91,24 @@ const providerOffline = (message: string) =>
  * начатого вызова runtime (`status: failed`); прочие отказы с тем же текстом
  * классифицируются как прежде.
  */
-export const providerUnreachable = (message: string) =>
-  providerOffline(message) ||
-  transportFailure(message) ||
-  /stream disconnected before completion|\beconnreset\b|socket hang up|fetch failed|\bnetwork error\b|\bconnection error\b/i.test(
-    message,
+export const providerUnreachable = (full: string) => {
+  // Строка с локальным адресом (отказ соединения с сервером MCP или
+  // приложения) — не сеть провайдера.
+  const message = full
+    .split('\n')
+    .filter((l) => !LOOPBACK.test(l))
+    .join('\n');
+  return (
+    providerOffline(message) ||
+    transportFailure(message) ||
+    /stream disconnected before completion|\beconnreset\b|socket hang up|fetch failed|\bnetwork error\b|\bconnection error\b/i.test(
+      message,
+    )
   );
+};
+
+/** Локальный адрес в строке: 127.x, localhost, 0.0.0.0, [::1]:порт. */
+export const LOOPBACK = /\b(?:127\.\d+\.\d+\.\d+|localhost|0\.0\.0\.0)\b|\[?::1\]?:\d/i;
 
 /**
  * Реестр образов или пакетов оборвал загрузку (alpha.71, C1; ревью C
