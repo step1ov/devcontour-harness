@@ -182,6 +182,17 @@ test('alpha.81: недоступный провайдер — одно прав�
   ])
     assert.equal(providerUnreachable(runtime(reason)), false, reason);
   assert.equal(kindOf(runtime('the build timed out')), 'unknown');
+  // Строка с локальным адресом убирается целиком, а не частью через «; ».
+  assert.equal(
+    providerUnreachable(runtime('connect ECONNREFUSED 127.0.0.1:8931; fetch failed')),
+    false,
+  );
+  // Общий путь классификации — как прежде: отказ соединения — environment.
+  assert.equal(kindOf(runtime('connect ECONNREFUSED 127.0.0.1:8931; fetch failed')), 'environment');
+  assert.equal(
+    kindOf(runtime('connect ECONNREFUSED 127.0.0.1:8931; request timed out')),
+    'environment',
+  );
   assert.equal(
     kindOf(runtime('failed to refresh available models: request timed out')),
     'unknown',

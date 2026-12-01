@@ -702,8 +702,8 @@ test('ревью alpha.81: попытка, прерванная штатной �
   await until(() => ctx.h().engine.read((v) => v.attempts(ctx.work).length === 2));
   await new Promise((r) => setTimeout(r, 300));
   await ctx.h().runner.stop();
-  // После остановки drain может отказать CONTROLLER_BUSY — роль отдана.
-  await running.catch(() => undefined);
+  // Остановка — чистый конец run, без отказа CONTROLLER_BUSY.
+  await running;
   const [, second] = ctx.attempts();
   assert.equal(second!.interrupted, 'shutdown', JSON.stringify(second));
   assert.equal(

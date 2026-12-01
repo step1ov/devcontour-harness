@@ -907,6 +907,18 @@ export class Runner {
   private stopped = false;
 
   /**
+   * Остановка действует, пока стоит её пауза `shutdown`: снятая пауза
+   * (рестарт в том же процессе) снова позволяет вести очередь.
+   */
+  private halted() {
+    if (!this.stopped) return false;
+    const c = this.engine.read((v) => v.control());
+    if (c.paused && c.pauseReason === 'shutdown') return true;
+    this.stopped = false;
+    return false;
+  }
+
+  /**
    * Подождать `ms`, продлевая роль controller (alpha.81, пауза перед
    * повтором после недоступного провайдера): очередь не выглядит брошенной.
    * Роль утрачена, очередь на паузе или штатная остановка (`stop`) —
@@ -915,12 +927,12 @@ export class Runner {
   async hold(ms: number): Promise<boolean> {
     const paused = () => this.engine.read((v) => v.control().paused);
     if (ms <= 0) return true;
-    if (this.stopped || paused() || !this.engine.lead(this.owner)) return false;
+    if (this.halted() || paused() || !this.engine.lead(this.owner)) return false;
     const controller = new AbortController();
     this.holding = controller;
     const timer = setInterval(
       () => {
-        if (this.stopped || paused() || !this.engine.lead(this.owner)) controller.abort();
+        if (this.halted() || paused() || !this.engine.lead(this.owner)) controller.abort();
       },
       Math.max(500, this.policy.leaseMs / 3),
     );
@@ -957,6 +969,8 @@ export class Runner {
 
   /** Один шаг: роль controller, recovery, выдача свободных слотов. */
   async tick() {
+    // После штатной остановки (`stop`) очередь не ведётся: роль отдана.
+    if (this.halted()) return;
     if (!this.engine.lead(this.owner)) {
       for (const job of this.jobs.values()) job.controller.abort();
       // Без своих попыток вести нечего: занятость роли — явный отказ, а не пустой шаг.
@@ -983,8 +997,16 @@ export class Runner {
     this.corpus.resume();
     for (const [id, job] of this.jobs)
       if (this.engine.read((v) => v.attempt(id)?.status) !== 'active') job.controller.abort();
-    while (this.jobs.size < this.policy.concurrency) {
-      const attempt = this.engine.claim(this.owner);
+    while (this.jobs.size < this.policy.concurrency && !this.halted()) {
+      let attempt: ReturnType<Engine['claim']>;
+      try {
+        attempt = this.engine.claim(this.owner);
+      } catch (error) {
+        // Остановка отдала роль, пока шёл шаг: это конец, а не отказ.
+        if (this.halted() && error instanceof HarnessError && error.code === 'CONTROLLER_BUSY')
+          break;
+        throw error;
+      }
       if (!attempt) break;
       const controller = new AbortController();
       const scope = new ActivityScope();
@@ -1012,7 +1034,7 @@ export class Runner {
    */
   async drain() {
     try {
-      while (true) {
+      while (!this.halted()) {
         await this.tick();
         if (!this.jobs.size) break;
         await Promise.race([...this.jobs.values()].map((j) => j.promise));

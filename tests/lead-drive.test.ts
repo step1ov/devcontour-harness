@@ -2231,6 +2231,14 @@ test('ревью alpha.81 MEDIUM-3: проба через HTTP-прокси (CON
   );
   assert.deepEqual(bypassed.seen, [], 'прокси не спрашивали');
   bypassed.close();
+  // NO_PROXY с голым IPv6-адресом: двоеточия — сам адрес, а не порт.
+  const v6bypass = await proxy('HTTP/1.1 200 Connection established\r\n\r\n');
+  assert.equal(
+    await providerReachable(['::1'], { HTTPS_PROXY: v6bypass.url, NO_PROXY: '::1' }, 2000),
+    false,
+  );
+  assert.deepEqual(v6bypass.seen, [], 'мимо прокси');
+  v6bypass.close();
   // IPv6-адрес прокси в скобках.
   const v6 = await new Promise<{ port: number; close: () => void } | undefined>((done) => {
     const server = listen((socket) =>
@@ -2258,14 +2266,17 @@ test('ревью alpha.81 MEDIUM-3: пробы нет — решают приз�
     { mode: 'network-down' },
     {
       idleSessions: 1,
-      networkBackoffMs: [20],
-      networkWaitMs: 150,
+      networkBackoffMs: [5],
+      networkWaitMs: 3000,
       probe: () => Promise.resolve(undefined),
     },
   ).promise;
-  // Без пробы после паузы — новая сессия, но срок простоя идёт дальше.
+  // Без пробы после паузы — новая сессия, но срок простоя идёт дальше; предел
+  // мигающей сети (6) без прошедшей пробы не действует — только --network-wait.
   assert.equal(down.outcome, 'environment', down.message);
-  assert.ok(down.sessions.length >= 2 && down.sessions.every((s) => s.networkDown));
+  assert.ok(down.sessions.length > 7, String(down.sessions.length));
+  assert.ok(down.sessions.every((s) => s.networkDown));
+  assert.match(down.message, /^сеть или провайдер недоступны дольше 3 с/);
   const plain = await driveOf(
     env,
     { code: 1 },

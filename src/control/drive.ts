@@ -893,7 +893,13 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   let cursor: number | undefined;
   let idle = 0;
   /** Сеть недоступна (alpha.81): начало текущего простоя сети и номер следующей паузы. */
-  let outage: { since: number; step: number; sessions: number } | undefined;
+  /**
+   * Простой сети: начало, номер паузы, сессий без сети подряд и из них —
+   * после прошедшей пробы (`flaps`, мигающая сеть); `passed` — последняя
+   * проба прошла.
+   */
+  let outage:
+    { since: number; step: number; sessions: number; flaps: number; passed: boolean } | undefined;
   /** Проба, которую прерывает сигнал драйвера: false — нет сети или остановка. */
   const probeNow = (): Promise<boolean | undefined> => {
     const signal = input.signal;
@@ -1456,14 +1462,17 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
         sessions.at(-1)!.networkDown = true;
         // Ключ прошлой сессии снят: то же состояние после сети — не повтор без решения.
         previous = undefined;
-        outage ??= { since: Date.now(), step: 0, sessions: 0 };
+        outage ??= { since: Date.now(), step: 0, sessions: 0, flaps: 0, passed: false };
         outage.sessions++;
-        // Сеть мигает (проба проходит, сессия снова падает без сети): сессии
-        // без сети подряд ограничены — иначе цикл не кончался бы.
-        if (outage.sessions > MAX_NETWORK_DOWN_SESSIONS)
+        // Сеть мигает (проба прошла, а сессия снова упала без сети): такие
+        // сессии подряд ограничены — иначе цикл не кончался бы. Без годной
+        // пробы (SOCKS, прокси без ответа) предел — только --network-wait.
+        if (outage.passed) outage.flaps++;
+        outage.passed = false;
+        if (outage.flaps >= MAX_NETWORK_DOWN_SESSIONS)
           return result(
             'environment',
-            `${outage.sessions} сессий ведущего подряд упали без сети (с ${new Date(outage.since).toISOString()}), хотя проба провайдера между ними проходила: сеть неустойчива. Это не решение ведущего: проверьте сеть и запустите драйвер снова. ${logHint(input.logDir, session)}`,
+            `${outage.sessions} сессий ведущего подряд упали без сети (с ${new Date(outage.since).toISOString()}), из них ${outage.flaps} — сразу после прошедшей пробы провайдера: сеть неустойчива. Это не решение ведущего: проверьте сеть и запустите драйвер снова. ${logHint(input.logDir, session)}`,
           );
         log(
           `сеть недоступна — жду (сессия ${session}, код выхода ${run.exitCode ?? 'сигнал'}: ${unreachable.slice(0, 200)})`,
@@ -1495,7 +1504,10 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
         log(back ? 'сеть вернулась — продолжаю' : 'пробы сети нет — пробую сессию снова');
         // Проба прошла — паузы снова с первой; срок простоя и счёт сессий без
         // сети идут, пока сессия не кончится не из-за сети.
-        if (back) outage.step = 0;
+        if (back) {
+          outage.step = 0;
+          outage.passed = true;
+        }
         // Событие упавшей сессии ведущий не получил: что его ждёт —
         // заново по состоянию, как при первом ожидании.
         cursor = undefined;
@@ -1626,7 +1638,10 @@ const logHint = (logDir: string | undefined, session: number) =>
     ? `Вывод сессии: ${join(resolve(logDir), `session-${session}.err`)} и .out`
     : 'Вывод сессий не сохранялся: запустите драйвер с --log <каталог>';
 
-/** Сессий ведущего без сети подряд до выхода `environment` (alpha.81). */
+/**
+ * Сессий ведущего без сети подряд, каждая — после прошедшей пробы (сеть
+ * мигает), до выхода `environment` (alpha.81).
+ */
 export const MAX_NETWORK_DOWN_SESSIONS = 6;
 
 /** Паузы между пробами сети в `lead drive` (alpha.81): 1, 2, 5, затем каждые 10 мин. */
@@ -1707,7 +1722,16 @@ export async function providerReachable(
   }
   const bypass = (env.NO_PROXY || env.no_proxy || '')
     .split(',')
-    .map((e) => e.trim().toLowerCase().replace(/:\d+$/, ''))
+    .map((e) => e.trim().toLowerCase())
+    // Порт снимается у имени и IPv4 (`host:8080`, `[::1]:8080`), а не у
+    // голого IPv6 (`::1`, `fe80::1`): там двоеточия — сам адрес.
+    .map((e) =>
+      e.startsWith('[')
+        ? e.replace(/^\[(.*)\](?::\d+)?$/, '$1')
+        : (e.match(/:/g) ?? []).length === 1
+          ? e.replace(/:\d+$/, '')
+          : e,
+    )
     .filter(Boolean);
   const direct = (host: string) =>
     bypass.some(

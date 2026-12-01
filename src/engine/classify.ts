@@ -76,21 +76,38 @@ const providerStream = (message: string) =>
  */
 const providerOffline = (message: string) =>
   /workspace routing discovery timed out|\brequest timed out\b|error sending request for url/i.test(
-    withoutNoise(message),
+    withoutModelsRefresh(message),
   );
 
 /**
- * Текст без строк, которые о сети провайдера не говорят: локальный адрес
- * (отказ соединения с сервером MCP или приложения) и обновление списка
- * моделей codex («failed to refresh available models: request timed out» —
- * шум и при сети). Отказ runtime — одна строка: части через «; » и « | » —
- * тоже отдельные строки.
+ * Текст без обновления списка моделей codex («failed to refresh available
+ * models: request timed out» — шум и при сети). Отказ runtime — одна
+ * строка: убирается часть строки (через «; » или « | »), а не вся строка.
+ */
+const withoutModelsRefresh = (full: string) =>
+  full
+    .split('\n')
+    .map((line) =>
+      line
+        .split(/; | \| /)
+        .filter((part) => !MODELS_REFRESH.test(part))
+        .join('; '),
+    )
+    .join('\n');
+
+/**
+ * Текст без строк, которые о сети провайдера не говорят: строка целиком с
+ * локальным адресом (отказ соединения с сервером MCP или приложения: и
+ * «connect ECONNREFUSED 127.0.0.1:…; fetch failed» — не сеть провайдера) и
+ * обновление списка моделей codex.
  */
 const withoutNoise = (full: string) =>
-  full
-    .split(/\n|; | \| /)
-    .filter((l) => !LOOPBACK.test(l) && !MODELS_REFRESH.test(l))
-    .join('\n');
+  withoutModelsRefresh(
+    full
+      .split('\n')
+      .filter((l) => !LOOPBACK.test(l))
+      .join('\n'),
+  );
 
 /**
  * Отказ вызова runtime из-за недоступного провайдера (alpha.81) — одно
