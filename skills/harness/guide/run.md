@@ -158,8 +158,17 @@ decision and no change within `--repeat-wait`: check the agent command and
 its logs),
 22 max-sessions, 23 agent-error (the command did not start, or a session
 failed on a provider refusal — usage limit or credentials; no new sessions
-start), 16 aborted
-(signal). Progress lines go to stderr.
+start), 24 environment (the network or the provider stayed unreachable
+longer than `--network-wait`, default 12h), 16 aborted
+(signal). Progress lines go to stderr. A lead session that fails while the
+provider is unreachable (network signals in its stderr or failure event, or
+a TCP probe of the provider fails) is not an idle session and does not count
+toward `--max-sessions`: the driver logs «сеть недоступна — жду», probes
+after 1, 2, 5, then every 10 min, logs «сеть вернулась — продолжаю» and
+re-reads what waits for you. A writer or reviewer call that fails the same
+way is the uncounted environment cause `provider-unreachable`: the run
+retries it by itself after a pause (1, 3, 10 min), within the limit of
+uncounted failures.
 
 Before a long cycle, first run the cheap decisive gates
 («перед долгим циклом сначала прогоните дешёвые решающие gates»):
