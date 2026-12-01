@@ -3525,12 +3525,15 @@ export class Engine {
       // Оборванный ответ провайдера (P13-3) — об одном вызове, не о среде
       // всех работ: выдачу не держит.
       // Остановленный молчащий вызов writer (`stalled`, P14a-4) — тоже об
-      // одном вызове, а не о среде всех работ.
+      // одном вызове, а не о среде всех работ. Недоступный провайдер
+      // (`provider-unreachable`, alpha.81) выдачу тоже не держит: повтор ждёт
+      // своей паузы (`PROVIDER_BACKOFF_MS`), а пауза очереди будила бы ведущего.
       if (
         repairPolicy[kind].blocksQueue &&
         !interrupted &&
         !noRetry &&
         options.cause !== 'provider-incomplete' &&
+        options.cause !== 'provider-unreachable' &&
         options.cause !== 'stalled'
       ) {
         const control = tx.control();

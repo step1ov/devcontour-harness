@@ -41,6 +41,8 @@ const EPROTO =
   'API Error: EPROTO: The TLS handshake failed. Does the server speak TLS on this port?';
 /** Запуск runtime состоялся, затем exit 1 с сетевой диагностикой. */
 const networkDown = { exit: 1, stderr: EPROTO };
+/** Сброс соединения посреди вызова: отказ окружения `transport`, не недоступный провайдер. */
+const resetDown = { exit: 1, stderr: 'read ECONNRESET: socket hang up' };
 const L3 = `claude: runtime завершился отказом: код 1: ${EPROTO}`;
 const GREETING = 'add-greeting';
 
@@ -548,13 +550,16 @@ test('NET10: repairBudget=0 — первый отказ environment, повто�
   }
 });
 
+// alpha.81: недоступный провайдер (EPROTO, DNS, соединение) выдачу больше
+// не держит — его повтор ждёт паузы (`PROVIDER_BACKOFF_MS`); пауза очереди
+// осталась у прочих отказов окружения, например сброса соединения.
 test('NET11: environment-пауза держит выдачу до восстановления; восстановление снимает только свою причину', async () => {
   // Без других причин: пока отказ окружения не разобран, соседняя готовая работа не выдаётся.
   {
     const ctx = hsetup({
       scenario: {
         writer: [
-          networkDown,
+          resetDown,
           implement({ 'src/greet.js': greet, 'src/one.js': '1;\n' }),
           implement({ 'src/greet.js': greet, 'src/two.js': '2;\n' }),
         ],
@@ -612,7 +617,7 @@ test('NET11: environment-пауза держит выдачу до восста�
 
   // Пауза человека, поставленная во время сетевой попытки, остаётся после восстановления.
   {
-    const ctx = hsetup({ scenario: { writer: [networkDown, implement()], reviewer: approve() } });
+    const ctx = hsetup({ scenario: { writer: [resetDown, implement()], reviewer: approve() } });
     const h: Harness = openWith(ctx, {
       wrap: beforeWriter((n) => {
         if (n === 0) h.engine.pause('operator');
@@ -637,7 +642,7 @@ test('NET11: environment-пауза держит выдачу до восста�
 
   // Причина provider-auth, записанная одновременно, остаётся после восстановления environment.
   {
-    const ctx = hsetup({ scenario: { writer: [networkDown, implement()], reviewer: approve() } });
+    const ctx = hsetup({ scenario: { writer: [resetDown, implement()], reviewer: approve() } });
     const h: Harness = openWith(ctx, {
       wrap: beforeWriter((n) => {
         if (n === 0)

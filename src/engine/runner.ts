@@ -251,6 +251,8 @@ import {
   classifyFailure,
   environmentCauseOf,
   failureOrigin,
+  providerRefusal,
+  providerUnreachable,
   registryPullFailure,
   registryPullStep,
   withSuffix,
@@ -899,6 +901,38 @@ export class Runner {
     return writerEpisodes ? 'dropped' : 'recorded';
   }
 
+  /** Пауза `hold`: штатная остановка прерывает её. */
+  private holding?: AbortController;
+
+  /**
+   * Подождать `ms`, продлевая роль controller (alpha.81, пауза перед
+   * повтором после недоступного провайдера): очередь не выглядит брошенной.
+   * Роль утрачена или штатная остановка (`stop`) — ожидание кончается сразу.
+   */
+  async hold(ms: number) {
+    if (ms <= 0 || !this.engine.lead(this.owner)) return;
+    const controller = new AbortController();
+    this.holding = controller;
+    const timer = setInterval(
+      () => {
+        if (!this.engine.lead(this.owner)) controller.abort();
+      },
+      Math.max(500, this.policy.leaseMs / 3),
+    );
+    try {
+      await new Promise<void>((done) => {
+        const t = setTimeout(done, ms);
+        controller.signal.addEventListener('abort', () => {
+          clearTimeout(t);
+          done();
+        });
+      });
+    } finally {
+      clearInterval(timer);
+      if (this.holding === controller) this.holding = undefined;
+    }
+  }
+
   /** Освободить роль controller: процесс больше не ведёт очередь. */
   release() {
     this.stopLead();
@@ -985,6 +1019,7 @@ export class Runner {
   /** Штатная остановка: пауза `shutdown`, прерывание попыток, освобождение роли controller. */
   async stop() {
     this.engine.pause('shutdown');
+    this.holding?.abort();
     // Прерванная остановкой попытка не упала: поручение вернётся в очередь
     // и продолжится с кандидата или черновика (см. catch в `execute`).
     for (const job of this.jobs.values()) {
@@ -1348,6 +1383,11 @@ export class Runner {
           undefined,
           response.diagnostics.contextExhausted,
         );
+      // Провайдер недоступен по сети (alpha.81): не засчитан, повтор — после
+      // паузы (`PROVIDER_BACKOFF_MS`), в пределе незасчитанных отказов. Отказ
+      // провайдера (лимит, вход) сильнее: он не пройдёт с сетью.
+      if (!providerRefusal(message) && providerUnreachable(message))
+        throw new TaskFailure('environment', message, undefined, 'provider-unreachable');
       // Runtime ревьюера упал, не вернув ревью (P11-3: таймаут или предел
       // провайдера): это не замечание к коду исполнителя — отказ окружения
       // с однократным повтором и общим пределом нейтральных отказов.

@@ -13,6 +13,7 @@ import {
 import { RECOVERY_THRESHOLD, isNeutral } from './property-recovery.ts';
 import { repeatedDefectPending } from '../projections/lead-recovery.ts';
 import { blockingRequest } from './input-requests.ts';
+import { providerUnreachable } from './classify.ts';
 import type { LeadHold } from '../projections/lead-recovery.ts';
 
 export type RepairDecision =
@@ -351,4 +352,46 @@ export function repairDecision(
     blocksQueue: rule.blocksQueue ?? false,
     reason: `${work.id}: ${kind}, повтор ${identical} из ${repeats}.${detail}`,
   };
+}
+
+/**
+ * Паузы перед повтором работы, чей вызов writer или reviewer упал на
+ * недоступном провайдере (alpha.81, `provider-unreachable`): после первого
+ * такого отказа подряд — 1 мин, после второго — 3 мин, дальше — 10 мин.
+ * Повтор сразу же в ночь без сети тратил бы предел незасчитанных отказов за
+ * секунды; пауза даёт сети вернуться. Предел — прежний `MAX_NEUTRAL_FAILURES`.
+ */
+export const PROVIDER_BACKOFF_MS: readonly number[] = [60_000, 180_000, 600_000];
+
+/**
+ * Сколько ещё ждать до повтора упавших работ, чьи последние отказы подряд —
+ * недоступный провайдер (`providerUnreachable` в тексте отказа окружения):
+ * наибольший остаток паузы среди них; 0 — ждать нечего. Работа на пределе
+ * незасчитанных отказов, с разбором или ждущая вопроса не ждёт: повтора у
+ * неё нет. Только чтение записанного состояния.
+ */
+export function providerBackoffMs(
+  view: ExecutionView,
+  works: readonly WorkState[],
+  now: number,
+  schedule: readonly number[] = PROVIDER_BACKOFF_MS,
+): number {
+  let wait = 0;
+  for (const w of works) {
+    if (w.status !== 'failed' || w.recovery || w.failureKind !== 'environment') continue;
+    if ((w.neutralFailures ?? 0) >= MAX_NEUTRAL_FAILURES) continue;
+    const ended = view.attempts(w.id).filter((a) => a.status !== 'active');
+    let streak = 0;
+    for (let i = ended.length - 1; i >= 0; i--) {
+      const a = ended[i]!;
+      if (a.status !== 'failed' || a.failureKind !== 'environment') break;
+      if (!providerUnreachable(a.error ?? '')) break;
+      streak++;
+    }
+    const last = ended.at(-1);
+    if (!streak || !last?.finishedAt || !schedule.length) continue;
+    const pause = schedule[Math.min(streak, schedule.length) - 1]!;
+    wait = Math.max(wait, pause - (now - Date.parse(last.finishedAt)));
+  }
+  return Math.max(0, wait);
 }

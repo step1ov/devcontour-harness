@@ -67,6 +67,30 @@ const providerStream = (message: string) =>
   /stream disconnected before completion|selected model is at capacity/i.test(message);
 
 /**
+ * Провайдер недоступен по сети (alpha.81): codex «workspace routing
+ * discovery timed out», «request timed out», «error sending request for
+ * url …», «failed to refresh available models». В пилоте ночью пропала сеть,
+ * и вызов writer с таким текстом засчитался неизвестным отказом. Признаки
+ * узкие, текстом runtime: голое «timed out» сюда не входит.
+ */
+const providerOffline = (message: string) =>
+  /workspace routing discovery timed out|failed to refresh available models|\brequest timed out\b|error sending request for url/i.test(
+    message,
+  );
+
+/**
+ * Отказ runtime из-за недоступного провайдера (alpha.81): признаки
+ * `providerOffline`, транспортные коды (DNS, соединение, TLS) и обрыв потока
+ * («stream disconnected before completion»). Runner ставит по нему причину
+ * `provider-unreachable` отказу вызова writer или reviewer: не засчитан,
+ * повтор — с паузой, пока сеть не вернётся (`PROVIDER_BACKOFF_MS`).
+ */
+export const providerUnreachable = (message: string) =>
+  providerOffline(message) ||
+  transportFailure(message) ||
+  /stream disconnected before completion/i.test(message);
+
+/**
  * Реестр образов или пакетов оборвал загрузку (alpha.71, C1; ревью C
  * MEDIUM-3): в одной строке (или звене вывода шага, `|`) — контекст загрузки
  * (`docker pull`, `Pulling`, `/v2/`, `registry`, `manifest`,
@@ -115,7 +139,7 @@ export function classifyFailure(error: unknown, full: string): FailureKind {
   if (error instanceof HarnessError && byCode[error.code]) return byCode[error.code]!;
   if (providerRefusal(message)) return 'provider-auth';
   if (providerIncomplete(message) || providerStream(message)) return 'environment';
-  if (transportFailure(message)) return 'environment';
+  if (transportFailure(message) || providerOffline(message)) return 'environment';
   // Поле `timeout=false` в сообщении шага («Шаг X: exit=1; timeout=false»)
   // говорит как раз, что предела не было: оно не признак превышения времени.
   if (
@@ -173,6 +197,7 @@ export function environmentCauseOf(
     return error.original ? environmentCauseOf(error.original, full, kind) : 'cleanup';
   if (error instanceof TaskFailure && error.diagnosis) return error.diagnosis;
   if (providerIncomplete(message)) return 'provider-incomplete';
+  if (providerOffline(message)) return 'provider-unreachable';
   if (
     transportFailure(message) ||
     providerStream(message) ||

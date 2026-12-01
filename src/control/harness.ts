@@ -45,7 +45,7 @@ import { inputContextSource, withInput, type InputMessageRef } from '../engine/i
 import { cliAdapter } from '../agents/cli-adapter.ts';
 import { Engine } from '../engine/engine.ts';
 import { runResult } from '../engine/result.ts';
-import { repairDecision } from '../engine/repair.ts';
+import { PROVIDER_BACKOFF_MS, providerBackoffMs, repairDecision } from '../engine/repair.ts';
 import { Runner, type RunnerHooks } from '../engine/runner.ts';
 import { standaloneHost } from '../engine/standalone.ts';
 import { HARNESS_VERSION } from '../package.ts';
@@ -130,9 +130,27 @@ export interface HarnessOptions {
    * попытки.
    */
   hooks?: RunnerHooks;
+  /**
+   * Паузы перед повтором после недоступного провайдера (alpha.81); по
+   * умолчанию `PROVIDER_BACKOFF_MS` (1, 3, 10 мин). Тесты задают короче.
+   */
+  providerBackoffMs?: readonly number[];
 }
 
 const stateFile = (dir: string) => join(dir, 'state.sqlite');
+
+/**
+ * Паузы после недоступного провайдера из `HARNESS_PROVIDER_BACKOFF_MS`
+ * (alpha.81): миллисекунды через запятую, каждая не больше часа. Нет
+ * переменной или значение не разобрано — умолчание `PROVIDER_BACKOFF_MS`.
+ */
+function backoffFromEnv(): number[] | undefined {
+  const raw = process.env.HARNESS_PROVIDER_BACKOFF_MS;
+  if (!raw?.trim()) return undefined;
+  const values = raw.split(',').map((x) => x.trim());
+  if (!values.every((x) => /^\d+$/.test(x) && Number(x) <= 3_600_000)) return undefined;
+  return values.map(Number);
+}
 
 /**
  * Доменные операции harness — общие для библиотеки и CLI. Здесь нет
@@ -1346,6 +1364,7 @@ export class Harness {
           this.workflows.finish(job);
           continue;
         }
+        await this.providerBackoff(job, graphId);
         if ((await this.recoverProperties(job, graphId)) || this.repair(job, graphId)) {
           this.workflows.finish(job, true);
           continue;
@@ -1360,6 +1379,29 @@ export class Harness {
         clearInterval(timer);
       }
     }
+  }
+
+  /**
+   * Провайдер недоступен (alpha.81, `provider-unreachable`): до повтора
+   * таких работ — пауза (`PROVIDER_BACKOFF_MS`), пока сеть не вернётся.
+   * Роль controller на паузе продлевается (`Runner.hold`): ожидание видно как
+   * идущий run, и `lead drive` ведущего не будит. Запись — в истории задания.
+   */
+  private async providerBackoff(job: WorkflowJob, graphId: string) {
+    const schedule = this.options.providerBackoffMs ?? backoffFromEnv() ?? PROVIDER_BACKOFF_MS;
+    const wait = this.engine.read((v) =>
+      providerBackoffMs(v, v.works(graphId), this.engine.clock(), schedule),
+    );
+    if (wait <= 0) return;
+    try {
+      this.workflows.note(
+        job,
+        `provider-backoff: провайдер недоступен — повтор через ${Math.ceil(wait / 1000)} с`,
+      );
+    } catch {
+      /* запись — пояснение, не условие паузы */
+    }
+    await this.runner.hold(wait);
   }
 
   /**

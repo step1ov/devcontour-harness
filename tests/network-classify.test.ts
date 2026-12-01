@@ -2,7 +2,12 @@ import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { HarnessError, type FailureKind } from '../src/contracts/index.ts';
-import { BlockedError, classifyFailure } from '../src/engine/classify.ts';
+import {
+  BlockedError,
+  classifyFailure,
+  environmentCauseOf,
+  providerUnreachable,
+} from '../src/engine/classify.ts';
 import { TaskFailure, repairPolicy } from '../src/engine/failure.ts';
 
 /** Сообщение, которое runner строит из отказа runtime (см. runner: «runtime завершился отказом»). */
@@ -136,4 +141,36 @@ test('NET08: «timeout=false» в сообщении шага — не прев�
   assert.notEqual(kindOf('Шаг install-web: exit=1; timeout=false'), 'timeout');
   assert.equal(kindOf('Шаг install-web: exit=1; timeout=true'), 'timeout');
   assert.notEqual(kindOf('Gate combo: exit=null; TIMEOUT=false'), 'timeout');
+});
+
+// alpha.81: провайдер недоступен по сети (пилот solo: ночью пропала сеть).
+test('alpha.81: недоступный провайдер codex — environment с причиной provider-unreachable; голое «timed out» и отказ провайдера — нет', () => {
+  for (const reason of [
+    'workspace routing discovery timed out',
+    'codex_models_manager::manager: failed to refresh available models: request timed out',
+    'error sending request for url (https://chatgpt.com/backend-api/codex/responses)',
+    'ERROR: Request timed out',
+  ]) {
+    const message = runtime(reason);
+    assert.equal(kindOf(message), 'environment', reason);
+    assert.equal(
+      environmentCauseOf(new Error(message), message, 'environment'),
+      'provider-unreachable',
+      reason,
+    );
+    assert.equal(providerUnreachable(message), true, reason);
+  }
+  // Транспортные коды и обрыв потока — тоже недоступный провайдер для runner.
+  for (const reason of [
+    'connect ECONNREFUSED 1.2.3.4:443',
+    'getaddrinfo ENOTFOUND api.openai.com',
+    'connect ETIMEDOUT 1.2.3.4:443',
+    'stream disconnected before completion: error sending request',
+  ])
+    assert.equal(providerUnreachable(runtime(reason)), true, reason);
+  for (const reason of ['the build timed out', 'test "request timed outs" failed', 'Selected model is at capacity'])
+    assert.equal(providerUnreachable(runtime(reason)), false, reason);
+  assert.equal(kindOf(runtime('the build timed out')), 'unknown');
+  // Лимит провайдера рядом с сетевым текстом — отказ провайдера.
+  assert.equal(kindOf(runtime('Rate limit reached; request timed out')), 'provider-auth');
 });

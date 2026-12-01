@@ -225,6 +225,15 @@ export const environmentCauseCatalog: Record<EnvironmentCause, Omit<FailureCatal
     actor: 'harness',
     fixes: ['повтор, продолжающий ту же сессию исполнителя'],
   },
+  'provider-unreachable': {
+    meaning:
+      'Провайдер модели недоступен по сети (нет сети, DNS, соединение, обрыв потока): вызов исполнителя или reviewer не дошёл до модели; о работе это не говорит.',
+    actor: 'harness',
+    fixes: [
+      'повтор после паузы (1, затем 3 мин), продолжающий ту же сессию; предел — незасчитанные отказы работы',
+      'дальше — вернуть сеть; lead drive сам ждёт её и продолжает',
+    ],
+  },
   preflight: {
     meaning: 'Отказ до начала работы: исполнитель не вызывался.',
     actor: 'lead',
