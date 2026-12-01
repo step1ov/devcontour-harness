@@ -197,10 +197,10 @@ test('NET08: writer exit 1 с EPROTO — environment, один repair:environmen
   assert.equal(stopCode(h, GREETING, first.id), 'RUNTIME_UNAVAILABLE');
 
   // Один автоматический repair:environment; retry снял текущий класс отказа.
-  // Сетевой отказ вызова runtime (alpha.81, provider-unreachable) бюджет
-  // восстановлений группы не тратит.
+  // EPROTO (alpha.81) — не простой сети, а прежний `transport`: повтор
+  // тратит бюджет восстановлений, как раньше.
   assert.deepEqual(repairEvents(h, data), ['repair:environment']);
-  assert.equal(data.workflow?.repairs ?? 0, 0);
+  assert.equal(data.workflow?.repairs, 1);
   assert.equal(data.workflow?.status, 'completed');
   assert.equal(atWriter.length, 3, 'writer: две попытки add-greeting и одна add-farewell');
   assert.equal(ctx.calls('claude', 'writer'), 3);
@@ -382,9 +382,8 @@ test('ревью alpha.78 R-L3: отказ второго решения вос�
   h.close();
 });
 
-// alpha.81: сетевой отказ вызова runtime (EPROTO) — `provider-unreachable`
-// со своим пределом пауз, правило одинаковых отпечатков к нему не
-// применяется; правило проверяется отказом окружения `transport`.
+// alpha.81: правило одинаковых отпечатков проверяется отказом окружения
+// `transport` (перегрузка модели); у `provider-unreachable` свой предел пауз.
 test('NET09: два одинаковых отказа окружения (перегрузка модели) при запасе maxAttempts=3/repairBudget=2 — две попытки, один repair, stop RUNTIME_UNAVAILABLE', async () => {
   const ctx = hsetup({
     scenario: { writer: resetDown, reviewer: approve() },
@@ -512,7 +511,7 @@ test('NET10: maxAttempts=1 — отказ environment попытку не тра
   assert.equal(work.status, 'done');
   assert.equal(work.attempt, 1, 'засчитана только попытка, исполнившая работу');
   assert.equal(h.policy.maxAttempts, 1, 'лимит не повышен');
-  assert.equal(data.workflow?.repairs ?? 0, 0, 'provider-unreachable бюджет не тратит');
+  assert.equal(data.workflow?.repairs, 1);
   h.close();
 });
 
@@ -560,7 +559,7 @@ test('NET10: repairBudget=0 — первый отказ environment, повто�
   }
 });
 
-// alpha.81: недоступный провайдер (EPROTO, DNS, соединение) выдачу больше
+// alpha.81: недоступный провайдер (DNS, отказ соединения, сброс) выдачу больше
 // не держит — его повтор ждёт паузы (`PROVIDER_BACKOFF_MS`); пауза очереди
 // осталась у прочих отказов окружения, например перегрузки модели.
 test('NET11: environment-пауза держит выдачу до восстановления; восстановление снимает только свою причину', async () => {

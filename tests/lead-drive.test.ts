@@ -2261,22 +2261,44 @@ test('ревью alpha.81 MEDIUM-3: проба через HTTP-прокси (CON
 test('ревью alpha.81 MEDIUM-3: пробы нет — решают признаки: с признаками ждать сеть, без них — обычный простой', async () => {
   const env = engineOf();
   ready(env.engine, graphOf({ a: [] }));
+  // Без пробы после паузы — новая сессия, но срок простоя идёт дальше; предел
+  // мигающей сети (6) без прошедшей пробы не действует — только --network-wait.
+  // Счёт сессий, а не время: драйвер снимается сигналом после девятой.
+  const abort = new AbortController();
   const down = await driveOf(
     env,
     { mode: 'network-down' },
     {
       idleSessions: 1,
       networkBackoffMs: [5],
-      networkWaitMs: 3000,
+      networkWaitMs: 600_000,
+      signal: abort.signal,
+      probe: () => Promise.resolve(undefined),
+      onLog: (l) => {
+        if (/^сессия 9 закончилась/.test(l)) abort.abort();
+      },
+    },
+  ).promise;
+  assert.equal(down.outcome, 'aborted', down.message);
+  assert.ok(down.sessions.length >= 9, String(down.sessions.length));
+  // Девятую сессию сигнал снял до её разбора.
+  assert.ok(
+    down.sessions.slice(0, 8).every((s) => s.networkDown),
+    'все сессии до сигнала — без сети',
+  );
+  // Срок --network-wait без пробы по-прежнему кончает ожидание исходом environment.
+  const bounded = await driveOf(
+    env,
+    { mode: 'network-down' },
+    {
+      idleSessions: 1,
+      networkBackoffMs: [5],
+      networkWaitMs: 200,
       probe: () => Promise.resolve(undefined),
     },
   ).promise;
-  // Без пробы после паузы — новая сессия, но срок простоя идёт дальше; предел
-  // мигающей сети (6) без прошедшей пробы не действует — только --network-wait.
-  assert.equal(down.outcome, 'environment', down.message);
-  assert.ok(down.sessions.length > 7, String(down.sessions.length));
-  assert.ok(down.sessions.every((s) => s.networkDown));
-  assert.match(down.message, /^сеть или провайдер недоступны дольше 3 с/);
+  assert.equal(bounded.outcome, 'environment', bounded.message);
+  assert.match(bounded.message, /^сеть или провайдер недоступны дольше 1 с/);
   const plain = await driveOf(
     env,
     { code: 1 },

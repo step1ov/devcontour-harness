@@ -1993,7 +1993,8 @@ view`) в пределе длины сохраняет хвост — остат
   `environmentCause` (события `attempt.diagnosed`, отчёт эффекта; JSON
   Schema `run-event` и `value-report`). Начатый вызов writer или reviewer
   упал с сетевой ошибкой (в том числе `ECONNRESET`, «socket hang up»,
-  «fetch failed», «network error», «Connection error»): класс
+  «fetch failed», «network error», «Connection error»; не `EPROTO` и не
+  «TLS handshake failed» — они прежний `transport`): класс
   `environment`, не засчитан, пауза очереди не ставится; прежде —
   `unknown` (засчитан) или `environment`/`transport` с паузой очереди
   `runtime`. Потребитель со строгим перечнем причин добавляет значение.

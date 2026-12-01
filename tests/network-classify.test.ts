@@ -176,6 +176,9 @@ test('alpha.81: недоступный провайдер — одно прав�
     'the build timed out',
     'test "request timed outs" failed',
     'Selected model is at capacity',
+    // EPROTO и неудачное рукопожатие TLS — настройка прокси или VPN, не простой сети.
+    'API Error: EPROTO: The TLS handshake failed. Does the server speak TLS on this port?',
+    'TLS handshake failed',
     // Шум codex и при сети — и вся строка, и часть отказа через «; ».
     'codex_models_manager::manager: failed to refresh available models: request timed out',
     'exit; failed to refresh available models: request timed out',

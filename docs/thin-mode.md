@@ -92,7 +92,8 @@ max_output_tokens`), — отказ окружения `provider-incomplete`: н
    сводкой. Недоступный провайдер (alpha.81): начатый вызов writer или
    reviewer упал с сетевой ошибкой (codex «workspace routing discovery
    timed out», «request timed out», «error sending request for url»; DNS,
-   отказ соединения, TLS, `ECONNRESET`, «socket hang up», «fetch failed»,
+   отказ соединения, срок рукопожатия TLS — не `EPROTO` и не «TLS handshake
+   failed», они прежний `transport`; `ECONNRESET`, «socket hang up», «fetch failed»,
    «network error», «Connection error» Claude Code без сети, «stream
    disconnected»; строки с локальным адресом не в счёт) — отказ окружения
    `provider-unreachable`: не засчитан, очередь не на паузе, автоповтор

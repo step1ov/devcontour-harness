@@ -112,7 +112,8 @@ const withoutNoise = (full: string) =>
 /**
  * Отказ вызова runtime из-за недоступного провайдера (alpha.81) — одно
  * правило для сетевых ошибок вызова writer или reviewer: признаки
- * `providerOffline`, транспортные коды (DNS, соединение, TLS), сброс
+ * `providerOffline`, транспортные коды (DNS, отказ и срок соединения,
+ * срок рукопожатия TLS; не EPROTO и не «TLS handshake failed»), сброс
  * соединения (`ECONNRESET`, «socket hang up»), «fetch failed», «network
  * error», «Connection error» (Claude Code без сети: «API Error: Connection
  * error.») и обрыв потока («stream disconnected before completion»).
@@ -125,7 +126,12 @@ export const providerUnreachable = (full: string) => {
   const message = withoutNoise(full);
   return (
     providerOffline(message) ||
-    transportFailure(message) ||
+    // DNS, отказ и срок соединения — сеть; EPROTO и неудачное рукопожатие
+    // TLS — чаще настройка прокси или VPN, а не простой сети: прежний
+    // `transport` (повтор без паузы, затем ход ведущего).
+    /\b(?:econnrefused|enotfound|eai_again|etimedout|ehostunreach|enetunreach)\b|\btls handshake timeout\b/i.test(
+      message,
+    ) ||
     /stream disconnected before completion|\beconnreset\b|socket hang up|fetch failed|\bnetwork error\b|\bconnection error\b/i.test(
       message,
     )
