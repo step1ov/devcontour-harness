@@ -160,15 +160,20 @@ its logs),
 failed on a provider refusal — usage limit or credentials; no new sessions
 start), 24 environment (the network or the provider stayed unreachable
 longer than `--network-wait`, default 12h), 16 aborted
-(signal). Progress lines go to stderr. A lead session that fails while the
-provider is unreachable (network signals in its stderr or failure event, or
-a TCP probe of the provider fails) is not an idle session and does not count
-toward `--max-sessions`: the driver logs «сеть недоступна — жду», probes
-after 1, 2, 5, then every 10 min, logs «сеть вернулась — продолжаю» and
-re-reads what waits for you. A writer or reviewer call that fails the same
-way is the uncounted environment cause `provider-unreachable`: the run
-retries it by itself after a pause (1, 3, 10 min), within the limit of
-uncounted failures.
+(signal). Progress lines go to stderr. After a lead session that fails or
+times out without a decision, the driver probes the provider (TCP to port
+443 of the provider hosts, through `HTTPS_PROXY`/`ALL_PROXY` by `CONNECT`;
+`--network-probe-host` overrides the hosts). The probe decides: only when it
+fails is the session network-down — not an idle session and not counted
+toward `--max-sessions`; behind a SOCKS proxy, where there is no probe, the
+network signals in its stderr or failure event decide. The driver logs
+«сеть недоступна — жду», probes after 1, 2, 5, then every 10 min, logs
+«сеть вернулась — продолжаю», starts the outage clock anew and re-reads
+what waits for you. A writer or reviewer call that fails the same way is
+the uncounted environment cause `provider-unreachable`: the run retries it
+by itself after 1, 3, 10, 10, 10 min (its own bound, about 34 min; it spends
+neither the uncounted-failure limit nor the repair budget), then the work
+stops for you.
 
 Before a long cycle, first run the cheap decisive gates
 («перед долгим циклом сначала прогоните дешёвые решающие gates»):

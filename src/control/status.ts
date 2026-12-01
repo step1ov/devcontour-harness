@@ -183,9 +183,20 @@ export function statusOf(
     const releaseApproved = new Set(
       release.repositories.filter((r) => r.status === 'approved').map((r) => r.repositoryId),
     );
+    // Работа прежнего выпуска (принята до последнего release done) — уже
+    // проверена его ревью: строка прежняя (то же правило, что у шага документации).
+    const doneAt = v.local('lead', WORKSPACE_OWNER, 'log')?.release?.doneAt;
     const reviewAtRelease = (w: WorkState) =>
       w.status === 'done' &&
       soloFlowOn(source.policy) &&
+      !(
+        doneAt &&
+        (attemptsOf(w.id)
+          .filter((a) => a.status === 'succeeded' && a.finishedAt)
+          .map((a) => a.finishedAt!)
+          .sort()
+          .at(-1) ?? '') <= doneAt
+      ) &&
       !releaseApproved.has(w.order.repositoryId) &&
       !attemptsOf(w.id)
         .filter((a) => a.status === 'succeeded')

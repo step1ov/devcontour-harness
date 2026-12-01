@@ -197,8 +197,10 @@ test('NET08: writer exit 1 с EPROTO — environment, один repair:environmen
   assert.equal(stopCode(h, GREETING, first.id), 'RUNTIME_UNAVAILABLE');
 
   // Один автоматический repair:environment; retry снял текущий класс отказа.
+  // Сетевой отказ вызова runtime (alpha.81, provider-unreachable) бюджет
+  // восстановлений группы не тратит.
   assert.deepEqual(repairEvents(h, data), ['repair:environment']);
-  assert.equal(data.workflow?.repairs, 1);
+  assert.equal(data.workflow?.repairs ?? 0, 0);
   assert.equal(data.workflow?.status, 'completed');
   assert.equal(atWriter.length, 3, 'writer: две попытки add-greeting и одна add-farewell');
   assert.equal(ctx.calls('claude', 'writer'), 3);
@@ -510,10 +512,12 @@ test('NET10: maxAttempts=1 — отказ environment попытку не тра
   assert.equal(work.status, 'done');
   assert.equal(work.attempt, 1, 'засчитана только попытка, исполнившая работу');
   assert.equal(h.policy.maxAttempts, 1, 'лимит не повышен');
-  assert.equal(data.workflow?.repairs, 1);
+  assert.equal(data.workflow?.repairs ?? 0, 0, 'provider-unreachable бюджет не тратит');
   h.close();
 });
 
+// alpha.81: бюджет восстановлений проверяется отказом окружения `transport`;
+// сетевой отказ вызова runtime его не тратит (NET08).
 test('NET10: repairBudget=0 — первый отказ environment, повтора нет, ref не продвинут', async () => {
   for (const [label, limits, reason] of [
     [
@@ -523,7 +527,7 @@ test('NET10: repairBudget=0 — первый отказ environment, повто�
     ],
   ] as const) {
     const ctx = hsetup({
-      scenario: { writer: [networkDown, implement()], reviewer: approve() },
+      scenario: { writer: [resetDown, implement()], reviewer: approve() },
       policy: (p: any) => {
         Object.assign(p, limits);
       },

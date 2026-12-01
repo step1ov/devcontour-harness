@@ -16,6 +16,7 @@ import {
   executionDigest,
   executionPolicySchema,
   policyIssues,
+  WORKSPACE_OWNER,
   workGraphSchema,
   type WorkGraph,
 } from '../src/contracts/index.ts';
@@ -149,6 +150,18 @@ test('solo: сдача без ревью — свои gates на интегра�
   assert.throws(() =>
     ctx.repo.git('rev-parse', '--verify', '-q', 'refs/heads/harness/work-add-farewell'),
   );
+  // Ревью alpha.81 M1: работа прежнего выпуска (принята до release done)
+  // проверена его ревью — строка прежняя; принятая позже — с припиской.
+  ctx.h().store.transact('lead.recorded', (tx) =>
+    tx.putLocal('lead', WORKSPACE_OWNER, 'log', {
+      entries: [],
+      release: { doneAt: a!.finishedAt!, summary: 'прежний выпуск', works: 1 },
+    }),
+  );
+  const status = ctx.h().status();
+  const line = (id: string) => status.works.find((w) => w.id === id)!.stage.line;
+  assert.match(line('add-greeting'), /^add-greeting: принято;/);
+  assert.match(line('add-farewell'), /^add-farewell: принято \(ревью — на выпуске\);/);
 });
 
 test('solo: отказ gate — та же сессия в дереве нити; принятая сдача CAS без ревью', async () => {
@@ -248,6 +261,19 @@ test('solo: политика — только в тонком режиме, вн
   });
   assert.deepEqual(policyIssues(s), []);
   assert.equal(executionDigest(s), executionDigest(thin), 'смена потока — не новое согласование');
+  // alpha.81: в solo действующие чувствительные метки (не по умолчанию) — в digest.
+  const labelled = (labels: string[], flow?: 'solo') =>
+    policy((p) => {
+      p.harnessMode = 'thin';
+      if (flow) p.thinFlow = flow;
+      p.review.passes = { sensitiveLabels: labels };
+    });
+  assert.equal(
+    executionDigest(labelled(['auth', 'payments', 'security'], 'solo')),
+    executionDigest(s),
+  );
+  assert.notEqual(executionDigest(labelled(['billing'], 'solo')), executionDigest(s));
+  assert.equal(executionDigest(labelled(['billing'])), executionDigest(thin), 'вне solo — прежний');
   const outside = policy((p) => {
     p.thinFlow = 'solo';
   });
@@ -623,6 +649,20 @@ test('solo (alpha.81): чувствительная работа — ревью 
   assert.match(line('add-farewell').line, /^add-farewell: принято \(ревью — на выпуске\);/);
   assert.match(line('add-farewell').lineEn, /^add-farewell: accepted \(review at release\);/);
   assert.match(line('add-greeting').line, /^add-greeting: принято;/);
+  const stage0 = (id: string) => status.works.find((w) => w.id === id)!.stage.line;
+  // Одобренное ревью выпуска (настоящий review-release, fake reviewer) снимает
+  // приписку: работа проверена ревью выпуска.
+  const round = await ctx.h().reviewRelease({});
+  assert.equal(round.kind, 'release');
+  assert.equal(round.approved, true, round.summary);
+  assert.match(
+    stage0('add-farewell'),
+    /^add-farewell: принято \(ревью — на выпуске\);/,
+    'до раунда',
+  );
+  const after = ctx.h().status();
+  const stage = (id: string) => after.works.find((w) => w.id === id)!.stage;
+  assert.match(stage('add-farewell').line, /^add-farewell: принято;/);
 });
 
 test('solo (alpha.81): review.passes.sensitiveLabels задаёт свои метки — работа с меткой из списка проходит ревью сдачи, метка вне списка — нет', async () => {

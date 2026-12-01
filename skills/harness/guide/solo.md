@@ -18,7 +18,7 @@ The default flow (`works`, no field) is unchanged.
   register the work after it. An answer that arrives later reaches the same
   session as an order diff.
 - **Fast gates on the order:** types, lint, build, unit and the work's own
-  fast acceptance file. No `regressionGates` (validate refuses them). The
+  fast acceptance file. No `regressionGates` (validate refuses them for every solo work, sensitive ones included: the heavy suites are the writer's before handover and the full gates run at release). The
   writer is told it owns the release, has real services and must run the
   heavy suites its change touches before handing over.
 - **A handover** is the thin handover without the review: own gates on a
@@ -40,8 +40,10 @@ The default flow (`works`, no field) is unchanged.
 - **"Accepted" means the mechanical handover checks passed**, not
   "reviewed": a plain solo work is reviewed only by the approved release
   review of its repository. Until then `status` shows it as
-  «принято (ревью — на выпуске)» / "accepted (review at release)". Do not
-  report the release as reviewed before `review-release` approves it.
+  «принято (ревью — на выпуске)» / "accepted (review at release)"; a newer
+  accepted target makes the approval stale and the line returns until the
+  next round approves. Do not report the release as reviewed before
+  `review-release` approves it.
 - **Release, as usual:** `review-release` (the full gates and the release
   review with its second pass). Findings → one fixes work per repository per
   round; it continues the same writer session by itself. Then

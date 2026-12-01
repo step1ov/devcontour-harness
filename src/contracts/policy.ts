@@ -37,6 +37,7 @@ import {
 import {
   reviewPassesPolicySchema,
   sensitiveLabelOf,
+  SENSITIVE_WORK_LABELS,
   type ReviewPassesPolicy,
 } from './review-passes.ts';
 
@@ -774,7 +775,33 @@ export const executionDigest = (policy: ExecutionPolicy) =>
     release: undefined,
     // Второй проход ревью (alpha.70) — надзор ревью, не условие исполнения.
     review: { ...policy.review, passes: undefined },
+    // Поток solo (alpha.81): действующие чувствительные метки решают, какие
+    // работы проходят ревью сдачи, — их смена посреди выпуска делает
+    // согласования устаревшими. Метки по умолчанию поля не дают: digest
+    // прежний, и смена потока при них согласования не трогает.
+    ...((labels) => (labels ? { soloSensitiveLabels: labels } : {}))(soloSensitiveDigest(policy)),
   });
+
+/**
+ * Действующие чувствительные метки потока solo для `executionDigest`
+ * (alpha.81): отсортированные, если отличаются от `SENSITIVE_WORK_LABELS`;
+ * вне solo и при умолчании — undefined.
+ */
+function soloSensitiveDigest(policy: ExecutionPolicy): string[] | undefined {
+  if (!soloFlowOn(policy)) return undefined;
+  const passes = policy.review.passes;
+  const labels = [
+    ...new Set(
+      typeof passes === 'object' && passes.sensitiveLabels
+        ? passes.sensitiveLabels
+        : SENSITIVE_WORK_LABELS,
+    ),
+  ].sort();
+  const fallback = [...SENSITIVE_WORK_LABELS].sort();
+  return labels.length === fallback.length && labels.every((l, i) => l === fallback[i])
+    ? undefined
+    : labels;
+}
 
 /**
  * Переносит ли интеграция PASS кандидата при том же дереве (gates и ревью):
