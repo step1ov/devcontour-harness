@@ -6,6 +6,7 @@ import type {
   ContextLimit,
   FailureKind,
   NoRetryEnvironmentCause,
+  WorkState,
 } from './execution.ts';
 
 export interface RepairRule {
@@ -45,6 +46,29 @@ export interface RepairRule {
  * бы бесконечно: бюджет попыток такие отказы не тратят.
  */
 export const MAX_NEUTRAL_FAILURES = 3;
+
+/**
+ * Паузы перед повтором работы, чей вызов writer или reviewer упал на
+ * недоступном провайдере (alpha.81, причина `provider-unreachable`): после
+ * первого такого отказа подряд — 1 мин, после второго — 3 мин, дальше — по
+ * 10 мин. Предел у этих отказов свой: пауз столько, сколько значений
+ * (≈ 34 мин терпения движка), отказ сверх них останавливает работу для
+ * ведущего; общий предел незасчитанных отказов (`MAX_NEUTRAL_FAILURES`) они не
+ * тратят. Более долгий простой сети ждёт `lead drive`.
+ */
+export const PROVIDER_BACKOFF_MS: readonly number[] = [60_000, 180_000, 600_000, 600_000, 600_000];
+
+/**
+ * Отказы `provider-unreachable` подряд у упавшей работы (`WorkState.providerUnreachable`)
+ * и есть ли ещё повтор с паузой: `undefined` — последний отказ не такой.
+ */
+export function providerUnreachableRetry(
+  w: Pick<WorkState, 'status' | 'failureKind' | 'providerUnreachable'>,
+): { failures: number; retry: boolean } | undefined {
+  const failures = w.failureKind === 'environment' ? (w.providerUnreachable ?? 0) : 0;
+  if (w.status !== 'failed' || !failures) return undefined;
+  return { failures, retry: failures <= PROVIDER_BACKOFF_MS.length };
+}
 
 /**
  * Доработок после приёмки со своим пределом попыток на поручение. Изменённая

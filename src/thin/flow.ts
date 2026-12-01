@@ -14,7 +14,8 @@
 // и её сессии.
 //
 // Поток solo (alpha.79, `thinFlow: solo`): на шаге 5 ревью сдачи нет (и
-// регрессионных gates — их отклоняет validate), принятие дерево и сессии не
+// регрессионных gates — их отклоняет validate), кроме чувствительной работы
+// (`handoverReviewOn`, alpha.81): её сдача проходит ревью, как в works. Принятие дерево и сессии не
 // убирает — их продолжает следующая работа репозитория в выпуске (`thread.ts`).
 
 import { randomUUID } from 'node:crypto';
@@ -32,6 +33,8 @@ import {
   type AttemptState,
   type RuntimeRequest,
   regressionAfterReview,
+  handoverReviewOn,
+  sensitiveLabelOf,
   soloFlowOn,
 } from '../contracts/index.ts';
 import { gateFeedback } from '../engine/gate-feedback.ts';
@@ -200,6 +203,7 @@ async function writer(
             repo.gates
               .filter((g) => !gates.some((x) => x.id === g.id))
               .map((g) => ({ id: g.id, command: g.command.map((a) => execution.redact(a)) })),
+            sensitiveLabelOf(kit.policy.review.passes, work.order.labels),
           )
         : THIN_WRITER_TEXT,
       ...(regression.length ? [regressionGatesText(regression)] : []),
@@ -554,8 +558,9 @@ async function verify(
       h.rearm();
       // Ревью — всё слияние против цели: diff всей работы, а не последней
       // сдачи. Поток solo (alpha.79) ревью сдачи не делает: независимое ревью
-      // — у выпуска, один раз на принятой цели.
-      if (!soloFlowOn(kit.policy))
+      // — у выпуска, один раз на принятой цели; чувствительная работа
+      // (метки `sensitiveLabels`, alpha.81) проходит ревью сдачи и в solo.
+      if (handoverReviewOn(kit.policy, work.order.labels))
         await kit.review(at, work, cwd, target, sha, 'integration', artifacts, signal, context);
       // Регрессионные gates (alpha.76, R3) — после одобренного ревью, в том же
       // дереве и окружении, до CAS. Провал — обычный провал gate: writer

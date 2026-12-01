@@ -69,6 +69,15 @@ export const environmentCauses = [
    * засчитана, очередь не на паузе; повтор продолжает ту же сессию writer.
    */
   'provider-incomplete',
+  /**
+   * Провайдер недоступен по сети (0.1.0-alpha.81): вызов writer или
+   * reviewer упал с признаками недоступности (codex «workspace routing
+   * discovery timed out», «request timed out», «error sending request for
+   * url», DNS, соединение, обрыв потока). Попытка не засчитана, очередь не
+   * на паузе; повтор — после паузы `PROVIDER_BACKOFF_MS`, в пределе
+   * незасчитанных отказов.
+   */
+  'provider-unreachable',
   'preflight',
   'lease-expired',
   'stalled',

@@ -4,6 +4,7 @@ import {
   WORKSPACE_OWNER,
   inputPolicyOf,
   pausedByLead,
+  soloFlowOn,
   type statusDataSchema,
   type AttemptState,
   type CallRecord,
@@ -175,6 +176,32 @@ export function statusOf(
     const needsOf = jobs ? stageNeedsOf(source, v, { jobs, now }) : undefined;
     // Ревью плана, идущее в живом `harness run`: согласование — ход harness.
     const planReviews = livePlanReviews(v, source.policy, now);
+    // Ревью выпуска по репозиториям (alpha.69) — и для строки принятой работы
+    // solo без ревью сдачи (alpha.81): «принято (ревью — на выпуске)», пока
+    // ревью выпуска её репозитория не одобрено.
+    const release = releaseReviewState(v, source.policy);
+    const releaseApproved = new Set(
+      release.repositories.filter((r) => r.status === 'approved').map((r) => r.repositoryId),
+    );
+    // Работа прежнего выпуска (принята до последнего release done) — уже
+    // проверена его ревью: строка прежняя (то же правило, что у шага документации).
+    const doneAt = v.local('lead', WORKSPACE_OWNER, 'log')?.release?.doneAt;
+    const reviewAtRelease = (w: WorkState) =>
+      w.status === 'done' &&
+      soloFlowOn(source.policy) &&
+      !(
+        doneAt &&
+        (attemptsOf(w.id)
+          .filter((a) => a.status === 'succeeded' && a.finishedAt)
+          .map((a) => a.finishedAt!)
+          .sort()
+          .at(-1) ?? '') <= doneAt
+      ) &&
+      !releaseApproved.has(w.order.repositoryId) &&
+      !attemptsOf(w.id)
+        .filter((a) => a.status === 'succeeded')
+        .at(-1)
+        ?.evidence.some((e) => e.kind === 'review' && e.passed);
     // Итоговое «что нужно» каждого поручения — для строки `runner`.
     const needsByWork = new Map<string, StageNeeds>();
     // Собственные вызовы поручения (без вызовов о группе) — одним проходом;
@@ -281,6 +308,7 @@ export function statusOf(
               ...(first ? { blockedBy: first } : {}),
               ...(needs ? { needs } : {}),
               ...(planReview ? { planReview } : {}),
+              ...(reviewAtRelease(w) ? { reviewAtRelease: true } : {}),
               now,
             }),
             ...(verification ? { verification } : {}),
@@ -320,7 +348,7 @@ export function statusOf(
                 line: releaseReviewView(r).line,
               },
             }
-          : {})(releaseReviewState(v, source.policy)),
+          : {})(release),
     };
   });
 }

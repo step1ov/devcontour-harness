@@ -2,7 +2,12 @@ import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { HarnessError, type FailureKind } from '../src/contracts/index.ts';
-import { BlockedError, classifyFailure } from '../src/engine/classify.ts';
+import {
+  BlockedError,
+  classifyFailure,
+  environmentCauseOf,
+  providerUnreachable,
+} from '../src/engine/classify.ts';
 import { TaskFailure, repairPolicy } from '../src/engine/failure.ts';
 
 /** Сообщение, которое runner строит из отказа runtime (см. runner: «runtime завершился отказом»). */
@@ -136,4 +141,70 @@ test('NET08: «timeout=false» в сообщении шага — не прев�
   assert.notEqual(kindOf('Шаг install-web: exit=1; timeout=false'), 'timeout');
   assert.equal(kindOf('Шаг install-web: exit=1; timeout=true'), 'timeout');
   assert.notEqual(kindOf('Gate combo: exit=null; TIMEOUT=false'), 'timeout');
+});
+
+// alpha.81: провайдер недоступен по сети (пилот solo: ночью пропала сеть).
+test('alpha.81: недоступный провайдер — одно правило для вызова runtime; причину provider-unreachable ставит только runner; отказ до старта — preflight', () => {
+  for (const reason of [
+    'workspace routing discovery timed out',
+    'error sending request for url (https://chatgpt.com/backend-api/codex/responses)',
+    'ERROR: Request timed out',
+  ]) {
+    const message = runtime(reason);
+    assert.equal(kindOf(message), 'environment', reason);
+    assert.equal(providerUnreachable(message), true, reason);
+    // По тексту, вне runner, — не provider-unreachable.
+    assert.notEqual(
+      environmentCauseOf(new Error(message), message, 'environment'),
+      'provider-unreachable',
+      reason,
+    );
+  }
+  for (const reason of [
+    'connect ECONNREFUSED 1.2.3.4:443',
+    'getaddrinfo ENOTFOUND api.openai.com',
+    'connect ETIMEDOUT 1.2.3.4:443',
+    'stream disconnected before completion: error sending request',
+    'read ECONNRESET',
+    'socket hang up',
+    'TypeError: fetch failed',
+    'API Error: Connection error.',
+    'network error',
+  ])
+    assert.equal(providerUnreachable(runtime(reason)), true, reason);
+  for (const reason of [
+    'the build timed out',
+    'test "request timed outs" failed',
+    'Selected model is at capacity',
+    // EPROTO и неудачное рукопожатие TLS — настройка прокси или VPN, не простой сети.
+    'API Error: EPROTO: The TLS handshake failed. Does the server speak TLS on this port?',
+    'TLS handshake failed',
+    // Шум codex и при сети — и вся строка, и часть отказа через «; ».
+    'codex_models_manager::manager: failed to refresh available models: request timed out',
+    'exit; failed to refresh available models: request timed out',
+  ])
+    assert.equal(providerUnreachable(runtime(reason)), false, reason);
+  assert.equal(kindOf(runtime('the build timed out')), 'unknown');
+  // Строка с локальным адресом убирается целиком, а не частью через «; ».
+  assert.equal(
+    providerUnreachable(runtime('connect ECONNREFUSED 127.0.0.1:8931; fetch failed')),
+    false,
+  );
+  // Общий путь классификации — как прежде: отказ соединения — environment.
+  assert.equal(kindOf(runtime('connect ECONNREFUSED 127.0.0.1:8931; fetch failed')), 'environment');
+  assert.equal(
+    kindOf(runtime('connect ECONNREFUSED 127.0.0.1:8931; request timed out')),
+    'environment',
+  );
+  assert.equal(
+    kindOf(runtime('failed to refresh available models: request timed out')),
+    'unknown',
+    'шум обновления моделей — не сеть: отказ засчитан',
+  );
+  assert.equal(kindOf(runtime('Rate limit reached; request timed out')), 'provider-auth');
+  // Runtime не начал вызов (недоступен) — отказ до работы, как прежде.
+  const before = 'codex: runtime недоступен: код 1: workspace routing discovery timed out';
+  const blocked = new BlockedError(before);
+  assert.equal(classifyFailure(blocked, before), 'environment');
+  assert.equal(environmentCauseOf(blocked, before, 'environment'), 'preflight');
 });

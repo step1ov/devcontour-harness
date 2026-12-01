@@ -25,7 +25,7 @@ import { approve, bin, greet, implement, runAll, setup } from './runner-fixture.
 type Options = Parameters<typeof setup>[0];
 
 /** Тонкий режим над Harness: очередь с повторами и маршрутом ведущего. */
-function thin(options: Options & { maxAttempts?: number }) {
+function thin(options: Options & { maxAttempts?: number; providerBackoffMs?: number[] }) {
   const ctx = hsetup({
     ...options,
     policy: (p) => {
@@ -38,7 +38,11 @@ function thin(options: Options & { maxAttempts?: number }) {
   let h: ReturnType<typeof ctx.open> | undefined;
   const run = async () => {
     h?.close();
-    h = ctx.open();
+    h = ctx.open(
+      undefined,
+      undefined,
+      options.providerBackoffMs ? { providerBackoffMs: options.providerBackoffMs } : {},
+    );
     return h.run({ graph: ctx.graph, author: 'claude' });
   };
   const attempts = () => h!.engine.read((v) => v.attempts(work));
@@ -525,6 +529,187 @@ test('ревью alpha.78 L7: max_output_tokens второй раз подряд
   assert.equal(third!.writerSession?.mode, 'fresh');
   assert.notEqual(third!.writerSession?.id, first!.writerSession?.id);
   assert.match(third!.writerSession?.reason ?? '', /max_output_tokens/);
+});
+
+// alpha.81 (пилот solo): ночью пропала сеть — вызов writer упал «workspace
+// routing discovery timed out», засчитался неизвестным отказом (попытка 2 из
+// 3). Недоступный провайдер — отказ окружения, не засчитан, повтор после паузы.
+test('alpha.81: провайдер недоступен (workspace routing discovery timed out) — provider-unreachable, не засчитан, без паузы очереди; повтор после паузы продолжает ту же сессию', async () => {
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    providerBackoffMs: [400],
+    scenario: {
+      writer: [
+        {
+          providerError:
+            'workspace routing discovery timed out; error sending request for url (https://chatgpt.com/backend-api/codex/responses)',
+        },
+        rec(implement()),
+      ],
+      reviewer: approve(),
+    },
+  });
+  const data = await ctx.run();
+  const [first, second] = ctx.attempts();
+  assert.equal(first!.failureKind, 'environment', first!.error);
+  assert.match(first!.error ?? '', /workspace routing discovery timed out/);
+  const events = ctx.h().store.events(0, 500);
+  const diagnosed = events.find((e) => e.type === 'attempt.diagnosed' && e.runId === first!.id);
+  const payload = (diagnosed as { payload?: { cause?: string; counted?: boolean } } | undefined)
+    ?.payload;
+  assert.deepEqual([payload?.cause, payload?.counted], ['provider-unreachable', false]);
+  assert.ok(!events.some((e) => e.type === 'control.paused'), 'очередь не на паузе');
+  const history = (data.workflow?.history ?? []).map((e) => e.event);
+  assert.ok(
+    history.some((e) => /^provider-backoff: провайдер недоступен — повтор через \d+ с/.test(e)),
+    history.join('\n'),
+  );
+  assert.ok(history.includes('repair:environment'), 'автоматический повтор harness');
+  assert.ok(
+    Date.parse(second!.startedAt) - Date.parse(first!.finishedAt!) >= 400,
+    'повтор — после паузы',
+  );
+  assert.equal(second!.status, 'succeeded', second!.error);
+  assert.equal(second!.writerSession?.mode, 'resumed');
+  assert.equal(second!.writerSession?.id, first!.writerSession?.id);
+  assert.equal(
+    ctx.h().engine.read((v) => v.work(ctx.work)!.attempt),
+    1,
+    'засчитана одна попытка — принятая',
+  );
+  // Пауза hold не начинается на паузе очереди и после штатной остановки.
+  const runner = ctx.h().runner;
+  ctx.h().engine.pause('operator');
+  let t = Date.now();
+  await runner.hold(5000);
+  assert.ok(Date.now() - t < 1000, 'очередь на паузе — без ожидания');
+  ctx.h().engine.resume();
+  await runner.stop();
+  t = Date.now();
+  await runner.hold(5000);
+  assert.ok(Date.now() - t < 1000, 'после stop — без ожидания');
+});
+
+test('alpha.81: провайдер недоступен подряд — свой предел пауз (5), общий предел незасчитанных отказов и бюджет восстановлений не тратятся; затем остановка для ведущего', async () => {
+  const down = {
+    providerError: 'stream disconnected before completion: workspace routing discovery timed out',
+  };
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    providerBackoffMs: [30, 60],
+    policy: (p: any) => {
+      p.repairBudget = 1;
+    },
+    scenario: {
+      writer: [down, down, down, down, down, down, rec(implement())],
+      reviewer: approve(),
+    },
+  });
+  const data = await ctx.run();
+  const attempts = ctx.attempts();
+  assert.equal(attempts.length, 6, 'первый вызов и пять повторов после пауз');
+  assert.ok(attempts.every((a) => a.failureKind === 'environment'));
+  const work = ctx.h().engine.read((v) => v.work(ctx.work)!);
+  assert.equal(work.status, 'failed');
+  assert.equal(work.attempt, 0, 'ни одна попытка не засчитана');
+  assert.equal(work.neutralFailures, undefined, 'общий предел не тронут');
+  assert.equal(work.providerUnreachable, 6);
+  assert.equal(data.workflow?.repairs ?? 0, 0, 'бюджет восстановлений не тронут');
+  assert.match(data.workflow?.error ?? '', /провайдер недоступен 6 раз подряд/);
+  const gaps = attempts
+    .slice(1)
+    .map((a, i) => Date.parse(a.startedAt) - Date.parse(attempts[i]!.finishedAt!));
+  assert.ok(gaps[0]! >= 30 && gaps.slice(1).every((g) => g >= 60), JSON.stringify(gaps));
+  // Повтор ведущего — новый счёт пауз.
+  ctx.h().engine.retry(ctx.work, undefined, 'lead');
+  assert.equal(
+    ctx.h().engine.read((v) => v.work(ctx.work)!.providerUnreachable),
+    undefined,
+  );
+});
+
+test('ревью alpha.81: падение writer, чья причина — шум обновления моделей codex, — засчитанный отказ, не недоступный провайдер', async () => {
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    maxAttempts: 1,
+    scenario: {
+      writer: [
+        {
+          providerError:
+            'codex_models_manager::manager: failed to refresh available models: request timed out',
+        },
+      ],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [a] = ctx.attempts();
+  assert.equal(a!.failureKind, 'unknown', a!.error);
+  const work = ctx.h().engine.read((v) => v.work(ctx.work)!);
+  assert.equal(work.attempt, 1, 'попытка засчитана');
+  assert.equal(work.providerUnreachable, undefined);
+});
+
+/** Ждать условия опросом (до 20 с). */
+async function until(check: () => boolean) {
+  const end = Date.now() + 20_000;
+  while (!check()) {
+    if (Date.now() > end) throw new Error('условие не наступило');
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+test('ревью alpha.81: штатная остановка на паузе перед повтором — повтора нет, работа как есть', async () => {
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    providerBackoffMs: [60_000],
+    scenario: {
+      writer: [{ providerError: 'workspace routing discovery timed out' }, rec(implement())],
+      reviewer: approve(),
+    },
+  });
+  const started = Date.now();
+  const running = ctx.run();
+  await until(() => ctx.h().engine.read((v) => v.work(ctx.work)!.status === 'failed'));
+  await new Promise((r) => setTimeout(r, 200));
+  await ctx.h().runner.stop();
+  await running;
+  assert.ok(Date.now() - started < 30_000, 'пауза прервана');
+  assert.equal(ctx.attempts().length, 1, 'повтора нет');
+  const work = ctx.h().engine.read((v) => v.work(ctx.work)!);
+  assert.equal(work.status, 'failed');
+  assert.equal(work.providerUnreachable, 1);
+});
+
+test('ревью alpha.81: попытка, прерванная штатной остановкой, счёт недоступного провайдера не обнуляет', async () => {
+  const ctx = thin({
+    writer: 'codex',
+    vendor: 'same-vendor-allowed',
+    providerBackoffMs: [10],
+    scenario: {
+      writer: [
+        { providerError: 'workspace routing discovery timed out' },
+        { ...rec(implement()), sleepMs: 10_000 },
+      ],
+      reviewer: approve(),
+    },
+  });
+  const running = ctx.run();
+  await until(() => ctx.h().engine.read((v) => v.attempts(ctx.work).length === 2));
+  await new Promise((r) => setTimeout(r, 300));
+  await ctx.h().runner.stop();
+  // Остановка — чистый конец run, без отказа CONTROLLER_BUSY.
+  await running;
+  const [, second] = ctx.attempts();
+  assert.equal(second!.interrupted, 'shutdown', JSON.stringify(second));
+  assert.equal(
+    ctx.h().engine.read((v) => v.work(ctx.work)!.providerUnreachable),
+    1,
+  );
 });
 
 test('P11-3: CLI ревьюера упал без ревью (таймаут провайдера) — отказ окружения, не дефект ревью исполнителя; следующая сдача принята', async () => {

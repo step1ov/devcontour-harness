@@ -34,7 +34,12 @@ import {
   writeGuardSchema,
   type HarnessMode,
 } from './light.ts';
-import { reviewPassesPolicySchema } from './review-passes.ts';
+import {
+  reviewPassesPolicySchema,
+  sensitiveLabelOf,
+  SENSITIVE_WORK_LABELS,
+  type ReviewPassesPolicy,
+} from './review-passes.ts';
 
 const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 /** Переменные `HARNESS_*` и исторические `DEVCONTOUR_*` задаёт сам harness, не политика. */
@@ -770,7 +775,33 @@ export const executionDigest = (policy: ExecutionPolicy) =>
     release: undefined,
     // Второй проход ревью (alpha.70) — надзор ревью, не условие исполнения.
     review: { ...policy.review, passes: undefined },
+    // Поток solo (alpha.81): действующие чувствительные метки решают, какие
+    // работы проходят ревью сдачи, — их смена посреди выпуска делает
+    // согласования устаревшими. Метки по умолчанию поля не дают: digest
+    // прежний, и смена потока при них согласования не трогает.
+    ...((labels) => (labels ? { soloSensitiveLabels: labels } : {}))(soloSensitiveDigest(policy)),
   });
+
+/**
+ * Действующие чувствительные метки потока solo для `executionDigest`
+ * (alpha.81): отсортированные, если отличаются от `SENSITIVE_WORK_LABELS`;
+ * вне solo и при умолчании — undefined.
+ */
+function soloSensitiveDigest(policy: ExecutionPolicy): string[] | undefined {
+  if (!soloFlowOn(policy)) return undefined;
+  const passes = policy.review.passes;
+  const labels = [
+    ...new Set(
+      typeof passes === 'object' && passes.sensitiveLabels
+        ? passes.sensitiveLabels
+        : SENSITIVE_WORK_LABELS,
+    ),
+  ].sort();
+  const fallback = [...SENSITIVE_WORK_LABELS].sort();
+  return labels.length === fallback.length && labels.every((l, i) => l === fallback[i])
+    ? undefined
+    : labels;
+}
 
 /**
  * Переносит ли интеграция PASS кандидата при том же дереве (gates и ревью):
@@ -815,6 +846,22 @@ export const soloFlowOn = (policy: {
   harnessMode?: HarnessMode | undefined;
   thinFlow?: 'works' | 'solo' | undefined;
 }): boolean => policy.harnessMode === 'thin' && policy.thinFlow === 'solo';
+
+/**
+ * Независимое ревью сдачи (alpha.81). Вне потока solo — всегда; в solo —
+ * только у чувствительной работы (метка из `review.passes.sensitiveLabels`,
+ * без поля — `SENSITIVE_WORK_LABELS`): её сдача проходит то же ревью, что в
+ * потоке works, второй проход — по режиму `sensitive`. Одно правило для
+ * сдачи (`thinFlow.verify`), приёмки движка и проверки у получателя.
+ */
+export const handoverReviewOn = (
+  policy: {
+    harnessMode?: HarnessMode | undefined;
+    thinFlow?: 'works' | 'solo' | undefined;
+    review?: { passes?: ReviewPassesPolicy | undefined } | undefined;
+  },
+  labels: readonly string[] | undefined,
+): boolean => !soloFlowOn(policy) || sensitiveLabelOf(policy.review?.passes, labels) !== undefined;
 
 /** Отказ `thinFlow: solo` вне тонкого режима (validate и doctor). */
 export const SOLO_OUTSIDE_THIN =

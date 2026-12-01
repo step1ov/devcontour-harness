@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import type { ExecutionPolicy, RuntimeAdapter } from '../src/contracts/index.ts';
+import type { HarnessOptions } from '../src/control/harness.ts';
 import { cliAdapter } from '../src/agents/cli-adapter.ts';
 import { Harness } from '../src/control/harness.ts';
 import { bin, setup } from './runner-fixture.ts';
@@ -13,8 +14,10 @@ export function hsetup(options: Parameters<typeof setup>[0]) {
   const open = (
     policy: ExecutionPolicy = ctx.policy,
     wrap: (adapter: RuntimeAdapter) => RuntimeAdapter = (a) => a,
+    extra: Partial<HarnessOptions> = {},
   ) =>
     Harness.open({
+      ...extra,
       stateDir: ctx.state,
       policy,
       baseDir: ctx.repo.dir,

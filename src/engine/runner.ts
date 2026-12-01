@@ -251,6 +251,8 @@ import {
   classifyFailure,
   environmentCauseOf,
   failureOrigin,
+  providerRefusal,
+  providerUnreachable,
   registryPullFailure,
   registryPullStep,
   withSuffix,
@@ -899,6 +901,56 @@ export class Runner {
     return writerEpisodes ? 'dropped' : 'recorded';
   }
 
+  /** Пауза `hold`: штатная остановка прерывает её. */
+  private holding?: AbortController;
+  /** Штатная остановка была (`stop`): новая пауза `hold` не начинается. */
+  private stopped = false;
+
+  /**
+   * Остановка действует, пока стоит её пауза `shutdown`: снятая пауза
+   * (рестарт в том же процессе) снова позволяет вести очередь.
+   */
+  private halted() {
+    if (!this.stopped) return false;
+    const c = this.engine.read((v) => v.control());
+    if (c.paused && c.pauseReason === 'shutdown') return true;
+    this.stopped = false;
+    return false;
+  }
+
+  /**
+   * Подождать `ms`, продлевая роль controller (alpha.81, пауза перед
+   * повтором после недоступного провайдера): очередь не выглядит брошенной.
+   * Роль утрачена, очередь на паузе или штатная остановка (`stop`) —
+   * ожидание не начинается или кончается сразу: false (повтора не будет).
+   */
+  async hold(ms: number): Promise<boolean> {
+    const paused = () => this.engine.read((v) => v.control().paused);
+    if (ms <= 0) return true;
+    if (this.halted() || paused() || !this.engine.lead(this.owner)) return false;
+    const controller = new AbortController();
+    this.holding = controller;
+    const timer = setInterval(
+      () => {
+        if (this.halted() || paused() || !this.engine.lead(this.owner)) controller.abort();
+      },
+      Math.max(500, this.policy.leaseMs / 3),
+    );
+    try {
+      await new Promise<void>((done) => {
+        const t = setTimeout(done, ms);
+        controller.signal.addEventListener('abort', () => {
+          clearTimeout(t);
+          done();
+        });
+      });
+    } finally {
+      clearInterval(timer);
+      if (this.holding === controller) this.holding = undefined;
+    }
+    return !controller.signal.aborted;
+  }
+
   /** Освободить роль controller: процесс больше не ведёт очередь. */
   release() {
     this.stopLead();
@@ -917,6 +969,8 @@ export class Runner {
 
   /** Один шаг: роль controller, recovery, выдача свободных слотов. */
   async tick() {
+    // После штатной остановки (`stop`) очередь не ведётся: роль отдана.
+    if (this.halted()) return;
     if (!this.engine.lead(this.owner)) {
       for (const job of this.jobs.values()) job.controller.abort();
       // Без своих попыток вести нечего: занятость роли — явный отказ, а не пустой шаг.
@@ -943,8 +997,16 @@ export class Runner {
     this.corpus.resume();
     for (const [id, job] of this.jobs)
       if (this.engine.read((v) => v.attempt(id)?.status) !== 'active') job.controller.abort();
-    while (this.jobs.size < this.policy.concurrency) {
-      const attempt = this.engine.claim(this.owner);
+    while (this.jobs.size < this.policy.concurrency && !this.halted()) {
+      let attempt: ReturnType<Engine['claim']>;
+      try {
+        attempt = this.engine.claim(this.owner);
+      } catch (error) {
+        // Остановка отдала роль, пока шёл шаг: это конец, а не отказ.
+        if (this.halted() && error instanceof HarnessError && error.code === 'CONTROLLER_BUSY')
+          break;
+        throw error;
+      }
       if (!attempt) break;
       const controller = new AbortController();
       const scope = new ActivityScope();
@@ -972,7 +1034,7 @@ export class Runner {
    */
   async drain() {
     try {
-      while (true) {
+      while (!this.halted()) {
         await this.tick();
         if (!this.jobs.size) break;
         await Promise.race([...this.jobs.values()].map((j) => j.promise));
@@ -984,7 +1046,9 @@ export class Runner {
 
   /** Штатная остановка: пауза `shutdown`, прерывание попыток, освобождение роли controller. */
   async stop() {
+    this.stopped = true;
     this.engine.pause('shutdown');
+    this.holding?.abort();
     // Прерванная остановкой попытка не упала: поручение вернётся в очередь
     // и продолжится с кандидата или черновика (см. catch в `execute`).
     for (const job of this.jobs.values()) {
@@ -1348,6 +1412,13 @@ export class Runner {
           undefined,
           response.diagnostics.contextExhausted,
         );
+      // `failed` — вызов начался (до начала — `unavailable`, отказ до работы
+      // `preflight` с паузой очереди, как прежде). Провайдер недоступен по
+      // сети (alpha.81): не засчитан, повтор — после
+      // паузы (`PROVIDER_BACKOFF_MS`), в пределе незасчитанных отказов. Отказ
+      // провайдера (лимит, вход) сильнее: он не пройдёт с сетью.
+      if (!providerRefusal(message) && providerUnreachable(message))
+        throw new TaskFailure('environment', message, undefined, 'provider-unreachable');
       // Runtime ревьюера упал, не вернув ревью (P11-3: таймаут или предел
       // провайдера): это не замечание к коду исполнителя — отказ окружения
       // с однократным повтором и общим пределом нейтральных отказов.

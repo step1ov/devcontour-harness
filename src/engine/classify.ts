@@ -67,6 +67,84 @@ const providerStream = (message: string) =>
   /stream disconnected before completion|selected model is at capacity/i.test(message);
 
 /**
+ * Провайдер недоступен по сети (alpha.81): codex «workspace routing
+ * discovery timed out», «request timed out», «error sending request for
+ * url …». Сама строка «failed to refresh available models» — шум codex и
+ * при сети: признаком она не считается. В пилоте ночью пропала сеть,
+ * и вызов writer с таким текстом засчитался неизвестным отказом. Признаки
+ * узкие, текстом runtime: голое «timed out» сюда не входит.
+ */
+const providerOffline = (message: string) =>
+  /workspace routing discovery timed out|\brequest timed out\b|error sending request for url/i.test(
+    withoutModelsRefresh(message),
+  );
+
+/**
+ * Текст без обновления списка моделей codex («failed to refresh available
+ * models: request timed out» — шум и при сети). Отказ runtime — одна
+ * строка: убирается часть строки (через «; » или « | »), а не вся строка.
+ */
+const withoutModelsRefresh = (full: string) =>
+  full
+    .split('\n')
+    .map((line) =>
+      line
+        .split(/; | \| /)
+        .filter((part) => !MODELS_REFRESH.test(part))
+        .join('; '),
+    )
+    .join('\n');
+
+/**
+ * Текст без строк, которые о сети провайдера не говорят: строка целиком с
+ * локальным адресом (отказ соединения с сервером MCP или приложения: и
+ * «connect ECONNREFUSED 127.0.0.1:…; fetch failed» — не сеть провайдера) и
+ * обновление списка моделей codex.
+ */
+const withoutNoise = (full: string) =>
+  withoutModelsRefresh(
+    full
+      .split('\n')
+      .filter((l) => !LOOPBACK.test(l))
+      .join('\n'),
+  );
+
+/**
+ * Отказ вызова runtime из-за недоступного провайдера (alpha.81) — одно
+ * правило для сетевых ошибок вызова writer или reviewer: признаки
+ * `providerOffline`, транспортные коды (DNS, отказ и срок соединения,
+ * срок рукопожатия TLS; не EPROTO и не «TLS handshake failed»), сброс
+ * соединения (`ECONNRESET`, «socket hang up»), «fetch failed», «network
+ * error», «Connection error» (Claude Code без сети: «API Error: Connection
+ * error.») и обрыв потока («stream disconnected before completion»).
+ * Перегрузка модели («Selected model is at capacity») сюда не входит — это
+ * `transport`. Причину `provider-unreachable` ставит только runner, отказу
+ * начатого вызова runtime (`status: failed`); прочие отказы с тем же текстом
+ * классифицируются как прежде.
+ */
+export const providerUnreachable = (full: string) => {
+  const message = withoutNoise(full);
+  return (
+    providerOffline(message) ||
+    // DNS, отказ и срок соединения — сеть; EPROTO и неудачное рукопожатие
+    // TLS — чаще настройка прокси или VPN, а не простой сети: прежний
+    // `transport` (повтор без паузы, затем ход ведущего).
+    /\b(?:econnrefused|enotfound|eai_again|etimedout|ehostunreach|enetunreach)\b|\btls handshake timeout\b/i.test(
+      message,
+    ) ||
+    /stream disconnected before completion|\beconnreset\b|socket hang up|fetch failed|\bnetwork error\b|\bconnection error\b/i.test(
+      message,
+    )
+  );
+};
+
+/** Шум codex и при сети: обновление списка моделей не удалось. */
+export const MODELS_REFRESH = /failed to refresh available models/i;
+
+/** Локальный адрес в строке: 127.x, localhost, 0.0.0.0, [::1]:порт. */
+export const LOOPBACK = /\b(?:127\.\d+\.\d+\.\d+|localhost|0\.0\.0\.0)\b|\[?::1\]?:\d/i;
+
+/**
  * Реестр образов или пакетов оборвал загрузку (alpha.71, C1; ревью C
  * MEDIUM-3): в одной строке (или звене вывода шага, `|`) — контекст загрузки
  * (`docker pull`, `Pulling`, `/v2/`, `registry`, `manifest`,
@@ -115,7 +193,7 @@ export function classifyFailure(error: unknown, full: string): FailureKind {
   if (error instanceof HarnessError && byCode[error.code]) return byCode[error.code]!;
   if (providerRefusal(message)) return 'provider-auth';
   if (providerIncomplete(message) || providerStream(message)) return 'environment';
-  if (transportFailure(message)) return 'environment';
+  if (transportFailure(message) || providerOffline(message)) return 'environment';
   // Поле `timeout=false` в сообщении шага («Шаг X: exit=1; timeout=false»)
   // говорит как раз, что предела не было: оно не признак превышения времени.
   if (

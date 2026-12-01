@@ -597,6 +597,8 @@ const options = {
   'idle-sessions': { type: 'string' },
   'session-timeout': { type: 'string' },
   'repeat-wait': { type: 'string' },
+  'network-wait': { type: 'string' },
+  'network-probe-host': { type: 'string', multiple: true },
   detach: { type: 'boolean' },
   waiting: { type: 'string' },
   log: { type: 'string' },
@@ -633,6 +635,8 @@ const flagOwners = {
   'idle-sessions': ['lead-drive'],
   'session-timeout': ['lead-drive'],
   'repeat-wait': ['lead-drive'],
+  'network-wait': ['lead-drive'],
+  'network-probe-host': ['lead-drive'],
   detach: ['run-detach', 'review-release-detach'],
   waiting: ['lead-end'],
   log: ['lead-drive', 'run-detach', 'review-release-detach'],
@@ -1747,6 +1751,23 @@ async function run(
                   maxMs: 24 * 3_600_000,
                 }),
               }),
+          ...(v['network-wait'] === undefined
+            ? {}
+            : {
+                networkWaitMs: parseDurationFlag('network-wait', v['network-wait'], {
+                  minMs: 1000,
+                  maxMs: 7 * 24 * 3_600_000,
+                }),
+              }),
+          ...((hosts) => {
+            if (!hosts?.length) return {};
+            for (const h of hosts)
+              if (!/^[A-Za-z0-9.-]{1,253}$/.test(h))
+                throw new HarnessError('INVALID_INPUT', '--network-probe-host: имя хоста', [
+                  { path: ['--network-probe-host'], message: h },
+                ]);
+            return { probeHosts: hosts };
+          })(v['network-probe-host']),
           ...optional('logDir', v.log),
           ...optional('graceMs', driveGraceMs()),
           signal: abort.signal,

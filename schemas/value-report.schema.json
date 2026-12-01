@@ -2284,7 +2284,7 @@
               "type": "object",
               "properties": {
                 "rows": {
-                  "maxItems": 27,
+                  "maxItems": 28,
                   "type": "array",
                   "items": {
                     "type": "object",
@@ -2305,6 +2305,7 @@
                           "provider-limit",
                           "transport",
                           "provider-incomplete",
+                          "provider-unreachable",
                           "preflight",
                           "lease-expired",
                           "stalled",

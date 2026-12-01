@@ -1000,6 +1000,13 @@ export const workStateSchema = z.strictObject({
    */
   neutralFailures: z.number().int().min(0).optional(),
   /**
+   * Отказы окружения `provider-unreachable` подряд (0.1.0-alpha.81): вызов
+   * writer или reviewer не дошёл до провайдера. Свой предел
+   * (`PROVIDER_BACKOFF_MS`), `neutralFailures` не тратят; любой другой исход
+   * попытки и повтор человеком или ведущим счёт обнуляют.
+   */
+  providerUnreachable: z.number().int().min(1).optional(),
+  /**
    * Решения ведущего/оператора по находкам ревью кода поручения
    * (`review-accept`): применяются следующим раундом (docs/review-protocol.md §10).
    */

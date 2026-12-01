@@ -1260,6 +1260,7 @@
                 "provider-limit",
                 "transport",
                 "provider-incomplete",
+                "provider-unreachable",
                 "preflight",
                 "lease-expired",
                 "stalled",

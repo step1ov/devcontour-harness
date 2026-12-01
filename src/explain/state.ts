@@ -9,6 +9,7 @@ import {
 } from '../contracts/index.ts';
 import {
   MAX_NEUTRAL_FAILURES,
+  providerUnreachableRetry,
   failedBeforeWork,
   writerBlockedStop,
   lastContextLimit,
@@ -839,18 +840,21 @@ function outlookOf(
     const identical = w.failureFingerprint
       ? attempts.filter((a) => a.failureFingerprint === w.failureFingerprint).length
       : repeats + 1;
+    // Недоступный провайдер (alpha.81): свой предел пауз — как в repairDecision.
+    const unreachable = providerUnreachableRetry(w);
     // Тонкий режим (alpha.73): правил повтора того же дефекта нет.
-    const retry =
-      rule.action === 'retry' &&
-      (options.thin || identical - 1 < repeats) &&
-      !acceptanceGap(ctx.v, w) &&
-      (options.thin ||
-        (!repeatedTestcase(ctx.v, w, options.maxAttempts) &&
-          !repeatedDefectPending(w, attempts))) &&
-      !ctx.leadHold(w) &&
-      (w.neutralFailures ?? 0) < MAX_NEUTRAL_FAILURES &&
-      w.attempt < options.maxAttempts &&
-      used + i < options.repairBudget;
+    const retry = unreachable
+      ? unreachable.retry && !ctx.leadHold(w) && w.attempt < options.maxAttempts
+      : rule.action === 'retry' &&
+        (options.thin || identical - 1 < repeats) &&
+        !acceptanceGap(ctx.v, w) &&
+        (options.thin ||
+          (!repeatedTestcase(ctx.v, w, options.maxAttempts) &&
+            !repeatedDefectPending(w, attempts))) &&
+        !ctx.leadHold(w) &&
+        (w.neutralFailures ?? 0) < MAX_NEUTRAL_FAILURES &&
+        w.attempt < options.maxAttempts &&
+        used + i < options.repairBudget;
     if (!retry) break;
     out.set(w.id, ahead);
   }

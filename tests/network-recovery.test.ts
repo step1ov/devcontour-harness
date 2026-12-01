@@ -41,6 +41,11 @@ const EPROTO =
   'API Error: EPROTO: The TLS handshake failed. Does the server speak TLS on this port?';
 /** Запуск runtime состоялся, затем exit 1 с сетевой диагностикой. */
 const networkDown = { exit: 1, stderr: EPROTO };
+/** Перегрузка модели: отказ окружения `transport` с паузой очереди, не недоступный провайдер. */
+const resetDown = {
+  exit: 1,
+  stderr: 'Selected model is at capacity. Please try a different model.',
+};
 const L3 = `claude: runtime завершился отказом: код 1: ${EPROTO}`;
 const GREETING = 'add-greeting';
 
@@ -192,6 +197,8 @@ test('NET08: writer exit 1 с EPROTO — environment, один repair:environmen
   assert.equal(stopCode(h, GREETING, first.id), 'RUNTIME_UNAVAILABLE');
 
   // Один автоматический repair:environment; retry снял текущий класс отказа.
+  // EPROTO (alpha.81) — не простой сети, а прежний `transport`: повтор
+  // тратит бюджет восстановлений, как раньше.
   assert.deepEqual(repairEvents(h, data), ['repair:environment']);
   assert.equal(data.workflow?.repairs, 1);
   assert.equal(data.workflow?.status, 'completed');
@@ -375,9 +382,11 @@ test('ревью alpha.78 R-L3: отказ второго решения вос�
   h.close();
 });
 
-test('NET09: два одинаковых EPROTO при запасе maxAttempts=3/repairBudget=2 — две попытки, один repair, stop RUNTIME_UNAVAILABLE', async () => {
+// alpha.81: правило одинаковых отпечатков проверяется отказом окружения
+// `transport` (перегрузка модели); у `provider-unreachable` свой предел пауз.
+test('NET09: два одинаковых отказа окружения (перегрузка модели) при запасе maxAttempts=3/repairBudget=2 — две попытки, один repair, stop RUNTIME_UNAVAILABLE', async () => {
   const ctx = hsetup({
-    scenario: { writer: networkDown, reviewer: approve() },
+    scenario: { writer: resetDown, reviewer: approve() },
     policy: (p: any) => {
       p.maxAttempts = 3;
       p.repairBudget = 2;
@@ -414,7 +423,7 @@ test('NET09: CLI run — окончательно отклонённая сет�
   const app = join(root, 'greeting');
   cpSync(singleTask, app, { recursive: true });
   const scenario = join(root, 'scenario.json');
-  writeFileSync(scenario, JSON.stringify({ writer: networkDown, reviewer: approve() }));
+  writeFileSync(scenario, JSON.stringify({ writer: resetDown, reviewer: approve() }));
   const policyPath = join(app, 'policy.json');
   const policy = JSON.parse(readFileSync(policyPath, 'utf8')) as Record<string, unknown>;
   policy.isolation = { mode: 'none', domains: [] };
@@ -506,6 +515,8 @@ test('NET10: maxAttempts=1 — отказ environment попытку не тра
   h.close();
 });
 
+// alpha.81: бюджет восстановлений проверяется отказом окружения `transport`;
+// сетевой отказ вызова runtime его не тратит (NET08).
 test('NET10: repairBudget=0 — первый отказ environment, повтора нет, ref не продвинут', async () => {
   for (const [label, limits, reason] of [
     [
@@ -515,7 +526,7 @@ test('NET10: repairBudget=0 — первый отказ environment, повто�
     ],
   ] as const) {
     const ctx = hsetup({
-      scenario: { writer: [networkDown, implement()], reviewer: approve() },
+      scenario: { writer: [resetDown, implement()], reviewer: approve() },
       policy: (p: any) => {
         Object.assign(p, limits);
       },
@@ -548,13 +559,16 @@ test('NET10: repairBudget=0 — первый отказ environment, повто�
   }
 });
 
+// alpha.81: недоступный провайдер (DNS, отказ соединения, сброс) выдачу больше
+// не держит — его повтор ждёт паузы (`PROVIDER_BACKOFF_MS`); пауза очереди
+// осталась у прочих отказов окружения, например перегрузки модели.
 test('NET11: environment-пауза держит выдачу до восстановления; восстановление снимает только свою причину', async () => {
   // Без других причин: пока отказ окружения не разобран, соседняя готовая работа не выдаётся.
   {
     const ctx = hsetup({
       scenario: {
         writer: [
-          networkDown,
+          resetDown,
           implement({ 'src/greet.js': greet, 'src/one.js': '1;\n' }),
           implement({ 'src/greet.js': greet, 'src/two.js': '2;\n' }),
         ],
@@ -612,7 +626,7 @@ test('NET11: environment-пауза держит выдачу до восста�
 
   // Пауза человека, поставленная во время сетевой попытки, остаётся после восстановления.
   {
-    const ctx = hsetup({ scenario: { writer: [networkDown, implement()], reviewer: approve() } });
+    const ctx = hsetup({ scenario: { writer: [resetDown, implement()], reviewer: approve() } });
     const h: Harness = openWith(ctx, {
       wrap: beforeWriter((n) => {
         if (n === 0) h.engine.pause('operator');
@@ -637,7 +651,7 @@ test('NET11: environment-пауза держит выдачу до восста�
 
   // Причина provider-auth, записанная одновременно, остаётся после восстановления environment.
   {
-    const ctx = hsetup({ scenario: { writer: [networkDown, implement()], reviewer: approve() } });
+    const ctx = hsetup({ scenario: { writer: [resetDown, implement()], reviewer: approve() } });
     const h: Harness = openWith(ctx, {
       wrap: beforeWriter((n) => {
         if (n === 0)
@@ -666,7 +680,7 @@ test('NET11: environment-пауза держит выдачу до восста�
 
 test('NET12: после исчерпания одинаковых повторов новый процесс сохраняет fingerprint, историю и счётчик; новой попытки нет', async () => {
   const ctx = hsetup({
-    scenario: { writer: networkDown, reviewer: approve() },
+    scenario: { writer: resetDown, reviewer: approve() },
     policy: (p: any) => {
       p.maxAttempts = 3;
       p.repairBudget = 2;

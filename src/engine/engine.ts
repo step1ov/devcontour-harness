@@ -94,7 +94,7 @@ import {
   hostEnvironment,
   acceptancePhases,
   harnessModeOf,
-  soloFlowOn,
+  handoverReviewOn,
   strictSandbox,
   PROPOSAL_LIMITS,
   RESEARCH_LIMIT,
@@ -3148,7 +3148,8 @@ export class Engine {
         }
       // Поток solo тонкого режима (alpha.79): ревью сдачи нет — независимое
       // ревью делает выпуск (`review-release`) один раз на принятой цели.
-      if (!soloFlowOn(this.policy))
+      // Чувствительная работа (alpha.81) — ревью сдачи, как в потоке works.
+      if (handoverReviewOn(this.policy, w.order.labels))
         for (const phase of acceptancePhases(this.policy))
           if (
             !last(
@@ -3300,6 +3301,7 @@ export class Engine {
         status: 'done',
         resultSha: sha,
         activeRunId: undefined,
+        providerUnreachable: undefined,
         failure: undefined,
         failureKind: undefined,
         failureFingerprint: undefined,
@@ -3388,6 +3390,7 @@ export class Engine {
       (kind === 'stale-base' && harnessModeOf(this.policy) === 'thin');
     // Отказ окружения, который повтор не снимет (gate зовёт ps в песочнице):
     // без автоматического повтора и без паузы выдачи — ход ведущего.
+    const unreachable = kind === 'environment' && options.cause === 'provider-unreachable';
     const noRetry =
       kind === 'environment' &&
       (noRetryEnvironmentCauses as readonly string[]).includes(options.cause ?? '')
@@ -3492,7 +3495,15 @@ export class Engine {
         // Отказ до работы (blocked), штатная остановка и вопрос предел
         // незасчитанных отказов не тратят; вопрос сверх своего предела
         // засчитан как попытка.
-        ...(uncounted(kind, blocked, uncountedStop) && !blocked && !interrupted
+        // Недоступный провайдер (alpha.81) — свой счёт подряд и свой предел
+        // (`PROVIDER_BACKOFF_MS`), общий предел незасчитанных отказов не тратит.
+        // Прерванная штатной остановкой попытка счёт не меняет.
+        ...(interrupted
+          ? {}
+          : unreachable
+            ? { providerUnreachable: (w.providerUnreachable ?? 0) + 1 }
+            : { providerUnreachable: undefined }),
+        ...(uncounted(kind, blocked, uncountedStop) && !blocked && !interrupted && !unreachable
           ? { neutralFailures: (w.neutralFailures ?? 0) + 1 }
           : {}),
       });
@@ -3524,12 +3535,15 @@ export class Engine {
       // Оборванный ответ провайдера (P13-3) — об одном вызове, не о среде
       // всех работ: выдачу не держит.
       // Остановленный молчащий вызов writer (`stalled`, P14a-4) — тоже об
-      // одном вызове, а не о среде всех работ.
+      // одном вызове, а не о среде всех работ. Недоступный провайдер
+      // (`provider-unreachable`, alpha.81) выдачу тоже не держит: повтор ждёт
+      // своей паузы (`PROVIDER_BACKOFF_MS`), а пауза очереди будила бы ведущего.
       if (
         repairPolicy[kind].blocksQueue &&
         !interrupted &&
         !noRetry &&
         options.cause !== 'provider-incomplete' &&
+        options.cause !== 'provider-unreachable' &&
         options.cause !== 'stalled'
       ) {
         const control = tx.control();
@@ -6577,6 +6591,8 @@ export class Engine {
       status: w.approvedDigest ? 'ready' : 'draft',
       attempt: doReset ? 0 : w.attempt,
       neutralFailures: doReset ? undefined : w.neutralFailures,
+      // Повтор человеком или ведущим — новый счёт пауз недоступного провайдера.
+      providerUnreachable: by === 'recovery' ? w.providerUnreachable : undefined,
       failure: undefined,
       failureKind: undefined,
       failureFingerprint: undefined,

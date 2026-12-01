@@ -746,7 +746,7 @@ export function modeReport(policy: ExecutionPolicy) {
   const line =
     mode === 'thin'
       ? (soloFlowOn(policy)
-          ? 'режим: тонкий, поток solo (harnessMode: thin, thinFlow: solo, alpha.79) — окружение облегчённого, одна работа и одна сессия исполнителя на репозиторий за выпуск, сдача — свои быстрые gates на чистом checkout цели без ревью сдачи; полный прогон gates и ревью — у выпуска; поток works — убрать поле thinFlow. '
+          ? 'режим: тонкий, поток solo (harnessMode: thin, thinFlow: solo, alpha.79) — окружение облегчённого, одна работа и одна сессия исполнителя на репозиторий за выпуск, сдача — свои быстрые gates на чистом checkout цели без ревью сдачи (кроме чувствительных работ, review.passes.sensitiveLabels); полный прогон gates и ревью — у выпуска; поток works — убрать поле thinFlow. '
           : 'режим: тонкий (harnessMode: thin, alpha.73, поток works) — окружение облегчённого, одна сессия исполнителя на работу, сдача на чистом checkout цели и одно ревью; поток solo — thinFlow: solo; облегчённый — убрать поле harnessMode. ') +
         guardLine
       : mode === 'light'
@@ -756,7 +756,7 @@ export function modeReport(policy: ExecutionPolicy) {
   const lineEn =
     mode === 'thin'
       ? (soloFlowOn(policy)
-          ? 'mode: thin, solo flow (harnessMode: thin, thinFlow: solo, alpha.79) — light environment, one work and one writer session per repository for the release, a handover runs its fast gates on a clean checkout of the target with no handover review; the full gates and the review run at release; works flow — remove the thinFlow field. '
+          ? 'mode: thin, solo flow (harnessMode: thin, thinFlow: solo, alpha.79) — light environment, one work and one writer session per repository for the release, a handover runs its fast gates on a clean checkout of the target with no handover review (except sensitive works, review.passes.sensitiveLabels); the full gates and the review run at release; works flow — remove the thinFlow field. '
           : 'mode: thin (harnessMode: thin, alpha.73, works flow) — light environment, one writer session per work, handover verified on a clean checkout of the target and one review; solo flow — thinFlow: solo; light — remove the harnessMode field. ') +
         guardLineEn
       : mode === 'light'

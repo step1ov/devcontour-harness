@@ -6,6 +6,8 @@ import {
   failedBeforeWork,
   lastContextLimit,
   lastNoRetryCause,
+  PROVIDER_BACKOFF_MS,
+  providerUnreachableRetry,
   repairExplain,
   repairRepeats,
   writerBlockedStop,
@@ -24,6 +26,8 @@ export type RepairDecision =
       /** Класс держит выдачу: починив его, нужно снять его блокировку. */
       blocksQueue: boolean;
       reason: string;
+      /** Повтор после недоступного провайдера (alpha.81): бюджет восстановлений не тратит. */
+      providerUnreachable?: true;
     }
   | {
       action: 'stop';
@@ -240,7 +244,9 @@ export function repairDecision(
       reason: `${work.id}: ${repairExplain(kind, failedBeforeWork(kind, view.attempts(work.id)), writerBlockedStop(kind, view.attempts(work.id)))}${detail}`,
     };
 
-  if (options.budgetLeft <= 0)
+  // Повтор после недоступного провайдера (alpha.81) бюджет восстановлений
+  // группы не тратит: о работе он ничего не говорит.
+  if (options.budgetLeft <= 0 && !providerUnreachableRetry(work)?.retry)
     return {
       action: 'stop',
       workId: work.id,
@@ -295,6 +301,27 @@ export function repairDecision(
       kind,
       reason: `${work.id}: ${NO_RETRY_ENVIRONMENT_EXPLAIN[noRetry]}${detail}`,
     };
+
+  // Недоступный провайдер (alpha.81): свой предел пауз, общий предел
+  // незасчитанных отказов и правило одинаковых отпечатков его не касаются.
+  const unreachable = providerUnreachableRetry(work);
+  if (unreachable)
+    return unreachable.retry
+      ? {
+          action: 'retry',
+          workId: work.id,
+          kind,
+          fingerprint: work.failureFingerprint ?? 'provider-unreachable',
+          blocksQueue: false,
+          providerUnreachable: true,
+          reason: `${work.id}: провайдер недоступен, повтор после паузы ${unreachable.failures} из ${PROVIDER_BACKOFF_MS.length}.${detail}`,
+        }
+      : {
+          action: 'stop',
+          workId: work.id,
+          kind,
+          reason: `${work.id}: провайдер недоступен ${ruCount(unreachable.failures, RU.time)} подряд, паузы перед повторами (около ${Math.round(PROVIDER_BACKOFF_MS.reduce((a, b) => a + b, 0) / 60_000)} мин) исчерпаны. Верните сеть и повторите работу (harness retry); lead drive ждёт сеть сам.${detail}`,
+        };
 
   // Отказы окружения попытку не тратят, но их предел — свой.
   if ((work.neutralFailures ?? 0) >= MAX_NEUTRAL_FAILURES)
@@ -351,4 +378,34 @@ export function repairDecision(
     blocksQueue: rule.blocksQueue ?? false,
     reason: `${work.id}: ${kind}, повтор ${identical} из ${repeats}.${detail}`,
   };
+}
+
+export { PROVIDER_BACKOFF_MS };
+
+/**
+ * Сколько ещё ждать до повтора упавших работ, чей последний отказ —
+ * недоступный провайдер (записанный счёт `WorkState.providerUnreachable`,
+ * причина `provider-unreachable`, alpha.81): наибольший остаток паузы среди
+ * них; 0 — ждать нечего. Работа сверх своего предела, с разбором или ждущая
+ * вопроса не ждёт: повтора у неё нет. Только чтение записанного состояния.
+ */
+export function providerBackoffMs(
+  view: ExecutionView,
+  works: readonly WorkState[],
+  now: number,
+  schedule: readonly number[] = PROVIDER_BACKOFF_MS,
+): number {
+  let wait = 0;
+  for (const w of works) {
+    const u = w.recovery ? undefined : providerUnreachableRetry(w);
+    if (!u?.retry || !schedule.length) continue;
+    const last = view
+      .attempts(w.id)
+      .filter((a) => a.status !== 'active')
+      .at(-1);
+    if (!last?.finishedAt) continue;
+    const pause = schedule[Math.min(u.failures, schedule.length) - 1]!;
+    wait = Math.max(wait, pause - (now - Date.parse(last.finishedAt)));
+  }
+  return Math.max(0, wait);
 }

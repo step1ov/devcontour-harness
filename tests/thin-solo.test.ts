@@ -16,6 +16,7 @@ import {
   executionDigest,
   executionPolicySchema,
   policyIssues,
+  WORKSPACE_OWNER,
   workGraphSchema,
   type WorkGraph,
 } from '../src/contracts/index.ts';
@@ -24,6 +25,8 @@ import { guideSection } from '../src/guide/guide.ts';
 import { thinAdvice } from '../src/planning/check.ts';
 import { planningRequest, SOLO_TASK_SIZE_SECTION } from '../src/planning/request.ts';
 import { validationIssues } from '../src/validate.ts';
+import { runResult } from '../src/engine/result.ts';
+import { resultProblems } from '../src/verification/acceptance.ts';
 import { example } from './fixtures.ts';
 import { hsetup } from './harness-fixture.ts';
 import { approve, greet, implement } from './runner-fixture.ts';
@@ -147,6 +150,18 @@ test('solo: сдача без ревью — свои gates на интегра�
   assert.throws(() =>
     ctx.repo.git('rev-parse', '--verify', '-q', 'refs/heads/harness/work-add-farewell'),
   );
+  // Ревью alpha.81 M1: работа прежнего выпуска (принята до release done)
+  // проверена его ревью — строка прежняя; принятая позже — с припиской.
+  ctx.h().store.transact('lead.recorded', (tx) =>
+    tx.putLocal('lead', WORKSPACE_OWNER, 'log', {
+      entries: [],
+      release: { doneAt: a!.finishedAt!, summary: 'прежний выпуск', works: 1 },
+    }),
+  );
+  const status = ctx.h().status();
+  const line = (id: string) => status.works.find((w) => w.id === id)!.stage.line;
+  assert.match(line('add-greeting'), /^add-greeting: принято;/);
+  assert.match(line('add-farewell'), /^add-farewell: принято \(ревью — на выпуске\);/);
 });
 
 test('solo: отказ gate — та же сессия в дереве нити; принятая сдача CAS без ревью', async () => {
@@ -220,6 +235,14 @@ test('поток works прежний: принятая работа убира�
   assert.equal(b!.writerSession?.mode, 'fresh', 'у каждой работы своя сессия');
   assert.equal(ctx.calls('codex', 'reviewer'), 3, 'ревью плана и по ревью на сдачу');
   assert.match(ctx.prompt(0), /Thin mode: this is the one writer session/);
+  assert.match(
+    ctx
+      .h()
+      .status()
+      .works.find((w) => w.id === 'add-farewell')!.stage.line,
+    /^add-farewell: принято;/,
+    'поток works: строка итога без «ревью — на выпуске»',
+  );
 });
 
 const policy = (edit: (p: Record<string, any>) => void) => {
@@ -238,6 +261,19 @@ test('solo: политика — только в тонком режиме, вн
   });
   assert.deepEqual(policyIssues(s), []);
   assert.equal(executionDigest(s), executionDigest(thin), 'смена потока — не новое согласование');
+  // alpha.81: в solo действующие чувствительные метки (не по умолчанию) — в digest.
+  const labelled = (labels: string[], flow?: 'solo') =>
+    policy((p) => {
+      p.harnessMode = 'thin';
+      if (flow) p.thinFlow = flow;
+      p.review.passes = { sensitiveLabels: labels };
+    });
+  assert.equal(
+    executionDigest(labelled(['auth', 'payments', 'security'], 'solo')),
+    executionDigest(s),
+  );
+  assert.notEqual(executionDigest(labelled(['billing'], 'solo')), executionDigest(s));
+  assert.equal(executionDigest(labelled(['billing'])), executionDigest(thin), 'вне solo — прежний');
   const outside = policy((p) => {
     p.thinFlow = 'solo';
   });
@@ -534,4 +570,123 @@ test('ревью alpha.80 M1: маркеры конфликта в правке 
   );
   assert.match(ctx.prompt(1), /Маркеры конфликта в правке: src\/greet\.js/);
   assert.equal(second!.status, 'succeeded', second!.error);
+});
+
+// alpha.81 (решение владельца): чувствительная работа (метки security,
+// payments, auth или review.passes.sensitiveLabels) в потоке solo проходит
+// независимое ревью сдачи, как в потоке works; обычная — без него.
+test('solo (alpha.81): чувствительная работа — ревью сдачи со вторым проходом и записью ревью; обычная — без ревью; проверка получателя согласована', async () => {
+  const ctx = solo({
+    graph: (g: Record<string, any>) => {
+      g.orders[0].labels = ['payments'];
+    },
+    scenario: {
+      writer: [rec(implement()), rec(implement({ 'src/bye.js': bye }))],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.equal(b!.status, 'succeeded', b!.error);
+  assert.ok(
+    a!.evidence.some(
+      (e) =>
+        e.kind === 'review' &&
+        e.gate === 'independent-review' &&
+        e.phase === 'integration' &&
+        e.passed,
+    ),
+    'чувствительная работа: запись ревью сдачи',
+  );
+  assert.equal(
+    b!.evidence.some((e) => e.kind === 'review'),
+    false,
+    'обычная работа solo: ревью сдачи нет',
+  );
+  // Ревью плана и ревью сдачи чувствительной работы; второй проход — по
+  // режиму sensitive (по умолчанию always). Обычная работа reviewer не зовёт.
+  assert.equal(ctx.calls('codex', 'reviewer'), 2, 'план + ревью сдачи чувствительной работы');
+  const record = a!.evidence.find((e) => e.kind === 'review')!;
+  assert.equal(record.reviewPasses?.mode, 'always');
+  assert.equal(record.reviewPasses?.sensitive, 'payments');
+  assert.match(
+    ctx.prompt(0),
+    /labelled "payments": sensitive works are reviewed at every handover/,
+  );
+  assert.doesNotMatch(ctx.prompt(0), /accepts without a review of the handover/);
+  // Проверка у получателя: чувствительная работа требует записи ревью и в solo.
+  const read = (work: string) =>
+    ctx.h().engine.read((v) => ({
+      result: runResult(v.attempts(work)[0]!, '0.1.0-test'),
+      order: v.work(work)!.order,
+    }));
+  const context = (order: any) => ({
+    order,
+    graphId: ctx.graph.id,
+    contracts: [],
+    policy: ctx.policy,
+    contextDigest: null,
+  });
+  const review = (p: string[]) => p.filter((x) => /independent-review/.test(x));
+  const sensitive = read('add-greeting');
+  assert.deepEqual(review(resultProblems(sensitive.result, context(sensitive.order))), []);
+  const stripped = {
+    ...sensitive.result,
+    evidence: sensitive.result.evidence.filter((e) => e.kind !== 'review'),
+  };
+  assert.ok(
+    review(resultProblems(stripped, context(sensitive.order))).length > 0,
+    'чувствительная работа solo без записи ревью — отказ получателя',
+  );
+  const plain = read('add-farewell');
+  assert.deepEqual(review(resultProblems(plain.result, context(plain.order))), []);
+  // Честная строка итога: обычная работа solo принята механическими
+  // проверками сдачи, ревью — у выпуска; чувствительная — с ревью сдачи.
+  const status = ctx.h().status();
+  const line = (id: string) => status.works.find((w) => w.id === id)!.stage;
+  assert.match(line('add-farewell').line, /^add-farewell: принято \(ревью — на выпуске\);/);
+  assert.match(line('add-farewell').lineEn, /^add-farewell: accepted \(review at release\);/);
+  assert.match(line('add-greeting').line, /^add-greeting: принято;/);
+  const stage0 = (id: string) => status.works.find((w) => w.id === id)!.stage.line;
+  // Одобренное ревью выпуска (настоящий review-release, fake reviewer) снимает
+  // приписку: работа проверена ревью выпуска.
+  const round = await ctx.h().reviewRelease({});
+  assert.equal(round.kind, 'release');
+  assert.equal(round.approved, true, round.summary);
+  assert.match(
+    stage0('add-farewell'),
+    /^add-farewell: принято \(ревью — на выпуске\);/,
+    'до раунда',
+  );
+  const after = ctx.h().status();
+  const stage = (id: string) => after.works.find((w) => w.id === id)!.stage;
+  assert.match(stage('add-farewell').line, /^add-farewell: принято;/);
+});
+
+test('solo (alpha.81): review.passes.sensitiveLabels задаёт свои метки — работа с меткой из списка проходит ревью сдачи, метка вне списка — нет', async () => {
+  const ctx = solo({
+    policy: (p: any) => {
+      p.review.passes = { sensitiveLabels: ['billing'] };
+    },
+    graph: (g: Record<string, any>) => {
+      g.orders[0].labels = ['billing'];
+      g.orders[1].labels = ['security'];
+    },
+    scenario: {
+      writer: [rec(implement()), rec(implement({ 'src/bye.js': bye }))],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.equal(b!.status, 'succeeded', b!.error);
+  assert.ok(a!.evidence.some((e) => e.kind === 'review' && e.passed));
+  assert.equal(
+    b!.evidence.some((e) => e.kind === 'review'),
+    false,
+  );
 });

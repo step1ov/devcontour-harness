@@ -108,6 +108,12 @@ export interface WorkStageInput {
   blockedBy?: { plain: string; plainEn: string };
   /** Ревью плана графа идёт в живом `harness run` (`livePlanReviews`): начало вызова. */
   planReview?: { since: string };
+  /**
+   * Поток solo (alpha.81): работа принята без ревью сдачи, а ревью выпуска
+   * её репозитория ещё не одобрено — «принято» значит «прошло механические
+   * проверки сдачи»; строка итога говорит, что ревью — на выпуске.
+   */
+  reviewAtRelease?: boolean;
 }
 
 /** Повтор и блокировка в строке этапа (`stageLine`). */
@@ -116,6 +122,8 @@ export interface StageLineExtra {
   attempt?: { n: number; max: number; used: boolean; runs?: number };
   lastFailure?: { relation: 'previous' | 'last'; ru: string; en: string };
   blockedBy?: { ru: string; en: string };
+  /** Итог `done` без ревью сдачи до одобренного ревью выпуска (solo, alpha.81). */
+  reviewAtRelease?: boolean;
 }
 
 /** Этап поручения, время в нём, оставшиеся этапы, расход и строки. */
@@ -202,6 +210,7 @@ function stageExtra(
   const extra: StageLineExtra = {};
   if (name === 'blocked' && input.blockedBy)
     extra.blockedBy = { ru: input.blockedBy.plain, en: input.blockedBy.plainEn };
+  if (name === 'done' && input.reviewAtRelease) extra.reviewAtRelease = true;
   if (name === 'done' || name === 'cancelled') return extra;
   // Ждущее ответа на вопрос: этап уже называет причину остановки.
   const failure =
@@ -339,6 +348,12 @@ export function stageLine(
     (s.name === 'blocked' && extra.blockedBy
       ? (ru ? 'не выдаётся: ' : 'blocked: ') + extra.blockedBy[lang]
       : stageText[s.name][lang]) +
+    // Поток solo (alpha.81): принято механическими проверками сдачи, ревью — у выпуска.
+    (s.name === 'done' && extra.reviewAtRelease
+      ? ru
+        ? ' (ревью — на выпуске)'
+        : ' (review at release)'
+      : '') +
     (s.step ? ` (${s.step})` : '') +
     (s.elapsedMs !== undefined ? ` — ${durationText(s.elapsedMs, lang)}` : '') +
     (extra.attempt
