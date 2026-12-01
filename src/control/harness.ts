@@ -1578,13 +1578,18 @@ export class Harness {
         },
       );
       if (!decision || decision.action === 'stop') return decision;
-      this.workflows.repair(job, `repair:${decision.kind}`, () => {
-        this.engine.retry(decision.workId, undefined, 'recovery');
-        // Повтор признал причину разовой: своя причина паузы снимается. Выдача
-        // возвращается, только когда не осталось ни одной; пауза человека
-        // не снимается вовсе.
-        if (decision.blocksQueue) this.engine.clearFailure([decision.kind]);
-      });
+      this.workflows.repair(
+        job,
+        `repair:${decision.kind}`,
+        () => {
+          this.engine.retry(decision.workId, undefined, 'recovery');
+          // Повтор признал причину разовой: своя причина паузы снимается. Выдача
+          // возвращается, только когда не осталось ни одной; пауза человека
+          // не снимается вовсе.
+          if (decision.blocksQueue) this.engine.clearFailure([decision.kind]);
+        },
+        decision.providerUnreachable === true,
+      );
       return decision;
     });
   }

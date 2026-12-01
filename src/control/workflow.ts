@@ -368,12 +368,18 @@ export class WorkflowQueue {
    * действие неразделимы: прерывание между ними дало бы либо повтор без учёта
    * (цикл крутился бы мимо бюджета), либо учёт без повтора.
    */
-  repair<T>(job: WorkflowJob, event: string, apply: () => NotPromise<T>) {
+  repair<T>(
+    job: WorkflowJob,
+    event: string,
+    apply: () => NotPromise<T>,
+    /** Повтор не тратит бюджет восстановлений (alpha.81: недоступный провайдер). */
+    free = false,
+  ) {
     return this.store.transact('task.retry', (tx) => {
       const current = this.guard(job, tx);
       tx.putLocal('workflow-jobs', WorkflowQueue.owner(job.owner), job.key, {
         ...current,
-        repairs: (current.repairs ?? 0) + 1,
+        repairs: (current.repairs ?? 0) + (free ? 0 : 1),
         history: [...current.history, { at: iso(this.now()), stage: job.stage, event }],
       });
       return apply();

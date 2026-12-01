@@ -578,28 +578,54 @@ test('alpha.81: провайдер недоступен (workspace routing disco
     1,
     'засчитана одна попытка — принятая',
   );
+  // Пауза hold не начинается на паузе очереди и после штатной остановки.
+  const runner = ctx.h().runner;
+  ctx.h().engine.pause('operator');
+  let t = Date.now();
+  await runner.hold(5000);
+  assert.ok(Date.now() - t < 1000, 'очередь на паузе — без ожидания');
+  ctx.h().engine.resume();
+  await runner.stop();
+  t = Date.now();
+  await runner.hold(5000);
+  assert.ok(Date.now() - t < 1000, 'после stop — без ожидания');
 });
 
-test('alpha.81: провайдер недоступен подряд — повторы с паузой в пределе незасчитанных отказов, затем остановка без засчитанных попыток', async () => {
+test('alpha.81: провайдер недоступен подряд — свой предел пауз (5), общий предел незасчитанных отказов и бюджет восстановлений не тратятся; затем остановка для ведущего', async () => {
   const down = { providerError: 'failed to refresh available models: request timed out' };
   const ctx = thin({
     writer: 'codex',
     vendor: 'same-vendor-allowed',
-    providerBackoffMs: [50, 100],
-    scenario: { writer: [down, down, down, rec(implement())], reviewer: approve() },
+    providerBackoffMs: [30, 60],
+    policy: (p: any) => {
+      p.repairBudget = 1;
+    },
+    scenario: {
+      writer: [down, down, down, down, down, down, rec(implement())],
+      reviewer: approve(),
+    },
   });
-  await ctx.run();
+  const data = await ctx.run();
   const attempts = ctx.attempts();
-  assert.equal(attempts.length, 3, 'предел незасчитанных отказов — 3');
+  assert.equal(attempts.length, 6, 'первый вызов и пять повторов после пауз');
   assert.ok(attempts.every((a) => a.failureKind === 'environment'));
   const work = ctx.h().engine.read((v) => v.work(ctx.work)!);
   assert.equal(work.status, 'failed');
   assert.equal(work.attempt, 0, 'ни одна попытка не засчитана');
-  assert.equal(work.neutralFailures, 3);
+  assert.equal(work.neutralFailures, undefined, 'общий предел не тронут');
+  assert.equal(work.providerUnreachable, 6);
+  assert.equal(data.workflow?.repairs ?? 0, 0, 'бюджет восстановлений не тронут');
+  assert.match(data.workflow?.error ?? '', /провайдер недоступен 6 раз подряд/);
   const gaps = attempts
     .slice(1)
     .map((a, i) => Date.parse(a.startedAt) - Date.parse(attempts[i]!.finishedAt!));
-  assert.ok(gaps[0]! >= 50 && gaps[1]! >= 100, JSON.stringify(gaps));
+  assert.ok(gaps[0]! >= 30 && gaps.slice(1).every((g) => g >= 60), JSON.stringify(gaps));
+  // Повтор ведущего — новый счёт пауз.
+  ctx.h().engine.retry(ctx.work, undefined, 'lead');
+  assert.equal(
+    ctx.h().engine.read((v) => v.work(ctx.work)!.providerUnreachable),
+    undefined,
+  );
 });
 
 test('P11-3: CLI ревьюера упал без ревью (таймаут провайдера) — отказ окружения, не дефект ревью исполнителя; следующая сдача принята', async () => {

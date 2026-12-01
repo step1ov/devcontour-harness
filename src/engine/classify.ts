@@ -79,16 +79,23 @@ const providerOffline = (message: string) =>
   );
 
 /**
- * Отказ runtime из-за недоступного провайдера (alpha.81): признаки
- * `providerOffline`, транспортные коды (DNS, соединение, TLS) и обрыв потока
- * («stream disconnected before completion»). Runner ставит по нему причину
- * `provider-unreachable` отказу вызова writer или reviewer: не засчитан,
- * повтор — с паузой, пока сеть не вернётся (`PROVIDER_BACKOFF_MS`).
+ * Отказ вызова runtime из-за недоступного провайдера (alpha.81) — одно
+ * правило для сетевых ошибок вызова writer или reviewer: признаки
+ * `providerOffline`, транспортные коды (DNS, соединение, TLS), сброс
+ * соединения (`ECONNRESET`, «socket hang up»), «fetch failed», «network
+ * error», «Connection error» (Claude Code без сети: «API Error: Connection
+ * error.») и обрыв потока («stream disconnected before completion»).
+ * Перегрузка модели («Selected model is at capacity») сюда не входит — это
+ * `transport`. Причину `provider-unreachable` ставит только runner, отказу
+ * начатого вызова runtime (`status: failed`); прочие отказы с тем же текстом
+ * классифицируются как прежде.
  */
 export const providerUnreachable = (message: string) =>
   providerOffline(message) ||
   transportFailure(message) ||
-  /stream disconnected before completion/i.test(message);
+  /stream disconnected before completion|\beconnreset\b|socket hang up|fetch failed|\bnetwork error\b|\bconnection error\b/i.test(
+    message,
+  );
 
 /**
  * Реестр образов или пакетов оборвал загрузку (alpha.71, C1; ревью C
@@ -197,7 +204,6 @@ export function environmentCauseOf(
     return error.original ? environmentCauseOf(error.original, full, kind) : 'cleanup';
   if (error instanceof TaskFailure && error.diagnosis) return error.diagnosis;
   if (providerIncomplete(message)) return 'provider-incomplete';
-  if (providerOffline(message)) return 'provider-unreachable';
   if (
     transportFailure(message) ||
     providerStream(message) ||

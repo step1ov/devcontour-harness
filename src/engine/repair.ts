@@ -6,6 +6,8 @@ import {
   failedBeforeWork,
   lastContextLimit,
   lastNoRetryCause,
+  PROVIDER_BACKOFF_MS,
+  providerUnreachableRetry,
   repairExplain,
   repairRepeats,
   writerBlockedStop,
@@ -13,7 +15,6 @@ import {
 import { RECOVERY_THRESHOLD, isNeutral } from './property-recovery.ts';
 import { repeatedDefectPending } from '../projections/lead-recovery.ts';
 import { blockingRequest } from './input-requests.ts';
-import { providerUnreachable } from './classify.ts';
 import type { LeadHold } from '../projections/lead-recovery.ts';
 
 export type RepairDecision =
@@ -25,6 +26,8 @@ export type RepairDecision =
       /** Класс держит выдачу: починив его, нужно снять его блокировку. */
       blocksQueue: boolean;
       reason: string;
+      /** Повтор после недоступного провайдера (alpha.81): бюджет восстановлений не тратит. */
+      providerUnreachable?: true;
     }
   | {
       action: 'stop';
@@ -241,7 +244,9 @@ export function repairDecision(
       reason: `${work.id}: ${repairExplain(kind, failedBeforeWork(kind, view.attempts(work.id)), writerBlockedStop(kind, view.attempts(work.id)))}${detail}`,
     };
 
-  if (options.budgetLeft <= 0)
+  // Повтор после недоступного провайдера (alpha.81) бюджет восстановлений
+  // группы не тратит: о работе он ничего не говорит.
+  if (options.budgetLeft <= 0 && !providerUnreachableRetry(work)?.retry)
     return {
       action: 'stop',
       workId: work.id,
@@ -296,6 +301,27 @@ export function repairDecision(
       kind,
       reason: `${work.id}: ${NO_RETRY_ENVIRONMENT_EXPLAIN[noRetry]}${detail}`,
     };
+
+  // Недоступный провайдер (alpha.81): свой предел пауз, общий предел
+  // незасчитанных отказов и правило одинаковых отпечатков его не касаются.
+  const unreachable = providerUnreachableRetry(work);
+  if (unreachable)
+    return unreachable.retry
+      ? {
+          action: 'retry',
+          workId: work.id,
+          kind,
+          fingerprint: work.failureFingerprint ?? 'provider-unreachable',
+          blocksQueue: false,
+          providerUnreachable: true,
+          reason: `${work.id}: провайдер недоступен, повтор после паузы ${unreachable.failures} из ${PROVIDER_BACKOFF_MS.length}.${detail}`,
+        }
+      : {
+          action: 'stop',
+          workId: work.id,
+          kind,
+          reason: `${work.id}: провайдер недоступен ${ruCount(unreachable.failures, RU.time)} подряд, паузы перед повторами (около ${Math.round(PROVIDER_BACKOFF_MS.reduce((a, b) => a + b, 0) / 60_000)} мин) исчерпаны. Верните сеть и повторите работу (harness retry); lead drive ждёт сеть сам.${detail}`,
+        };
 
   // Отказы окружения попытку не тратят, но их предел — свой.
   if ((work.neutralFailures ?? 0) >= MAX_NEUTRAL_FAILURES)
@@ -354,21 +380,14 @@ export function repairDecision(
   };
 }
 
-/**
- * Паузы перед повтором работы, чей вызов writer или reviewer упал на
- * недоступном провайдере (alpha.81, `provider-unreachable`): после первого
- * такого отказа подряд — 1 мин, после второго — 3 мин, дальше — 10 мин.
- * Повтор сразу же в ночь без сети тратил бы предел незасчитанных отказов за
- * секунды; пауза даёт сети вернуться. Предел — прежний `MAX_NEUTRAL_FAILURES`.
- */
-export const PROVIDER_BACKOFF_MS: readonly number[] = [60_000, 180_000, 600_000];
+export { PROVIDER_BACKOFF_MS };
 
 /**
- * Сколько ещё ждать до повтора упавших работ, чьи последние отказы подряд —
- * недоступный провайдер (`providerUnreachable` в тексте отказа окружения):
- * наибольший остаток паузы среди них; 0 — ждать нечего. Работа на пределе
- * незасчитанных отказов, с разбором или ждущая вопроса не ждёт: повтора у
- * неё нет. Только чтение записанного состояния.
+ * Сколько ещё ждать до повтора упавших работ, чей последний отказ —
+ * недоступный провайдер (записанный счёт `WorkState.providerUnreachable`,
+ * причина `provider-unreachable`, alpha.81): наибольший остаток паузы среди
+ * них; 0 — ждать нечего. Работа сверх своего предела, с разбором или ждущая
+ * вопроса не ждёт: повтора у неё нет. Только чтение записанного состояния.
  */
 export function providerBackoffMs(
   view: ExecutionView,
@@ -378,19 +397,14 @@ export function providerBackoffMs(
 ): number {
   let wait = 0;
   for (const w of works) {
-    if (w.status !== 'failed' || w.recovery || w.failureKind !== 'environment') continue;
-    if ((w.neutralFailures ?? 0) >= MAX_NEUTRAL_FAILURES) continue;
-    const ended = view.attempts(w.id).filter((a) => a.status !== 'active');
-    let streak = 0;
-    for (let i = ended.length - 1; i >= 0; i--) {
-      const a = ended[i]!;
-      if (a.status !== 'failed' || a.failureKind !== 'environment') break;
-      if (!providerUnreachable(a.error ?? '')) break;
-      streak++;
-    }
-    const last = ended.at(-1);
-    if (!streak || !last?.finishedAt || !schedule.length) continue;
-    const pause = schedule[Math.min(streak, schedule.length) - 1]!;
+    const u = w.recovery ? undefined : providerUnreachableRetry(w);
+    if (!u?.retry || !schedule.length) continue;
+    const last = view
+      .attempts(w.id)
+      .filter((a) => a.status !== 'active')
+      .at(-1);
+    if (!last?.finishedAt) continue;
+    const pause = schedule[Math.min(u.failures, schedule.length) - 1]!;
     wait = Math.max(wait, pause - (now - Date.parse(last.finishedAt)));
   }
   return Math.max(0, wait);

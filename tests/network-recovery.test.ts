@@ -41,8 +41,11 @@ const EPROTO =
   'API Error: EPROTO: The TLS handshake failed. Does the server speak TLS on this port?';
 /** Запуск runtime состоялся, затем exit 1 с сетевой диагностикой. */
 const networkDown = { exit: 1, stderr: EPROTO };
-/** Сброс соединения посреди вызова: отказ окружения `transport`, не недоступный провайдер. */
-const resetDown = { exit: 1, stderr: 'read ECONNRESET: socket hang up' };
+/** Перегрузка модели: отказ окружения `transport` с паузой очереди, не недоступный провайдер. */
+const resetDown = {
+  exit: 1,
+  stderr: 'Selected model is at capacity. Please try a different model.',
+};
 const L3 = `claude: runtime завершился отказом: код 1: ${EPROTO}`;
 const GREETING = 'add-greeting';
 
@@ -377,9 +380,12 @@ test('ревью alpha.78 R-L3: отказ второго решения вос�
   h.close();
 });
 
-test('NET09: два одинаковых EPROTO при запасе maxAttempts=3/repairBudget=2 — две попытки, один repair, stop RUNTIME_UNAVAILABLE', async () => {
+// alpha.81: сетевой отказ вызова runtime (EPROTO) — `provider-unreachable`
+// со своим пределом пауз, правило одинаковых отпечатков к нему не
+// применяется; правило проверяется отказом окружения `transport`.
+test('NET09: два одинаковых отказа окружения (перегрузка модели) при запасе maxAttempts=3/repairBudget=2 — две попытки, один repair, stop RUNTIME_UNAVAILABLE', async () => {
   const ctx = hsetup({
-    scenario: { writer: networkDown, reviewer: approve() },
+    scenario: { writer: resetDown, reviewer: approve() },
     policy: (p: any) => {
       p.maxAttempts = 3;
       p.repairBudget = 2;
@@ -416,7 +422,7 @@ test('NET09: CLI run — окончательно отклонённая сет�
   const app = join(root, 'greeting');
   cpSync(singleTask, app, { recursive: true });
   const scenario = join(root, 'scenario.json');
-  writeFileSync(scenario, JSON.stringify({ writer: networkDown, reviewer: approve() }));
+  writeFileSync(scenario, JSON.stringify({ writer: resetDown, reviewer: approve() }));
   const policyPath = join(app, 'policy.json');
   const policy = JSON.parse(readFileSync(policyPath, 'utf8')) as Record<string, unknown>;
   policy.isolation = { mode: 'none', domains: [] };
@@ -552,7 +558,7 @@ test('NET10: repairBudget=0 — первый отказ environment, повто�
 
 // alpha.81: недоступный провайдер (EPROTO, DNS, соединение) выдачу больше
 // не держит — его повтор ждёт паузы (`PROVIDER_BACKOFF_MS`); пауза очереди
-// осталась у прочих отказов окружения, например сброса соединения.
+// осталась у прочих отказов окружения, например перегрузки модели.
 test('NET11: environment-пауза держит выдачу до восстановления; восстановление снимает только свою причину', async () => {
   // Без других причин: пока отказ окружения не разобран, соседняя готовая работа не выдаётся.
   {
@@ -671,7 +677,7 @@ test('NET11: environment-пауза держит выдачу до восста�
 
 test('NET12: после исчерпания одинаковых повторов новый процесс сохраняет fingerprint, историю и счётчик; новой попытки нет', async () => {
   const ctx = hsetup({
-    scenario: { writer: networkDown, reviewer: approve() },
+    scenario: { writer: resetDown, reviewer: approve() },
     policy: (p: any) => {
       p.maxAttempts = 3;
       p.repairBudget = 2;

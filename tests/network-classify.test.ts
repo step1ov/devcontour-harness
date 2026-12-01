@@ -144,7 +144,7 @@ test('NET08: «timeout=false» в сообщении шага — не прев�
 });
 
 // alpha.81: провайдер недоступен по сети (пилот solo: ночью пропала сеть).
-test('alpha.81: недоступный провайдер codex — environment с причиной provider-unreachable; голое «timed out» и отказ провайдера — нет', () => {
+test('alpha.81: недоступный провайдер — одно правило для вызова runtime; причину provider-unreachable ставит только runner; отказ до старта — preflight', () => {
   for (const reason of [
     'workspace routing discovery timed out',
     'codex_models_manager::manager: failed to refresh available models: request timed out',
@@ -153,19 +153,24 @@ test('alpha.81: недоступный провайдер codex — environment 
   ]) {
     const message = runtime(reason);
     assert.equal(kindOf(message), 'environment', reason);
-    assert.equal(
+    assert.equal(providerUnreachable(message), true, reason);
+    // По тексту, вне runner, — не provider-unreachable.
+    assert.notEqual(
       environmentCauseOf(new Error(message), message, 'environment'),
       'provider-unreachable',
       reason,
     );
-    assert.equal(providerUnreachable(message), true, reason);
   }
-  // Транспортные коды и обрыв потока — тоже недоступный провайдер для runner.
   for (const reason of [
     'connect ECONNREFUSED 1.2.3.4:443',
     'getaddrinfo ENOTFOUND api.openai.com',
     'connect ETIMEDOUT 1.2.3.4:443',
     'stream disconnected before completion: error sending request',
+    'read ECONNRESET',
+    'socket hang up',
+    'TypeError: fetch failed',
+    'API Error: Connection error.',
+    'network error',
   ])
     assert.equal(providerUnreachable(runtime(reason)), true, reason);
   for (const reason of [
@@ -175,6 +180,10 @@ test('alpha.81: недоступный провайдер codex — environment 
   ])
     assert.equal(providerUnreachable(runtime(reason)), false, reason);
   assert.equal(kindOf(runtime('the build timed out')), 'unknown');
-  // Лимит провайдера рядом с сетевым текстом — отказ провайдера.
   assert.equal(kindOf(runtime('Rate limit reached; request timed out')), 'provider-auth');
+  // Runtime не начал вызов (недоступен) — отказ до работы, как прежде.
+  const before = 'codex: runtime недоступен: код 1: workspace routing discovery timed out';
+  const blocked = new BlockedError(before);
+  assert.equal(classifyFailure(blocked, before), 'environment');
+  assert.equal(environmentCauseOf(blocked, before, 'environment'), 'preflight');
 });
