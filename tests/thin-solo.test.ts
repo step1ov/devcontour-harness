@@ -690,3 +690,231 @@ test('solo (alpha.81): review.passes.sensitiveLabels задаёт свои ме�
     false,
   );
 });
+
+/** Раунд ревью выпуска в состоянии (alpha.82): следующие работы — исправления выпуска. */
+function releaseRound(ctx: ReturnType<typeof solo>) {
+  const h = ctx.open();
+  const sha = ctx.head();
+  const digest = (c: string) => c.repeat(64);
+  h.store.transact('lead.recorded', (tx) =>
+    tx.putLocal('code-reviews', WORKSPACE_OWNER, 'release-round-1', {
+      id: 'release-round-1',
+      kind: 'release',
+      acceptance: false,
+      subject: digest('a'),
+      repositoryId: ctx.policy.repositories[0]!.id,
+      role: 'developer',
+      refs: { base: sha, head: sha },
+      base: sha,
+      head: sha,
+      mergeBase: sha,
+      files: [],
+      filesTotal: 0,
+      commits: 0,
+      diffDigest: digest('b'),
+      round: 1,
+      at: new Date().toISOString(),
+      approved: false,
+      summary: 'blockers',
+      authorRuntime: 'claude',
+      reviewerRuntime: 'codex',
+      sameVendor: false,
+      reviewerBinding: digest('c'),
+      findings: [],
+      artifact: 'release-review.md',
+    }),
+  );
+  h.close();
+}
+
+// Дешёвый `env-check` (`when.always`, вне поручения): новая настройка в
+// src/env.js без строки в env/example — провал. `docs-check` — дешёвый с
+// `when.paths`; `suite` (test) и `browser-ui` (ui) — не дешёвые, упали бы.
+const envCheck = `
+const fs = require('fs');
+const src = fs.existsSync('src/env.js') ? fs.readFileSync('src/env.js', 'utf8') : '';
+const doc = fs.existsSync('env/example') ? fs.readFileSync('env/example', 'utf8') : '';
+if (src.includes('NEW_SETTING') && !doc.includes('NEW_SETTING')) { console.error('env-check: NEW_SETTING missing in env/example'); process.exit(1); }
+console.log('env ok');
+`;
+const fail = [process.execPath, '-e', 'process.exit(1)'];
+function releaseFixCtx(edit?: (p: Record<string, any>) => void) {
+  return solo({
+    files: { 'scripts/env-check.js': envCheck },
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates.push(
+        {
+          id: 'env-check',
+          kind: 'check',
+          command: [process.execPath, 'scripts/env-check.js'],
+          when: { always: true },
+        },
+        {
+          id: 'docs-check',
+          kind: 'check',
+          command: [process.execPath, '-e', "console.log('docs ok')"],
+          when: { paths: ['docs/**'] },
+        },
+        { id: 'browser-ui', kind: 'check', command: fail, ui: { type: 'browser' } },
+        {
+          id: 'suite',
+          kind: 'test',
+          command: fail,
+          report: { type: 'junit', path: 'suite.xml' },
+        },
+      );
+      edit?.(p);
+    },
+    graph: (g: Record<string, any>) => {
+      for (const o of g.orders) {
+        o.gates = ['unit'];
+        o.writeScope = ['src', 'env', 'docs'];
+      }
+    },
+    scenario: {
+      writer: [
+        rec(
+          implement({ 'src/greet.js': greet, 'src/env.js': 'module.exports = "NEW_SETTING";\n' }),
+        ),
+        rec(implement({ 'env/example': 'NEW_SETTING=1\n' })),
+        rec(implement({ 'src/bye.js': bye, 'docs/env.md': 'NEW_SETTING\n' })),
+      ],
+      reviewer: approve(),
+    },
+  });
+}
+type Attempt = NonNullable<ReturnType<ReturnType<typeof solo>['attempts']>[number]>;
+const ranGate = (x: Attempt, gate: string) =>
+  x.evidence.filter((e) => e.kind === 'test' && e.gate === gate && e.phase === 'integration');
+const stages = (x: Attempt) => (x.timings ?? []).map((t) => t.stage);
+
+test('solo (alpha.82): сдача исправления выпуска исполняет дешёвый gate вне поручения; провал — исполнителю с хвостом; ui и test gates — нет', async () => {
+  const ctx = releaseFixCtx();
+  releaseRound(ctx);
+  await ctx.run();
+  const [first, second] = ctx.attempts('add-greeting');
+  assert.equal(first!.failureKind, 'gate', `env-check упал на сдаче: ${first!.error}`);
+  assert.equal(ranGate(first!, 'env-check').at(-1)?.passed, false, 'env-check исполнен и упал');
+  assert.ok(
+    stages(first!).includes('integration-gate-release-fix:env-check'),
+    JSON.stringify(stages(first!)),
+  );
+  assert.ok(
+    first!.evidence.some((e) => e.kind === 'test' && e.gate === 'unit' && e.passed),
+    'свои gates — раньше',
+  );
+  for (const x of [first!, second!]) {
+    assert.deepEqual(ranGate(x, 'suite'), [], 'test gate вне поручения не исполняется');
+    assert.deepEqual(ranGate(x, 'browser-ui'), [], 'ui gate вне поручения не исполняется');
+  }
+  // Писатель знал о дешёвых проверках; хвост — в продолжении той же сессии.
+  assert.match(ctx.prompt(0), /fixes the release review findings/, 'текст исполнителю');
+  assert.match(ctx.prompt(0), /env-check: \S+ scripts\/env-check\.js/, 'команда env-check названа');
+  assert.equal(second!.writerSession?.id, first!.writerSession?.id, 'та же сессия');
+  assert.match(ctx.prompt(1), /NEW_SETTING missing in env\/example/, 'хвост провала исполнителю');
+  assert.equal(second!.status, 'succeeded', second!.error);
+  assert.equal(ranGate(second!, 'env-check').at(-1)?.passed, true, 'env-check снова исполнен');
+  const record = JSON.parse(
+    readFileSync(
+      join(
+        dirname(dirname(second!.worktree!)),
+        'artifacts',
+        second!.id,
+        'integration',
+        'release-fix-gates.json',
+      ),
+      'utf8',
+    ),
+  );
+  assert.deepEqual(
+    { gates: record.gates, notApplicable: record.notApplicable },
+    { gates: [{ gate: 'env-check' }], notApplicable: ['docs-check'] },
+    'список и причина — в артефактах; docs/ не задеты — docs-check неприменим',
+  );
+  assert.deepEqual(ranGate(second!, 'docs-check'), [], 'неприменимый дешёвый gate не исполняется');
+  // Следующая работа: env-check (always) — снова; docs-check — правка docs/.
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(b!.status, 'succeeded', b!.error);
+  assert.equal(ranGate(b!, 'env-check').at(-1)?.passed, true, 'always — всегда');
+  assert.equal(ranGate(b!, 'docs-check').at(-1)?.passed, true, 'правка задела when.paths');
+});
+
+test('solo (alpha.82): работа до раунда ревью выпуска дешёвые gates вне поручения не исполняет', async () => {
+  const ctx = releaseFixCtx();
+  await ctx.run();
+  const [first] = ctx.attempts('add-greeting');
+  assert.equal(first!.status, 'succeeded', first!.error);
+  assert.deepEqual(ranGate(first!, 'env-check'), [], 'не исправление — env-check не исполнен');
+  assert.equal(
+    stages(first!).some((s) => s.startsWith('integration-gate-release-fix:')),
+    false,
+    JSON.stringify(stages(first!)),
+  );
+  assert.doesNotMatch(ctx.prompt(0), /fixes the release review findings/, 'без текста исправления');
+  assert.match(ctx.prompt(0), /heavy suites[^]*env-check:/, 'env-check — среди прочих gates');
+});
+
+test('solo (alpha.82): gate с изменённой конфигурацией и дешёвый одновременно исполняется один раз', async () => {
+  const e2e = `
+const fs = require('fs');
+const config = fs.readFileSync(process.argv[process.argv.indexOf('--config') + 1], 'utf8');
+if (config.includes('broken')) { console.error('e2e broken'); process.exit(1); }
+console.log('e2e ok');
+`;
+  const ctx = solo({
+    files: { 'e2e/run.js': e2e, 'e2e/e2e.config.js': 'ok\n' },
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates.push({
+        id: 'browser',
+        kind: 'check',
+        command: [process.execPath, 'e2e/run.js', '--config', 'e2e/e2e.config.js'],
+      });
+    },
+    graph: (g: Record<string, any>) => {
+      for (const o of g.orders) {
+        o.gates = ['unit'];
+        o.writeScope = ['src', 'e2e'];
+      }
+    },
+    scenario: {
+      writer: [
+        rec(implement({ 'src/greet.js': greet, 'e2e/e2e.config.js': 'ok, rewritten\n' })),
+        rec(implement({ 'src/bye.js': bye })),
+      ],
+      reviewer: approve(),
+    },
+  });
+  releaseRound(ctx);
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.equal(ranGate(a!, 'browser').length, 1, 'gate из обоих списков — один раз');
+  assert.deepEqual(
+    stages(a!).filter((s) => s.endsWith(':browser') && s.startsWith('integration-gate-')),
+    ['integration-gate-config-changed:browser'],
+    JSON.stringify(stages(a!)),
+  );
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(b!.status, 'succeeded', b!.error);
+  assert.equal(ranGate(b!, 'browser').length, 1, 'без правки конфигурации — как дешёвый');
+  assert.ok(
+    stages(b!).includes('integration-gate-release-fix:browser'),
+    JSON.stringify(stages(b!)),
+  );
+});
+
+test('поток works (alpha.82): раунд ревью выпуска не добавляет дешёвых gates на сдаче', async () => {
+  const ctx = releaseFixCtx((p) => {
+    delete p.thinFlow;
+  });
+  releaseRound(ctx);
+  await ctx.run();
+  const [first] = ctx.attempts('add-greeting');
+  assert.equal(first!.status, 'succeeded', first!.error);
+  assert.deepEqual(ranGate(first!, 'env-check'), [], 'works — env-check не исполнен');
+  assert.equal(
+    stages(first!).some((s) => s.startsWith('integration-gate-release-fix:')),
+    false,
+    JSON.stringify(stages(first!)),
+  );
+});

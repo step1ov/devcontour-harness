@@ -21,23 +21,28 @@ export const THIN_WRITER_TEXT =
  * (нить занята другой работой). `heavy` — прочие gates репозитория с
  * командами (замаскированными). `sensitive` — чувствительная метка работы
  * (alpha.81): её сдача проходит независимое ревью, как в потоке works.
+ * `releaseFix` — работа-исправление выпуска (alpha.82): дешёвые gates
+ * репозитория вне поручения, которые сдача исполнит; их нет в `heavy`.
  */
 export function soloWriterText(
   thread: boolean,
   heavy: readonly { id: string; command: readonly string[] }[],
   sensitive?: string,
+  releaseFix?: readonly { id: string; command: readonly string[] }[],
 ): string {
+  const commands = (gates: readonly { id: string; command: readonly string[] }[]) =>
+    gates
+      .map((g) => `${g.id}: ${g.command.join(' ')}`)
+      .join('; ')
+      .slice(0, 3000);
   return [
     thread
       ? 'Solo flow: you own the whole release in this repository. This is the one writer session for it: it is resumed after a rejected handover and again for every later work order of this release in this repository (release-review fixes included), in this same worktree.'
       : 'Solo flow: this is the one writer session for this work order; it is resumed with the reason if a handover is rejected.',
-    `Your attempt environment has real services: ports, the compose project and test secrets (read HARNESS_ATTEMPT_ENV_FILE). Work like a developer in this worktree: run the gates listed above yourself (the exact commands), and before you hand back also run the heavy suites that your change touches (end-to-end, browser, full integration) yourself and fix what fails. The harness commits your worktree, merges it into the current target on a clean checkout (untracked and ignored files such as build output do not travel), reruns the gates listed above there and ${sensitive ? `asks an independent review of the handover (this work order is labelled "${sensitive}": sensitive works are reviewed at every handover, also in the solo flow); the full gates and the release review still run once, at release` : 'accepts without a review of the handover; the full gates and the independent review run once, at release'}. If your change touches the definition of another gate (its runner config such as playwright.config.ts, a --config file it names, or the package.json script it runs), the harness also runs that gate at the handover, and its failure comes back to you with its tail. Hand back (completed=true) only when your gates and the heavy suites you ran pass. Do not switch branches or rewrite history.`,
+    `Your attempt environment has real services: ports, the compose project and test secrets (read HARNESS_ATTEMPT_ENV_FILE). Work like a developer in this worktree: run the gates listed above yourself (the exact commands), and before you hand back also run the heavy suites that your change touches (end-to-end, browser, full integration) yourself and fix what fails. The harness commits your worktree, merges it into the current target on a clean checkout (untracked and ignored files such as build output do not travel), reruns the gates listed above there and ${sensitive ? `asks an independent review of the handover (this work order is labelled "${sensitive}": sensitive works are reviewed at every handover, also in the solo flow); the full gates and the release review still run once, at release` : 'accepts without a review of the handover; the full gates and the independent review run once, at release'}. If your change touches the definition of another gate (its runner config such as playwright.config.ts, a --config file it names, or the package.json script it runs), the harness also runs that gate at the handover, and its failure comes back to you with its tail.${releaseFix ? ' This work order fixes the release review findings, so at its handover the harness also runs every cheap check of this repository that your gates do not cover and that applies to your change' + (releaseFix.length ? ` (${commands(releaseFix)})` : '') + '; run them yourself too before you hand back, and fix what fails.' : ''} Hand back (completed=true) only when your gates and the heavy suites you ran pass. Do not switch branches or rewrite history.`,
     heavy.length
       ? 'Other checks of this repository (heavy suites; run the ones your change touches): ' +
-        heavy
-          .map((g) => `${g.id}: ${g.command.join(' ')}`)
-          .join('; ')
-          .slice(0, 3000)
+        commands(heavy)
       : '',
   ]
     .filter(Boolean)
