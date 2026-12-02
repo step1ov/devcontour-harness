@@ -1642,27 +1642,30 @@ test('P13-4: drain занимает освободившийся слот, не 
   });
   let releaseSlow!: () => void;
   const slow = new Promise<void>((r) => (releaseSlow = r));
+  let thirdStarted!: () => void;
+  const third = new Promise<void>((r) => (thirdStarted = r));
   const started: string[] = [];
   let slowId: string | undefined;
   // Исполнение попытки подменено: первая выданная держится до конца теста,
-  // прочие сразу заканчиваются отказом.
+  // прочие сразу заканчиваются отказом. Старт третьей — событие для теста.
   (ctx.runner as unknown as { execute: (a: AttemptState) => Promise<void> }).execute = async (
     a: AttemptState,
   ) => {
     started.push(a.workId);
+    if (started.length === 3) thirdStarted();
     if (!slowId) {
       slowId = a.workId;
       await slow;
     } else await new Promise((r) => setTimeout(r, 20));
     ctx.engine.fail(a.id, a.token, 'fixture', { kind: 'unknown' });
   };
-  const timer = setTimeout(releaseSlow, 10_000);
   const drained = runAll(ctx);
-  for (const end = Date.now() + 5000; started.length < 3 && Date.now() < end;)
-    await new Promise((r) => setTimeout(r, 20));
+  // Срок — только на дефект: без третьей выдачи первая держалась бы вечно.
+  let guard: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([third, new Promise<void>((r) => (guard = setTimeout(r, 10_000)))]);
+  clearTimeout(guard);
   const whileSlowRuns = [...started];
   releaseSlow();
-  clearTimeout(timer);
   await drained;
   assert.equal(whileSlowRuns.length, 3, 'третья работа выдана, пока первая ещё идёт');
   ctx.store.close();

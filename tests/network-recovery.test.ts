@@ -17,10 +17,11 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  watch,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   exitCodes,
@@ -235,14 +236,32 @@ test('NET08: writer exit 1 с EPROTO — environment, один repair:environmen
 
 /**
  * Вызов writer номер `n` стартует, только когда прежние `n` вызовов fixture
- * уже взяли свои шаги сценария (счётчик — файл без блокировки: одновременные
- * процессы под нагрузкой читали один и тот же шаг).
+ * уже взяли свои шаги сценария: иначе повтор первой работы мог взять шаг
+ * ещё не стартовавшего вызова второй. Ожидание — по событию файловой системы
+ * (fixture пишет счётчик рядом со сценарием) и одной проверке сразу после
+ * подписки, а не опросом; срок — только на дефект.
  */
-async function stepTaken(ctx: Ctx, n: number) {
-  for (const end = Date.now() + 60_000; ctx.calls('claude', 'writer') < n;) {
-    if (Date.now() > end) throw new Error(`fixture: вызов ${n - 1} не взял шаг за 60 с`);
-    await new Promise((r) => setTimeout(r, 20));
-  }
+function stepTaken(ctx: Ctx, n: number) {
+  const taken = () => ctx.calls('claude', 'writer') >= n;
+  if (taken()) return Promise.resolve();
+  const counter = basename(`${ctx.scenarioPath}.claude.writer.count`);
+  return new Promise<void>((resolve, reject) => {
+    const finish = (error?: Error) => {
+      watcher.close();
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
+    };
+    const watcher = watch(dirname(ctx.scenarioPath), (_, name) => {
+      if ((name === null || name.startsWith(counter)) && taken()) finish();
+    });
+    const timer = setTimeout(
+      () => finish(new Error(`fixture: вызов ${n - 1} не взял шаг за 60 с`)),
+      60_000,
+    );
+    // Шаг мог быть взят между первой проверкой и подпиской.
+    if (taken()) finish();
+  });
 }
 
 // P13-4: две работы упали в одном цикле, и повтор получала одна: вторая ждала
