@@ -2329,3 +2329,153 @@ test('ревью alpha.81: зависшая проба не держит дра�
   assert.equal(data.outcome, 'aborted');
   env.store.close();
 });
+
+// alpha.82 (P16a): ревью выпуска запускает сам драйвер — сессия ведущего
+// только ради `review-release --detach` не нужна.
+const RELEASE_REVIEW = fileURLToPath(
+  new URL('./fixtures/lead-drive/release-review.ts', import.meta.url),
+);
+
+/** Весь код принят; запись прошлого `run --detach` — вызов поддельного ревью с исходом `mode`. */
+function releaseReadyOf(mode: 'approved' | 'findings' | 'none', policy = policyOf()) {
+  const env = engineOf(policy);
+  ready(env.engine, graphOf({ a: [] }));
+  const a = env.engine.claim('c1')!;
+  accept(env.engine, a.id, a.token);
+  writeFileSync(
+    join(env.dir, 'run-detach.json'),
+    JSON.stringify({
+      invocation: [process.execPath, '--import', import.meta.resolve('tsx'), RELEASE_REVIEW, mode],
+      args: ['--state', env.dir],
+      cwd: env.dir,
+      log: join(env.dir, 'run.log'),
+      pid: 1,
+      at: new Date().toISOString(),
+      confirmed: true,
+    }),
+  );
+  return env;
+}
+const launches = (dir: string) => {
+  const file = join(dir, 'fake-review-launches');
+  return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n') : [];
+};
+
+for (const mode of ['approved', 'findings'] as const)
+  test(`alpha.82: release-ready без раунда — драйвер сам запускает review-release; ведущий разбужен уже с итогом (${mode})`, async () => {
+    const env = releaseReadyOf(mode);
+    const lines: string[] = [];
+    const logDir = mkdtempSync(join(tmpdir(), 'harness-drive-logs-'));
+    const { dir, promise } = driveOf(
+      env,
+      {},
+      { idleSessions: 1, logDir, onLog: (l) => lines.push(l) },
+    );
+    const data = await promise;
+    const started = launches(env.dir);
+    assert.equal(started.length, 1, `ревью запущено один раз: ${started.join('\n')}`);
+    assert.equal(
+      started[0],
+      `review-release --state ${env.dir} --policy ${join(env.dir, 'policy.json')}`,
+      'команда и аргументы ревью',
+    );
+    assert.ok(
+      lines.some((l) =>
+        /драйвер запустил review-release --detach \(pid \d+, журнал .*drive-review-release-1\.log.*\) — сессии ведущего не нужно/.test(
+          l,
+        ),
+      ),
+      'строка хода о запуске: ' + lines.join('\n'),
+    );
+    assert.ok(existsSync(join(logDir, 'drive-review-release-1.log')), 'журнал ревью — в --log');
+    assert.equal(sessionFiles(dir).length, 1, 'одна сессия ведущего — уже после ревью');
+    const rec = await sessionRecord(dir, 1);
+    assert.equal(rec.env.HARNESS_LEAD_DRIVE_EVENT, 'release-ready', 'событие сессии');
+    if (mode === 'approved')
+      assert.match(
+        rec.stdin,
+        /раунд 1 одобрен на текущей цели \(его запустил драйвер\) — запишите `\$H release done`/,
+        'сводка: одобрено драйвером — release done',
+      );
+    else {
+      assert.match(
+        rec.stdin,
+        /раунд 1 не одобрен \(его запустил драйвер\), открытых находок 1, блокирующих 1 — заведите одну работу исправлений/,
+        'сводка: находки — работа исправлений',
+      );
+      assert.match(rec.stdin, /следующий раунд драйвер запустит сам/, 'следующий раунд — драйвер');
+    }
+    assert.match(
+      rec.stdin,
+      /\$H review-release --detach .*# повтор/,
+      'строка повтора ревью осталась',
+    );
+    assert.match(rec.stdin, /\| fake release review: round 1/, 'хвост журнала ревью в сводке');
+    // Ведущий решения не принял: та же цель и тот же раунд — второго запуска нет.
+    assert.equal(data.outcome, 'no-progress', 'исход без решения ведущего');
+    assert.equal(launches(env.dir).length, 1, 'второго запуска нет');
+    env.store.close();
+  });
+
+test('alpha.82: ревью драйвера вышло без раунда (отказ gates) — ведущий разбужен с хвостом журнала, второго запуска нет', async () => {
+  const env = releaseReadyOf('none');
+  const lines: string[] = [];
+  const { dir, promise } = driveOf(env, {}, { idleSessions: 1, onLog: (l) => lines.push(l) });
+  const data = await promise;
+  assert.equal(launches(env.dir).length, 1, 'ревью запущено ровно один раз');
+  assert.equal(sessionFiles(dir).length, 1, 'одна сессия ведущего');
+  const rec = await sessionRecord(dir, 1);
+  assert.equal(rec.env.HARNESS_LEAD_DRIVE_EVENT, 'release-ready', 'событие сессии');
+  assert.ok(
+    rec.stdin.includes(
+      `Журнал последнего review-release --detach: ${join(env.dir, 'drive-review-release-1.log')}`,
+    ),
+    'журнал ревью драйвера (без --log — в каталоге состояния): ' + rec.stdin,
+  );
+  assert.match(rec.stdin, /\| fake release review: NOT_READY gates refused/, 'хвост журнала');
+  assert.doesNotMatch(rec.stdin, /Ревью выпуска: раунд/, 'раунда нет — строки итога нет');
+  assert.match(
+    rec.stdin,
+    /\$H review-release --detach --log <журнал ревью>/,
+    'команда ревью для ведущего',
+  );
+  assert.equal(data.outcome, 'no-progress', 'исход без решения ведущего');
+  assert.equal(
+    lines.filter((l) => /драйвер запустил review-release/.test(l)).length,
+    1,
+    'одна строка запуска: ' + lines.join('\n'),
+  );
+  env.store.close();
+});
+
+for (const [name, policy] of [
+  [
+    'политика из двух репозиториев',
+    () =>
+      policyOf((p: Record<string, unknown>) => {
+        const repos = p.repositories as Record<string, unknown>[];
+        repos.push({ ...structuredClone(repos[0]), id: 'web', path: 'web' });
+      }),
+  ],
+  [
+    'ревью выпуска — совет (release.review: advisory)',
+    () => policyOf((p: Record<string, unknown>) => (p.release = { review: 'advisory' })),
+  ],
+] as const)
+  test(`alpha.82: ${name} — прежнее поведение: драйвер ревью не запускает, будит ведущего`, async () => {
+    const env = releaseReadyOf('approved', policy());
+    const lines: string[] = [];
+    const { dir, promise } = driveOf(env, {}, { idleSessions: 1, onLog: (l) => lines.push(l) });
+    await promise;
+    assert.deepEqual(launches(env.dir), [], 'драйвер ревью не запускал');
+    assert.ok(!lines.some((l) => /review-release --detach \(pid/.test(l)), lines.join('\n'));
+    const rec = await sessionRecord(dir, 1);
+    assert.equal(rec.env.HARNESS_LEAD_DRIVE_EVENT, 'release-ready', 'событие сессии');
+    assert.match(
+      rec.stdin,
+      /\$H review-release --detach --log <журнал ревью>/,
+      'ведущий запускает ревью сам',
+    );
+    assert.doesNotMatch(rec.stdin, /Ревью выпуска: раунд/, 'раунда нет');
+    env.store.close();
+  });

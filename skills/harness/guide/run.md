@@ -72,7 +72,8 @@ without the graph job, so a failed work gets no automatic retry and the
 queue waits for your next session (under `HARNESS_LEAD_DRIVE=1` in agent
 mode harness refuses it with `INVALID_INPUT`); a plain run works until idle,
 retries failures within budget by itself, and its end wakes you; start `review-release` only detached too
-(`$H review-release --detach --log <file> …`): the driver stops your
+(`$H review-release --detach --log <file> …`; with one repository the driver
+starts the release review itself and wakes you with the round, `guide release`): the driver stops your
 session's whole process group, `nohup` and `&` included, and it waits for
 the detached review by its marker. Then end your turn with a
 short summary. Do not call `$H wait` and do not loop: the driver wakes you

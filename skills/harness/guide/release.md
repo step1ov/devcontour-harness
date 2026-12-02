@@ -111,7 +111,13 @@ The lead session rules (`lead begin`, roles of your commands, notes) are in
   session, the driver waits for it and wakes you with its result in the
   state and the log; a review that already finished «not approved» returns
   `exitCode: 3` with the log tail, and a second one beside a running review
-  is refused). The release base is recorded at the
+  is refused). With one repository and a required release review the driver
+  starts the round itself when all code is accepted and the target has no
+  round yet (or moved since the last one), and wakes you with its result:
+  approved — `release done`; findings — one fixes work. You start
+  `review-release` only when the driver says it did not (several
+  repositories, an advisory review) or its review ended without a round
+  (gates refused, docs step missing) — the session shows its log tail. The release base is recorded at the
   first graph registration of the release or at `lead outline` (see
   `status` → `releaseReview.base`); pass `--base` only to override it. An independent
   reviewer checks the accepted target against the brief, acceptance criteria,
