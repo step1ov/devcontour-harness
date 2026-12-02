@@ -1136,8 +1136,21 @@ test('Хуки хоста: сведения в запросах writer и review
   const writer = readFileSync(ctx.scenarioPath + '.writer.0.prompt', 'utf8');
   assert.match(writer, /HOST-WRITER-NOTE/);
   assert.doesNotMatch(writer, /HOST-REVIEWER-NOTE/);
+  // P16a-5: writer знает базу выпуска (без записи — база ранней попытки выпуска)
+  // и правило о данных, которые ввёл сам выпуск.
+  assert.ok(
+    writer.includes(`Release base: ${a.baseSha} (this repository before the first work`),
+    'база выпуска в запросе writer',
+  );
+  assert.match(writer, /Data this release introduced is not production data/, 'правило writer');
   // Ревью плана в фикстуре записано без вызова: ревью кандидата — первый вызов reviewer.
-  assert.match(readFileSync(ctx.scenarioPath + '.reviewer.0.prompt', 'utf8'), /HOST-REVIEWER-NOTE/);
+  const reviewerPrompt = readFileSync(ctx.scenarioPath + '.reviewer.0.prompt', 'utf8');
+  assert.match(reviewerPrompt, /HOST-REVIEWER-NOTE/);
+  assert.doesNotMatch(
+    reviewerPrompt,
+    /Release base: /,
+    'reviewer заметку базы выпуска не получает',
+  );
   assert.deepEqual(seen, [{ sha: a.candidateSha, summary: 'Добавлена greet' }]);
 
   const failing = setup({

@@ -41,6 +41,7 @@ import {
 } from '../src/contracts/index.ts';
 import type { Engine } from '../src/engine/engine.ts';
 import { cliAdapter } from '../src/agents/cli-adapter.ts';
+import { releaseBaseSha } from '../src/engine/runner.ts';
 import { releaseDone } from '../src/control/lead.ts';
 import {
   FAILURE_PATHS_RELEASE_TEXT,
@@ -480,6 +481,11 @@ test('база выпуска: записана при регистрации и
   const legacy = f.engine.read((v) => releaseReviewState(v, f.policy));
   assert.equal(legacy.base, f.base);
   assert.equal(legacy.baseSource, 'attempt');
+  assert.equal(
+    f.engine.read((v) => releaseBaseSha(v, 'app')),
+    f.base,
+    'releaseBaseSha без записи — база ранней попытки',
+  );
   // Записанная база главнее и не переписывается в том же выпуске.
   const other = f.commit({ 'x.txt': 'x\n' }, 'other');
   assert.deepEqual(f.engine.recordReleaseBases({ app: f.head }, 'register'), ['app']);
@@ -487,12 +493,23 @@ test('база выпуска: записана при регистрации и
   const recorded = f.engine.read((v) => releaseReviewState(v, f.policy));
   assert.equal(recorded.base, f.head);
   assert.equal(recorded.baseSource, 'register');
+  // P16a-5: база выпуска в запросе writer — та же, что у приёмки выпуска.
+  assert.equal(
+    f.engine.read((v) => releaseBaseSha(v, 'app')),
+    f.head,
+    'releaseBaseSha — записанная база',
+  );
   // Новый выпуск (после release done) записывает новую базу.
   f.clock.now += 1000;
   releaseDone(f.engine, { summary: 'готово', heads: f.heads(), fullGates: { app: undefined } });
   f.clock.now += 1000;
   assert.deepEqual(f.engine.recordReleaseBases({ app: other }, 'outline'), ['app']);
   assert.equal(f.engine.read((v) => releaseReviewState(v, f.policy)).baseSource, 'outline');
+  assert.equal(
+    f.engine.read((v) => releaseBaseSha(v, 'app')),
+    other,
+    'releaseBaseSha нового выпуска — новая запись',
+  );
 });
 
 test('ревью выпуска — только от базы выпуска и по нынешнему договору; цель не определена — отказ; выпуск без изменений проверяется', async () => {

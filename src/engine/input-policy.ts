@@ -193,6 +193,17 @@ const INPUT_LIMITS_TEXT = `Limits: question up to ${INPUT_LIMITS.question} chara
 const IMPACT_TEXT =
   'Classify the question with `impact`: "technical" only when no option changes what the users of the product see or get — behaviour, texts, data, timing, access or cost stay the same and the choice is internal (a library, code structure, internal naming, a test approach); otherwise "user-visible". When unsure, use "user-visible": such a question goes to a person, a technical one may be decided by the lead. A data migration that deletes, truncates or irreversibly rewrites existing user data, or has no rollback, is always "user-visible", even with `affects` migration. For each option give `forUser`: one short sentence in plain words, without technical terms and in the language of the work order, saying what changes for the user if this option is chosen (for a technical question say that nothing changes for the user), or null if you cannot tell.';
 
+/**
+ * Данные, которые ввёл сам выпуск (P16a-5): таблица, столбец или данные, которых
+ * нет на базе выпуска, созданы ещё не выпущенной работой этого выпуска — в
+ * production строк нет. Их изменение — техническое (`internal`, не
+ * `migration`): writer решает сам и правит свою невыпущенную миграцию, а не
+ * добавляет новую поверх. Миграция данных, которые были на базе выпуска, —
+ * по прежним правилам (разрушающая — `user-visible`).
+ */
+export const RELEASE_OWN_DATA_TEXT =
+  'Data this release introduced is not production data. A table, column or stored data that does not exist at the release base (the "Release base" note names that commit; check with `git show <release base>:<schema or migration path>` or `git log --oneline <release base>..HEAD -- <path>`; when no release base is named, only what was added since the base commit counts) was created by this unreleased release and has no rows in production. A schema or data change of it (a new column, a default, a backfill, what to do with its existing rows) is not a data migration fork: it is technical, name it `internal` in `affects` (not `migration`), rate it by its effect on the code, decide it yourself and record it in `assumptions`; do not ask about it. Prefer editing the unreleased migration of this release that created it over adding a new migration on top of it. A migration of data that already existed at the release base stays a critical `migration` fork, and a destructive one stays "user-visible".';
+
 /** Раздел запроса writer: порог, шкала, критические области и пути, как задать вопрос. */
 export function inputPolicyText(policy: InputPolicy) {
   const areas = criticalAreas.join('|');
@@ -208,12 +219,14 @@ export function inputPolicyText(policy: InputPolicy) {
       scale,
       critical +
         ' Critical decisions are sent to the lead as follow-up requests; they never change an approved contract, acceptance or product decision — choose the option that keeps them intact.',
+      RELEASE_OWN_DATA_TEXT,
       INPUT_LIMITS_TEXT,
     ].join(' ');
   return [
     `Decision policy: input threshold ${policy.threshold} (pinned for this attempt).`,
     scale,
     critical,
+    RELEASE_OWN_DATA_TEXT,
     `If a fork has severity below ${policy.threshold}, decide it yourself, continue, and record it in \`assumptions\` (question, chosen, rationale, severity, affects).`,
     `If a fork has severity ${policy.threshold} or higher, do not guess: stop, leave your partial edits in the worktree uncommitted, and return completed=false with \`inputRequest\` (question, up to 6 options each with its consequence and forUser, recommended option id or null, severity, rationale, affects, impact). Asking below the threshold is a protocol violation and the attempt counts as unfinished.`,
     IMPACT_TEXT,
