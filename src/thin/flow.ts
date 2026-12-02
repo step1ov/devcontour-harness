@@ -71,7 +71,15 @@ import {
   recordOrder,
   sessionHome,
 } from './session.ts';
-import { configChangedGates, configGateStage } from './config-gates.ts';
+import {
+  applicableCheap,
+  cheapGate,
+  configChangedGates,
+  configGateStage,
+  releaseFixGates,
+  releaseFixHandover,
+  releaseFixStage,
+} from './config-gates.ts';
 import { chooseTree, threadTree, withTreeLock, workTree, type ThinTree } from './thread.ts';
 import {
   commitWork,
@@ -178,6 +186,22 @@ async function writer(
     ...(merged ? { merged } : {}),
     ...(setupError ? { setupError } : {}),
   };
+  // Правило solo; работа-исправление выпуска (alpha.82) узнаёт дешёвые
+  // gates, которые её сдача исполнит сверх поручения.
+  const soloText = () => {
+    const shown = (g: Gates[number]) => ({
+      id: g.id,
+      command: g.command.map((a) => execution.redact(a)),
+    });
+    const others = repo.gates.filter((g) => !gates.some((x) => x.id === g.id));
+    const fix = kit.engine.read((v) => releaseFixHandover(v));
+    return soloWriterText(
+      t.thread,
+      others.filter((g) => !fix || !cheapGate(g)).map(shown),
+      sensitiveLabelOf(kit.policy.review.passes, work.order.labels),
+      fix ? others.filter(cheapGate).map(shown) : undefined,
+    );
+  };
   const full = prompt({
     work,
     attempt,
@@ -197,15 +221,7 @@ async function writer(
       ...(repo.generators?.length ? [generatorNote(repo.generators)!] : []),
       ...((names) => (names.length ? [attemptSecretsNote(names)] : []))(kit.secretNames(attempt)),
       ...kit.proposalNotes(work),
-      soloFlowOn(kit.policy)
-        ? soloWriterText(
-            t.thread,
-            repo.gates
-              .filter((g) => !gates.some((x) => x.id === g.id))
-              .map((g) => ({ id: g.id, command: g.command.map((a) => execution.redact(a)) })),
-            sensitiveLabelOf(kit.policy.review.passes, work.order.labels),
-          )
-        : THIN_WRITER_TEXT,
+      soloFlowOn(kit.policy) ? soloText() : THIN_WRITER_TEXT,
       ...(regression.length ? [regressionGatesText(regression)] : []),
       ...(merged ? [mergeText(merged)] : []),
       ...(setupError ? [setupText(setupError)] : []),
@@ -525,32 +541,70 @@ async function verify(
       );
       // Поток solo (alpha.80): gates вне поручения, чью конфигурацию задевает
       // правка работы, — после своих, в порядке профиля; провал — обычный
-      // провал gate с хвостом исполнителю.
+      // провал gate с хвостом исполнителю. Сдача исправления выпуска
+      // (alpha.82) — ещё и все применимые дешёвые gates репозитория, которые
+      // сдача не исполнила; gate из обоих списков исполняется один раз.
       if (soloFlowOn(kit.policy)) {
+        const ran = applicable.map((g) => g.id);
         // Исключаются исполненные gates (`applicable`), а не все gates
         // поручения: свой gate, пропущенный как неприменимый, чью
         // конфигурацию правка задела, исполняется (ревью alpha.80 L6).
         const extra = await configChangedGates(
           repo.gates,
-          applicable.map((g) => g.id),
+          ran,
           (await git(cwd, 'diff', '--no-renames', '--name-only', from, candidate))
             .split('\n')
             .filter(Boolean),
           { cwd, from, to: candidate },
         );
-        if (extra.length) {
-          const dir = join(artifacts, 'integration');
-          await mkdir(dir, { recursive: true });
+        const config = new Set(extra.map((g) => g.gate));
+        // Дешёвые gates вне поручения: о своих применимость уже решена.
+        const cheap = await applicableCheap(
+          repo,
+          kit.engine.read((v) => releaseFixHandover(v))
+            ? repo.gates.filter(
+                (g) => cheapGate(g) && !gates.some((x) => x.id === g.id) && !config.has(g.id),
+              )
+            : [],
+          cwd,
+          [
+            { from, to: candidate },
+            { from, to: sha },
+          ],
+        );
+        const fix = releaseFixGates(repo.gates, [...ran, ...config], cheap.run);
+        const dir = join(artifacts, 'integration');
+        const listed = fix.length > 0 || cheap.skipped.length > 0;
+        if (extra.length || listed) await mkdir(dir, { recursive: true });
+        if (extra.length)
           await writeFile(
             join(dir, 'config-gates.json'),
             JSON.stringify({ reason: 'gate config changed', gates: extra }, null, 2),
           );
-          for (const g of extra) {
-            const gate = repo.gates.find((x) => x.id === g.gate)!;
-            // Срок фазы — на каждый gate, как у своих (ревью alpha.80 L4).
-            h.rearm();
-            await kit.timed(at, configGateStage(gate.id), () => run(gate));
-          }
+        if (listed)
+          await writeFile(
+            join(dir, 'release-fix-gates.json'),
+            JSON.stringify(
+              {
+                reason: 'release fix: cheap gates of the repository',
+                gates: fix,
+                ...(cheap.skipped.length ? { notApplicable: cheap.skipped } : {}),
+              },
+              null,
+              2,
+            ),
+          );
+        // Оба списка — в одном порядке профиля.
+        const chosen = new Set([...config, ...fix.map((g) => g.gate)]);
+        const order = orderedScope(
+          repo.gates,
+          repo.gates.filter((g) => chosen.has(g.id)).map((g) => g.id),
+        );
+        for (const gate of order) {
+          // Срок фазы — на каждый gate, как у своих (ревью alpha.80 L4).
+          h.rearm();
+          const stage = config.has(gate.id) ? configGateStage(gate.id) : releaseFixStage(gate.id);
+          await kit.timed(at, stage, () => run(gate));
         }
       }
       await kit.consumers(at, cwd, sha, artifacts, signal);
