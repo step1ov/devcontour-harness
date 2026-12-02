@@ -33,6 +33,11 @@ export const reviewPassesPolicySchema = z.union([
     release: reviewPassModeSchema.optional(),
     sensitive: reviewPassModeSchema.optional(),
     sensitiveLabels: z.array(workLabelSchema).max(20).optional(),
+    /**
+     * Независимых первых проходов в первом раунде ревью выпуска (alpha.82):
+     * умолчание 2, `1` — прежний один.
+     */
+    releaseFirstPasses: z.union([z.literal(1), z.literal(2)]).optional(),
   }),
 ]);
 export type ReviewPassesPolicy = z.infer<typeof reviewPassesPolicySchema>;
@@ -77,6 +82,10 @@ export function reviewPassModeOf(
     ? { mode: object.code, source: 'policy' }
     : { mode: 'on-reject', source: 'default' };
 }
+
+/** Независимых первых проходов первого раунда ревью выпуска (alpha.82): умолчание 2. */
+export const releaseFirstPassesOf = (passes: ReviewPassesPolicy | undefined): 1 | 2 =>
+  (typeof passes === 'object' ? passes.releaseFirstPasses : undefined) ?? 2;
 
 /** Нужен ли второй проход по итогу первого. */
 export function needsSecondPass(

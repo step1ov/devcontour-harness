@@ -91,6 +91,34 @@ export const codeReviewRecordSchema = z.strictObject({
   gates: codeReviewGatesSchema.optional(),
   /** Второй проход (0.1.0-alpha.70; приёмка выпуска — умолчание `always`). */
   passes: reviewPassesRecordSchema.optional(),
+  /**
+   * Независимые первые проходы первого раунда ревью выпуска (alpha.82,
+   * P16a-3): два свежих вызова reviewer на том же запросе, их находки
+   * объединены, одобрение — только если одобрили оба. `used` — сколько
+   * ответов вошло в итог (второй не дал валидного ответа — 1, `reason`).
+   */
+  independent: z
+    .strictObject({
+      count: z.number().int().min(2).max(2),
+      used: z.number().int().min(1).max(2),
+      approved: z.array(z.boolean()).max(2),
+      blocking: z.array(z.number().int().nonnegative()).max(2),
+      /** Находок второго ответа, которых не было в первом. */
+      added: z.number().int().nonnegative(),
+      reason: z.string().max(1000).optional(),
+    })
+    .optional(),
+  /**
+   * Раунд 2+ ревью выпуска (alpha.82, P16a-1): изменения с head прошлого
+   * раунда (исправления его находок) — отдельным разделом запроса.
+   */
+  delta: z
+    .strictObject({
+      from: gitShaSchema,
+      files: z.number().int().nonnegative(),
+      digest: digestSchema,
+    })
+    .optional(),
   findings: z.array(reviewFindingSchema),
   artifact: z.string().max(1000),
 });

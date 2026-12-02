@@ -67,7 +67,7 @@ import { checkDocsWorks, releaseDocsLine, releaseDocsState } from '../src/contro
 import { engineOf, graphOf, policyOf, ready } from './engine-fixture.ts';
 import { bin } from './runner-fixture.ts';
 import { junit } from './git-fixture.ts';
-import { finding, recordedPrompt, verdict } from './review-fixture.ts';
+import { finding, fixtureCalls, recordedPrompt, verdict } from './review-fixture.ts';
 
 const CADDY = 'example.com {\n  reverse_proxy /api/* api:3000\n}\n';
 
@@ -1234,4 +1234,107 @@ test('ревью final M3: отказ review-release по виду провал�
   );
   assert.match(cancelled.message, /прерван .* это не провал кода: повторите review-release/);
   assert.equal(cancelled.runs, undefined, 'прерванный прогон не записан');
+});
+
+// alpha.82 (P16a-3): первый раунд ревью выпуска — два независимых первых
+// прохода: находки объединены, одобрение — только у обоих; следующие раунды —
+// один проход.
+test('alpha.82: первый раунд ревью выпуска — два независимых первых прохода, находка любого держит; раунд 2 — один', async () => {
+  const f = fixture((p) => (p.review.passes = { release: 'off' }));
+  ready(f.engine, graphOf({ w: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({
+    reviewer: [verdict(true), verdict(false, { findings: [finding('prod.env без MEDIA_URL')] })],
+  });
+  const r1 = await f.review();
+  assert.equal(fixtureCalls(f.scenarioPath, 'codex', 'reviewer'), 2, 'два первых прохода');
+  assert.equal(r1.approved, false, 'отказ одного прохода держит раунд');
+  assert.deepEqual(
+    r1.findings.map((x) => x.message),
+    ['prod.env без MEDIA_URL'],
+    'находка второго прохода в итоге',
+  );
+  assert.equal(r1.independent?.count, 2, 'запись независимых проходов');
+  assert.equal(r1.independent?.used, 2, 'оба ответа вошли в итог');
+  assert.deepEqual([...(r1.independent?.approved ?? [])].sort(), [false, true], 'вердикты обоих');
+  assert.equal(codeReviewRecordSchema.safeParse(r1).success, true, 'запись по схеме');
+  assert.equal(r1.delta, undefined, 'у первого раунда нет раздела изменений');
+
+  const blocking = r1.findings[0]!;
+  const fixed = f.commit({ 'deploy/prod.env': 'MEDIA_URL=https://example.com/media\n' }, 'fix');
+  f.git('update-ref', f.targetRef, fixed);
+  f.scenario({
+    reviewer: {
+      ...verdict(true, {
+        previous: [{ id: blocking.id, status: 'closed', basis: 'MEDIA_URL в prod.env' }],
+      }),
+      recordPrompt: true,
+    },
+  });
+  const r2 = await f.review();
+  assert.equal(fixtureCalls(f.scenarioPath, 'codex', 'reviewer'), 3, 'раунд 2 — один проход');
+  assert.equal(r2.round, 2, 'второй раунд');
+  assert.equal(r2.approved, true, 'раунд 2 одобрен');
+  assert.equal(r2.independent, undefined, 'раунд 2 без независимых проходов');
+  // alpha.82 (P16a-1): изменения с прошлого раунда — своим разделом с проверкой «новое — везде».
+  assert.deepEqual(r2.delta && { from: r2.delta.from, files: r2.delta.files }, {
+    from: f.head,
+    files: 1,
+  });
+  const prompt = recordedPrompt(f.scenarioPath, 'reviewer', 2);
+  assert.match(prompt, /CHANGES SINCE THE PREVIOUS RELEASE REVIEW ROUND \(round 1 reviewed/);
+  assert.match(prompt, /New-setting check: .*\.env\.example/);
+  assert.match(prompt, /Files changed since the previous round: \["deploy\/prod\.env"\]/);
+  assert.match(prompt, /\+MEDIA_URL=https:\/\/example\.com\/media/);
+  assert.match(prompt, /closed only when the defect it describes is gone everywhere it applies/);
+});
+
+test('alpha.82: releaseFirstPasses: 1 — прежний один проход; второй ответ вне схемы — итог по первому с причиной', async () => {
+  const f = fixture((p) => (p.review.passes = { release: 'off', releaseFirstPasses: 1 }));
+  ready(f.engine, graphOf({ w: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({ reviewer: verdict(true) });
+  const r = await f.review();
+  assert.equal(fixtureCalls(f.scenarioPath, 'codex', 'reviewer'), 1, 'один первый проход');
+  assert.equal(r.independent, undefined, 'без записи независимых проходов');
+
+  const g = fixture((p) => (p.review.passes = { release: 'off' }));
+  ready(g.engine, graphOf({ w: [] }));
+  accept(g.engine, g.base, g.head);
+  g.scenario({ reviewer: [verdict(true), { result: { approved: 'да' } }] });
+  const r2 = await g.review();
+  assert.equal(fixtureCalls(g.scenarioPath, 'codex', 'reviewer'), 2, 'оба вызова сделаны');
+  assert.equal(r2.approved, true, 'итог по валидному ответу');
+  assert.equal(r2.independent?.used, 1, 'вошёл один ответ');
+  assert.match(r2.independent?.reason ?? '', /вне схемы/, 'причина записана');
+});
+
+test('alpha.82: два первых прохода и второй проход always — опровержение видит объединённые находки', async () => {
+  const f = fixture();
+  ready(f.engine, graphOf({ w: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({
+    reviewer: [
+      verdict(false, { findings: [finding('Медиа не через Caddy')] }),
+      verdict(false, { findings: [finding('prod.env без MEDIA_URL')] }),
+    ],
+    refuter: {
+      recordPrompt: true,
+      result: { summary: 'обе верны', verdicts: [], missed: [] },
+    },
+  });
+  const r = await f.review();
+  assert.equal(r.approved, false, 'обе находки подтверждены');
+  assert.deepEqual(
+    r.findings.map((x) => x.message).sort(),
+    ['prod.env без MEDIA_URL', 'Медиа не через Caddy'],
+    'объединение находок',
+  );
+  assert.equal(r.passes?.first, 2, 'второй проход получил обе блокирующие');
+  assert.equal(r.independent?.added, 1, 'одна находка — только у второго ответа');
+  const refute = recordedPrompt(f.scenarioPath, 'refuter', 0);
+  assert.ok(
+    refute.includes('Медиа не через Caddy') && refute.includes('prod.env без MEDIA_URL'),
+    'обе находки в запросе опровержения',
+  );
 });
