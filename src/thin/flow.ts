@@ -572,7 +572,7 @@ async function verify(
             { from, to: sha },
           ],
         );
-        const fix = releaseFixGates(repo.gates, [...ran, ...config], cheap.run);
+        const fix = releaseFixGates(repo.gates, [...ran, ...config], cheap.run, cheap.skipped);
         const dir = join(artifacts, 'integration');
         const listed = fix.length > 0 || cheap.skipped.length > 0;
         if (extra.length || listed) await mkdir(dir, { recursive: true });

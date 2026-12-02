@@ -501,12 +501,14 @@ export async function reviewBranch(
         firstPass(cwd, dir, 'code-review'),
         firstPass(cwd + '-second', join(dir, 'second'), 'code-review-second'),
       ]);
-      // Отмена и исчерпанный бюджет — отказ всего вызова, как у одного прохода.
+      // Отмена — отказ всего вызова, как у одного прохода. Исчерпанный бюджет
+      // одного из двух (ревью a82 L1) — итог по другому с причиной; обоих —
+      // отказ BUDGET_EXHAUSTED.
       for (const s of settled)
         if (
           s.status === 'rejected' &&
           s.reason instanceof HarnessError &&
-          (s.reason.code === 'CANCELLED' || s.reason.code === 'BUDGET_EXHAUSTED')
+          s.reason.code === 'CANCELLED'
         )
           throw s.reason;
       const [a, b] = settled;
@@ -538,15 +540,34 @@ export async function reviewBranch(
                 : undefined;
       if (valid.length === 2) {
         const [x, y] = valid as [ReviewResult, ReviewResult];
-        const seen = new Set(x.findings.map((f) => findingId(subject, f)));
-        const extra = y.findings.filter((f) => !seen.has(findingId(subject, f)));
+        // Одинаковая находка (тот же класс и текст) — один раз, с более
+        // строгой оценкой (ревью a82 M2): блокирующая второго прохода не
+        // теряется за заметкой первого.
+        const merged = x.findings.map((f) => ({ ...f }));
+        const at = new Map(merged.map((f, i) => [findingId(subject, f), i]));
+        const extra: typeof y.findings = [];
+        for (const f of y.findings) {
+          const i = at.get(findingId(subject, f));
+          if (i === undefined) extra.push(f);
+          else if (f.severity === 'blocking' && merged[i]!.severity !== 'blocking')
+            merged[i] = { ...f };
+        }
+        // Сверх предела — сначала блокирующие: обрезка не снимает находку, держащую раунд.
+        const all = [...merged, ...extra];
+        const kept =
+          all.length > REVIEW_ITEMS_LIMIT
+            ? [
+                ...all.filter((f) => f.severity === 'blocking'),
+                ...all.filter((f) => f.severity !== 'blocking'),
+              ].slice(0, REVIEW_ITEMS_LIMIT)
+            : all;
         response = {
           ...response,
           output: {
             ...x,
             approved: x.approved && y.approved,
             summary: (x.summary + ' / второй независимый проход: ' + y.summary).slice(0, 12000),
-            findings: [...x.findings, ...extra].slice(0, REVIEW_ITEMS_LIMIT),
+            findings: kept,
           },
         };
         independent = {

@@ -20,7 +20,11 @@ import { WORKSPACE_OWNER, type ExecutionView, type GatePolicy } from '../contrac
 import { git } from '../environment/process.ts';
 import { gateConfigPaths } from '../planning/check.ts';
 import { changedPaths, explicitCondition, gateDecisions } from '../verification/applicability.ts';
-import { gatePrerequisites, orderedScope } from '../verification/gate-scope.ts';
+import {
+  explicitPrerequisites,
+  gatePrerequisites,
+  orderedScope,
+} from '../verification/gate-scope.ts';
 import { workspaceGraphAt } from '../verification/workspace-graph.ts';
 
 /** Gate вне поручения, исполненный на сдаче, и почему. */
@@ -309,14 +313,22 @@ export function releaseFixGates(
   gates: readonly GatePolicy[],
   scope: readonly string[],
   cheap: readonly string[],
+  skipped: readonly string[] = [],
 ): ReleaseFixGate[] {
   const hit = cheap.filter((id) => !scope.includes(id));
   if (!hit.length) return [];
   const out = new Map<string, ReleaseFixGate>();
   for (const id of hit) {
-    for (const dep of gatePrerequisites([...gates], id))
+    // Явные предпосылки (`dependsOn`) — всегда; неявные (более ранние check
+    // профиля) — только дешёвые и не признанные неприменимыми (ревью a82 M1):
+    // ранний UI-gate или gate вне правки сдачу исправления не удлиняет.
+    const explicit = new Set(explicitPrerequisites([...gates], id));
+    for (const dep of gatePrerequisites([...gates], id)) {
+      const gate = gates.find((g) => g.id === dep)!;
+      if (!explicit.has(dep) && (!cheapGate(gate) || skipped.includes(dep))) continue;
       if (!scope.includes(dep) && !hit.includes(dep) && !out.has(dep))
         out.set(dep, { gate: dep, prerequisiteOf: id });
+    }
     out.set(id, { gate: id });
   }
   const ids = gates.filter((g) => out.has(g.id)).map((g) => g.id);

@@ -249,6 +249,7 @@ function stepTaken(ctx: Ctx, n: number) {
     const finish = (error?: Error) => {
       watcher.close();
       clearTimeout(timer);
+      clearInterval(fallback);
       if (error) reject(error);
       else resolve();
     };
@@ -259,6 +260,13 @@ function stepTaken(ctx: Ctx, n: number) {
       () => finish(new Error(`fixture: вызов ${n - 1} не взял шаг за 60 с`)),
       60_000,
     );
+    // Ошибка наблюдения — отказ теста, не необработанное событие (ревью a82 L5).
+    watcher.on('error', (error) => finish(error));
+    // Редкая перепроверка — страховка от склеенного или потерянного
+    // уведомления FSEvents: основное ожидание — событие.
+    const fallback = setInterval(() => {
+      if (taken()) finish();
+    }, 500);
     // Шаг мог быть взят между первой проверкой и подпиской.
     if (taken()) finish();
   });

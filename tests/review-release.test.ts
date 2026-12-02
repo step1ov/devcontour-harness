@@ -1355,3 +1355,20 @@ test('alpha.82: два первых прохода и второй проход 
     'обе находки в запросе опровержения',
   );
 });
+
+// Ревью a82 M2: та же находка у двух проходов с разной оценкой — блокирующая.
+test('ревью a82 M2: одинаковая находка заметкой у одного прохода и блокирующей у другого — в итоге блокирующая', async () => {
+  const f = fixture((p) => (p.review.passes = { release: 'off' }));
+  ready(f.engine, graphOf({ w: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({
+    reviewer: [
+      verdict(true, { findings: [finding('prod.env без MEDIA_URL', 'note')] }),
+      verdict(false, { findings: [finding('prod.env без MEDIA_URL')] }),
+    ],
+  });
+  const r = await f.review();
+  assert.equal(r.findings.length, 1, 'одна находка, не две');
+  assert.equal(r.findings[0]?.severity, 'blocking', 'оценка — более строгая');
+  assert.equal(r.approved, false, 'блокирующая держит раунд');
+});

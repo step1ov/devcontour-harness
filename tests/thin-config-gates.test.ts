@@ -322,3 +322,28 @@ test('alpha.82: applicableCheap — when.always и gate без when исполн
     'без кандидатов — пусто',
   );
 });
+
+// Ревью a82 M1: неявные предпосылки дешёвого gate — только дешёвые и
+// применимые; явный `dependsOn` — всегда.
+test('ревью a82 M1: releaseFixGates — ранний ui-gate и неприменимый check не тянутся неявно; явный dependsOn — да', () => {
+  const ui = { type: 'browser' } as GatePolicy['ui'];
+  const gates = [
+    gate('docs-check', ['npm', 'run', 'docs'], { when: { paths: ['docs/**'] } }),
+    gate('browser', ['npx', 'playwright', 'test'], { ui }),
+    gate('env-check', ['pnpm', 'run', 'env:check'], { when: { always: true } }),
+  ];
+  assert.deepEqual(
+    releaseFixGates(gates, [], ['env-check'], ['docs-check']).map((g) => g.gate),
+    ['env-check'],
+    'ни ui-gate, ни неприменимый check не исполняются предпосылкой',
+  );
+  const explicit = [
+    gates[1]!,
+    gate('env-check', ['pnpm', 'run', 'env:check'], { dependsOn: ['browser'] }),
+  ];
+  assert.deepEqual(
+    releaseFixGates(explicit, [], ['env-check']).map((g) => g.gate),
+    ['browser', 'env-check'],
+    'явная предпосылка исполняется',
+  );
+});

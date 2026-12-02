@@ -808,7 +808,7 @@ test('solo (alpha.82): сдача исправления выпуска испо
     assert.deepEqual(ranGate(x, 'browser-ui'), [], 'ui gate вне поручения не исполняется');
   }
   // Писатель знал о дешёвых проверках; хвост — в продолжении той же сессии.
-  assert.match(ctx.prompt(0), /fixes the release review findings/, 'текст исполнителю');
+  assert.match(ctx.prompt(0), /counts as a release fix/, 'текст исполнителю');
   assert.match(ctx.prompt(0), /env-check: \S+ scripts\/env-check\.js/, 'команда env-check названа');
   assert.equal(second!.writerSession?.id, first!.writerSession?.id, 'та же сессия');
   assert.match(ctx.prompt(1), /NEW_SETTING missing in env\/example/, 'хвост провала исполнителю');
@@ -850,7 +850,7 @@ test('solo (alpha.82): работа до раунда ревью выпуска 
     false,
     JSON.stringify(stages(first!)),
   );
-  assert.doesNotMatch(ctx.prompt(0), /fixes the release review findings/, 'без текста исправления');
+  assert.doesNotMatch(ctx.prompt(0), /counts as a release fix/, 'без текста исправления');
   assert.match(ctx.prompt(0), /heavy suites[^]*env-check:/, 'env-check — среди прочих gates');
 });
 

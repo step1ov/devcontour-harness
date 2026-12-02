@@ -933,6 +933,11 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   const releaseReviews = new Set<string>();
   /** Цели, ревью которых запускал драйвер: его раунд в сводке ведущему. */
   const releaseReviewTargets = new Set<string>();
+  /**
+   * Запуск драйвера не удался (ревью a82 L2): ведущий получает его журнал и
+   * ошибку, а не хвост прежнего ревью.
+   */
+  let failedReviewLaunch: { path: string; tail: string } | undefined;
   /** Запустить ревью выпуска без сессии ведущего; true — запущено (или уже закончилось). */
   const startReleaseReview = async (): Promise<boolean> => {
     const key = readState(input.stateDir, (view) => driverReleaseReviewKey(view, input.policy));
@@ -954,11 +959,27 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
         invocation: previousRun?.invocation ?? input.harness,
       });
       releaseReviewTargets.add(target!);
+      failedReviewLaunch = undefined;
       log(
         `весь код выпуска принят: драйвер запустил review-release --detach (pid ${started.pid}, журнал ${started.log}${started.exitCode !== undefined ? `, уже закончилось с кодом ${started.exitCode}` : ''}) — сессии ведущего не нужно`,
       );
       return true;
     } catch (error) {
+      // Ведущий успел запустить своё ревью (ревью a82 L3): ждём его, не будим.
+      if (activeReleaseReview(input.stateDir)) {
+        log('ревью выпуска уже идёт (запустил не драйвер) — жду его конца');
+        return true;
+      }
+      const message = ((error as Error)?.message ?? String(error)).slice(0, 2000);
+      failedReviewLaunch = {
+        path: logFile,
+        tail: [
+          `драйвер не запустил review-release: ${message}`,
+          existsSync(logFile) ? logTail(logFile, 20) : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      };
       log(
         `ревью выпуска: review-release не запустился — будим ведущего: ${(error as Error)?.message ?? String(error)}`.slice(
           0,
@@ -1461,7 +1482,9 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
           ...input,
           wrapper,
           ...(w.kind === 'stopped' ? runLogOf(input.stateDir) : {}),
-          ...(w.kind === 'release-ready' ? runLogOf(input.stateDir, 'review-release') : {}),
+          ...(w.kind === 'release-ready'
+            ? reviewLogFor(runLogOf(input.stateDir, 'review-release').reviewLog, failedReviewLaunch)
+            : {}),
           ...(w.kind === 'release-ready' ? releaseRoundInput() : {}),
           session,
           maxSessions,
@@ -1471,6 +1494,8 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
           ...(goalsNew ? { goalsChanged: true } : {}),
         }) +
         '\n';
+      // Ошибка запуска ревью драйвером — один раз, в этой сессии.
+      if (w.kind === 'release-ready') failedReviewLaunch = undefined;
       const promptFile = join(promptDir, `session-${session}.prompt.md`);
       writeFileSync(promptFile, prompt, { mode: 0o600 });
       const argv = input.agent.map((a) =>
@@ -1670,6 +1695,20 @@ export function writeHarnessWrapper(dir: string, invocation: string[]): string {
   });
   chmodSync(file, 0o700);
   return file;
+}
+
+/**
+ * Журнал ревью для сводки release-ready (ревью a82 L2): неудавшийся запуск
+ * драйвером — строкой перед хвостом прежнего ревью, если оно есть, иначе
+ * своим журналом.
+ */
+function reviewLogFor(
+  previous: { path: string; tail: string } | undefined,
+  failed: { path: string; tail: string } | undefined,
+): { reviewLog?: { path: string; tail: string } } {
+  if (!failed) return previous ? { reviewLog: previous } : {};
+  if (!previous) return { reviewLog: failed };
+  return { reviewLog: { path: previous.path, tail: failed.tail + '\n' + previous.tail } };
 }
 
 /**
