@@ -28,6 +28,7 @@ import {
   harnessModeOf,
 } from '../contracts/index.ts';
 import { requestsOf } from '../engine/input-requests.ts';
+import { releaseBaseSha } from '../engine/runner.ts';
 import { recordDocsWorks } from './lead.ts';
 import { checkGates, commitOf } from './gates-check.ts';
 import { fullGatesProblem, recordGatesRun } from './release-gates.ts';
@@ -88,16 +89,9 @@ const clip = (text: string, max: number) =>
  * ref до первой работы выпуска. Нет попыток — `undefined` (нужен `--base`).
  */
 export function releaseBaseOf(view: ExecutionView, repositoryId: string): string | undefined {
-  // Записанная база выпуска (alpha.69); база ранней попытки — для прежних состояний.
-  const recorded = view.local('release-base', WORKSPACE_OWNER, repositoryId);
-  const done = view.local('lead', WORKSPACE_OWNER, 'log')?.release?.doneAt;
-  if (recorded && !(done && recorded.at < done)) return recorded.sha;
-  // Без записи (выпуск, начатый до alpha.69): база самой ранней попытки
-  // после итога прежнего выпуска, а не нынешняя цель.
-  return view
-    .attempts()
-    .filter((a) => a.repositoryId === repositoryId && a.baseSha && (!done || a.startedAt > done))
-    .sort((a, b) => a.startedAt.localeCompare(b.startedAt) || a.id.localeCompare(b.id))[0]?.baseSha;
+  // Одно правило с заметкой writer о базе выпуска (alpha.82): записанная
+  // база выпуска, иначе база самой ранней попытки после прежнего итога.
+  return releaseBaseSha(view, repositoryId);
 }
 
 /** Путь закреплённого документа Relay по его ID (`documents/<id>.md`, как в снимке коннектора). */

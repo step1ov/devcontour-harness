@@ -8,7 +8,14 @@ import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { GatePolicy } from '../src/contracts/index.ts';
-import { configChangedGates, packageScript } from '../src/thin/config-gates.ts';
+import {
+  applicableCheap,
+  cheapGate,
+  configChangedGates,
+  packageScript,
+  releaseFixGates,
+  releaseFixHandover,
+} from '../src/thin/config-gates.ts';
 import { repo, write } from './git-fixture.ts';
 
 const gate = (id: string, command: string[], extra: Partial<GatePolicy> = {}) =>
@@ -215,4 +222,128 @@ test('ревью alpha.80 M2: предпосылки по порядку про�
     { gate: 'prepare-db', paths: [], prerequisiteOf: 'e2e' },
     { gate: 'e2e', paths: ['e2e/pw.config.ts'] },
   ]);
+});
+
+test('alpha.82: releaseFixGates — дешёвые вне исполненных, с предпосылками, в порядке профиля; ui и test — не дешёвые', () => {
+  const ui = { type: 'browser' } as GatePolicy['ui'];
+  const gates = [
+    gate('lint', ['npm', 'run', 'lint']),
+    gate('env-check', ['pnpm', 'run', 'env:check'], { when: { always: true } }),
+    gate('unit', ['npm', 'test']),
+    gate('browser', ['npx', 'playwright', 'test'], { ui }),
+    { id: 'suite', kind: 'test', command: ['npm', 'run', 'suite'] } as unknown as GatePolicy,
+  ];
+  assert.deepEqual(
+    gates.filter(cheapGate).map((g) => g.id),
+    ['lint', 'env-check', 'unit'],
+    'ui gate и test gate — не дешёвые',
+  );
+  // Исполнен свой `unit`; `env-check` — дешёвый вне исполненных, его
+  // предпосылка `lint` (более ранний check профиля) — тоже.
+  assert.deepEqual(
+    releaseFixGates(gates, ['unit'], ['env-check']),
+    [{ gate: 'lint', prerequisiteOf: 'env-check' }, { gate: 'env-check' }],
+    'предпосылка раньше, в порядке профиля',
+  );
+  // Gate из списка изменённой конфигурации (в scope) не повторяется.
+  assert.deepEqual(
+    releaseFixGates(gates, ['unit', 'lint', 'env-check'], ['lint', 'env-check']),
+    [],
+    'исполненные и выбранные по конфигурации gates — не дважды',
+  );
+  assert.deepEqual(
+    releaseFixGates(gates, ['unit'], ['env-check', 'lint']),
+    [{ gate: 'lint' }, { gate: 'env-check' }],
+    'дешёвый сам по себе — без пометки предпосылки',
+  );
+});
+
+test('alpha.82: releaseFixHandover — раунд ревью выпуска после прежнего release done', () => {
+  const view = (reviews: { kind: string; at: string }[], doneAt?: string) =>
+    ({
+      locals: (k: string) => (k === 'code-reviews' ? reviews.map((value) => ({ value })) : []),
+      local: (k: string) => (k === 'lead' && doneAt ? { release: { doneAt } } : undefined),
+    }) as unknown as Parameters<typeof releaseFixHandover>[0];
+  assert.equal(releaseFixHandover(view([])), false, 'раундов нет — не исправление');
+  assert.equal(
+    releaseFixHandover(view([{ kind: 'code', at: '2026-12-01T10:00:00.000Z' }])),
+    false,
+    'ревью ветки — не ревью выпуска',
+  );
+  assert.equal(
+    releaseFixHandover(view([{ kind: 'release', at: '2026-12-01T10:00:00.000Z' }])),
+    true,
+    'раунд выпуска без прежнего итога',
+  );
+  assert.equal(
+    releaseFixHandover(
+      view([{ kind: 'release', at: '2026-12-01T10:00:00.000Z' }], '2026-12-01T11:00:00.000Z'),
+    ),
+    false,
+    'раунд прежнего выпуска не считается',
+  );
+  assert.equal(
+    releaseFixHandover(
+      view(
+        [
+          { kind: 'release', at: '2026-12-01T10:00:00.000Z' },
+          { kind: 'release', at: '2026-12-01T12:00:00.000Z' },
+        ],
+        '2026-12-01T11:00:00.000Z',
+      ),
+    ),
+    true,
+    'раунд нынешнего выпуска',
+  );
+});
+
+test('alpha.82: applicableCheap — when.always и gate без when исполняются; when.paths — только если правка их задела; без записей', async () => {
+  const r = repo({ 'src/a.js': '1\n', 'docs/a.md': 'a\n' });
+  const base = r.head();
+  write(r.dir, { 'src/a.js': '2\n' });
+  r.git('commit', '-q', '-am', 'src');
+  const head = r.head();
+  const gates = [
+    gate('env-check', ['node', 'env.js'], { when: { always: true } }),
+    gate('lint', ['node', 'lint.js']),
+    gate('src-check', ['node', 'src.js'], { when: { paths: ['src/**'] } }),
+    // Последний: более ранний check — предпосылка исполняемого и исполнился бы.
+    gate('docs-check', ['node', 'docs.js'], { when: { paths: ['docs/**'] } }),
+  ];
+  const repoOf = { gates, protectedPaths: ['.github/'] };
+  assert.deepEqual(
+    await applicableCheap(repoOf, gates, r.dir, [{ from: base, to: head }]),
+    { run: ['env-check', 'lint', 'src-check'], skipped: ['docs-check'] },
+    'docs/ не задеты — docs-check пропущен',
+  );
+  assert.deepEqual(
+    await applicableCheap(repoOf, [], r.dir, [{ from: base, to: head }]),
+    { run: [], skipped: [] },
+    'без кандидатов — пусто',
+  );
+});
+
+// Ревью a82 M1: неявные предпосылки дешёвого gate — только дешёвые и
+// применимые; явный `dependsOn` — всегда.
+test('ревью a82 M1: releaseFixGates — ранний ui-gate и неприменимый check не тянутся неявно; явный dependsOn — да', () => {
+  const ui = { type: 'browser' } as GatePolicy['ui'];
+  const gates = [
+    gate('docs-check', ['npm', 'run', 'docs'], { when: { paths: ['docs/**'] } }),
+    gate('browser', ['npx', 'playwright', 'test'], { ui }),
+    gate('env-check', ['pnpm', 'run', 'env:check'], { when: { always: true } }),
+  ];
+  assert.deepEqual(
+    releaseFixGates(gates, [], ['env-check'], ['docs-check']).map((g) => g.gate),
+    ['env-check'],
+    'ни ui-gate, ни неприменимый check не исполняются предпосылкой',
+  );
+  const explicit = [
+    gates[1]!,
+    gate('env-check', ['pnpm', 'run', 'env:check'], { dependsOn: ['browser'] }),
+  ];
+  assert.deepEqual(
+    releaseFixGates(explicit, [], ['env-check']).map((g) => g.gate),
+    ['browser', 'env-check'],
+    'явная предпосылка исполняется',
+  );
 });

@@ -35,6 +35,8 @@ import {
   refutePromptText,
   refuteResultSchema,
   reviewPassModeOf,
+  releaseFirstPassesOf,
+  type ReviewResult,
 } from '../contracts/index.ts';
 import { refuteOutputSchema, reviewOutputSchema } from '../agents/schemas.ts';
 import { redactInspection } from '../agents/inspect.ts';
@@ -349,6 +351,11 @@ export async function reviewBranch(
       `Обзор ${repo.id}: открытых находок больше предела ${REVIEW_ITEMS_LIMIT}; нового вызова нет`,
     );
   const round = before + 1;
+  // Раунд 2+ ревью выпуска (alpha.82, P16a-1): изменения с head прошлого
+  // раунда — исправления его находок — отдельным разделом. В пилоте первая
+  // правка ввела новую настройку и не дописала её в пример окружения,
+  // генератор и документ установки: три раунда ушли на её следы.
+  const delta = release && last ? await releaseDelta(path, last.head, head) : undefined;
 
   const tools = profile ? policy.toolProfiles[profile] : undefined;
   let execution: ReturnType<typeof executionEnvironment>;
@@ -399,9 +406,12 @@ export async function reviewBranch(
         JSON.stringify({ passed: gates.passed, gates: gates.gates })
       : 'No controller gate results are recorded for head; gates were not run by the harness for this review.',
     open.length
-      ? 'Previous open findings. For each, report its state in `previous` (closed, open or withdrawn) with a concrete basis: ' +
+      ? 'Previous open findings. For each, report its state in `previous` (closed, open or withdrawn) with a concrete basis' +
+        (release ? RELEASE_PREVIOUS_TEXT : '') +
+        ': ' +
         JSON.stringify(open.map((f) => ({ id: f.id, severity: f.severity, message: f.message })))
       : '',
+    delta ? releaseDeltaText(delta, last!.round) : '',
     contract?.prompt ?? '',
     release ? FAILURE_PATHS_RELEASE_TEXT : '',
     release ? RELEASE_REVIEW_COMPLETENESS_TEXT : '',
@@ -417,23 +427,26 @@ export async function reviewBranch(
   await writeFile(join(dir, 'prompt.txt'), prompt);
 
   const signal = input.signal ?? AbortSignal.timeout(policy.runTimeoutMs + 5000);
-  let added = false;
+  /** Деревья первых проходов, созданные этим вызовом: убираются в `finally`. */
+  const trees_: string[] = [];
   let response: Awaited<ReturnType<typeof measuredInvoke>>;
   // Reviewer только читает: изменённое им дерево (файлы, HEAD) — отказ раунда,
   // проверяется до уборки дерева.
   let mutated: string | undefined;
   let passes: ReviewPassesRecord | undefined;
-  try {
-    await git(path, 'worktree', 'add', '--detach', cwd, head);
-    added = true;
-    response = await measuredInvoke(
+  let independent: CodeReviewRecord['independent'];
+  /** Первый проход в своём detached-дереве head; изменённое дерево — `mutated`. */
+  const firstPass = async (treeCwd: string, artifactDir: string, stage: string) => {
+    await git(path, 'worktree', 'add', '--detach', treeCwd, head);
+    trees_.push(treeCwd);
+    const out = await measuredInvoke(
       engine,
       adapter,
       {
         callId: randomUUID(),
         task: 'review-code',
         binding: choice.reviewer,
-        cwd,
+        cwd: treeCwd,
         prompt,
         outputSchema: reviewOutputSchema,
         session: { kind: 'fresh' },
@@ -442,18 +455,18 @@ export async function reviewBranch(
           writable: [],
           denied: hidden,
           ...(placement.root ? { checkouts: [placement.root] } : {}),
-          readable: [cwd, ...repos.map((r) => join(r, '.git'))],
+          readable: [treeCwd, ...repos.map((r) => join(r, '.git'))],
           network: { domains: policy.isolation.domains },
         },
         timeoutMs: policy.runTimeoutMs,
         env: Object.fromEntries(
           Object.entries(execution.env).filter((e): e is [string, string] => e[1] !== undefined),
         ),
-        artifactDir: dir,
+        artifactDir,
         secrets: [...(execution.redact.secrets ?? [])],
       },
       signal,
-      { repositoryId: repo.id, subjectId: subject, subjectKind: 'other', stage: 'code-review' },
+      { repositoryId: repo.id, subjectId: subject, subjectKind: 'other', stage },
     ).catch((error: unknown) => {
       if (signal.aborted) throw cancelled(signal);
       if (error instanceof TaskFailure && error.kind === 'budget')
@@ -461,15 +474,121 @@ export async function reviewBranch(
       throw error;
     });
     const dirty = await git(
-      cwd,
+      treeCwd,
       'status',
       '--porcelain',
       '--untracked-files=all',
       '--ignored',
     ).catch(() => '(git status не ответил)');
-    const now = await git(cwd, 'rev-parse', 'HEAD').catch(() => '');
-    if (dirty || now !== head)
-      mutated = `reviewer изменил рабочее дерево обзора${now !== head ? ' (HEAD сдвинут)' : ''}`;
+    const now = await git(treeCwd, 'rev-parse', 'HEAD').catch(() => '');
+    return {
+      response: out,
+      mutated:
+        dirty || now !== head
+          ? `reviewer изменил рабочее дерево обзора${now !== head ? ' (HEAD сдвинут)' : ''}`
+          : undefined,
+    };
+  };
+  // Первый раунд ревью выпуска (alpha.82, P16a-3): два независимых первых
+  // прохода на одном запросе — пропуски одного reviewer не решают выпуск.
+  // Находки объединяются, одобрение — только у обоих; второй без валидного
+  // ответа — итог по первому с записанной причиной. Изменённое дерево любого
+  // — отказ раунда.
+  const count = release && round === 1 ? releaseFirstPassesOf(policy.review.passes) : 1;
+  try {
+    if (count === 2) {
+      const settled = await Promise.allSettled([
+        firstPass(cwd, dir, 'code-review'),
+        firstPass(cwd + '-second', join(dir, 'second'), 'code-review-second'),
+      ]);
+      // Отмена — отказ всего вызова, как у одного прохода. Исчерпанный бюджет
+      // одного из двух (ревью a82 L1) — итог по другому с причиной; обоих —
+      // отказ BUDGET_EXHAUSTED.
+      for (const s of settled)
+        if (
+          s.status === 'rejected' &&
+          s.reason instanceof HarnessError &&
+          s.reason.code === 'CANCELLED'
+        )
+          throw s.reason;
+      const [a, b] = settled;
+      if (a.status === 'rejected' && b.status === 'rejected') throw a.reason;
+      const ok = (s: (typeof settled)[number]) =>
+        s.status === 'fulfilled' && s.value.response.status === 'ok' && !s.value.mutated
+          ? reviewResultSchema.safeParse(s.value.response.output)
+          : undefined;
+      const pa = ok(a);
+      const pb = ok(b);
+      mutated = [a, b]
+        .map((s) => (s.status === 'fulfilled' ? s.value.mutated : undefined))
+        .find(Boolean);
+      const valid = [pa, pb].flatMap((p) => (p?.success ? [p.data] : []));
+      const primary = (pa?.success ? a : pb?.success ? b : a.status === 'fulfilled' ? a : b) as
+        PromiseFulfilledResult<Awaited<ReturnType<typeof firstPass>>> | PromiseRejectedResult;
+      if (primary.status === 'rejected') throw primary.reason;
+      response = primary.value.response;
+      const why = (s: (typeof settled)[number], p: typeof pa) =>
+        s.status === 'rejected'
+          ? 'вызов не выполнен: ' +
+            (s.reason instanceof Error ? s.reason.message : String(s.reason))
+          : s.value.mutated
+            ? s.value.mutated
+            : s.value.response.status !== 'ok'
+              ? 'вызов: ' + s.value.response.status
+              : p && !p.success
+                ? 'ответ вне схемы'
+                : undefined;
+      if (valid.length === 2) {
+        const [x, y] = valid as [ReviewResult, ReviewResult];
+        // Одинаковая находка (тот же класс и текст) — один раз, с более
+        // строгой оценкой (ревью a82 M2): блокирующая второго прохода не
+        // теряется за заметкой первого.
+        const merged = x.findings.map((f) => ({ ...f }));
+        const at = new Map(merged.map((f, i) => [findingId(subject, f), i]));
+        const extra: typeof y.findings = [];
+        for (const f of y.findings) {
+          const i = at.get(findingId(subject, f));
+          if (i === undefined) extra.push(f);
+          else if (f.severity === 'blocking' && merged[i]!.severity !== 'blocking')
+            merged[i] = { ...f };
+        }
+        // Сверх предела — сначала блокирующие: обрезка не снимает находку, держащую раунд.
+        const all = [...merged, ...extra];
+        const kept =
+          all.length > REVIEW_ITEMS_LIMIT
+            ? [
+                ...all.filter((f) => f.severity === 'blocking'),
+                ...all.filter((f) => f.severity !== 'blocking'),
+              ].slice(0, REVIEW_ITEMS_LIMIT)
+            : all;
+        response = {
+          ...response,
+          output: {
+            ...x,
+            approved: x.approved && y.approved,
+            summary: (x.summary + ' / второй независимый проход: ' + y.summary).slice(0, 12000),
+            findings: kept,
+          },
+        };
+        independent = {
+          count: 2,
+          used: 2,
+          approved: [x.approved, y.approved],
+          blocking: [blockingOf(x.findings).length, blockingOf(y.findings).length],
+          added: extra.length,
+        };
+      } else {
+        const reason = [why(a, pa), why(b, pb)].filter(Boolean).join('; ');
+        independent = {
+          count: 2,
+          used: 1,
+          approved: valid.map((v) => v.approved),
+          blocking: valid.map((v) => blockingOf(v.findings).length),
+          added: 0,
+          ...(reason ? { reason: execution.redact(reason).slice(0, 1000) } : {}),
+        };
+      }
+    } else ({ response, mutated } = await firstPass(cwd, dir, 'code-review'));
     // Второй проход приёмки выпуска (alpha.70, умолчание `always`): свежий
     // вызов reviewer опровергает блокирующие находки и ищет пропущенные —
     // в своём detached-дереве head: его изменения не трогают первый проход.
@@ -611,8 +730,10 @@ export async function reviewBranch(
       }
     }
   } finally {
-    if (added) await git(path, 'worktree', 'remove', '--force', cwd).catch(() => undefined);
-    await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+    for (const t of trees_)
+      await git(path, 'worktree', 'remove', '--force', t).catch(() => undefined);
+    for (const t of [cwd, cwd + '-second'])
+      await rm(t, { recursive: true, force: true }).catch(() => undefined);
     if (trees !== dir) await rmdir(trees).catch(() => undefined);
   }
   if (signal.aborted) throw cancelled(signal);
@@ -709,6 +830,8 @@ export async function reviewBranch(
     reviewerBinding,
     ...(gates ? { gates } : {}),
     ...(passes ? { passes } : {}),
+    ...(independent ? { independent } : {}),
+    ...(delta ? { delta: { from: delta.from, files: delta.files, digest: delta.digest } } : {}),
     findings,
     artifact: join(dir, 'review.json'),
   });
@@ -746,4 +869,72 @@ export async function reviewBranch(
     tx.putLocal('code-reviews', WORKSPACE_OWNER, saved.id, saved);
   });
   return saved;
+}
+
+/** Предел раздела «изменения с прошлого раунда» в запросе ревью выпуска. */
+export const RELEASE_DELTA_LIMIT = 256 * 1024;
+
+/** Изменения с head прошлого раунда ревью выпуска до нынешнего head. */
+export interface ReleaseDelta {
+  from: string;
+  files: number;
+  names: string[];
+  digest: string;
+  diff: string;
+}
+
+/**
+ * Изменения `from..head` (alpha.82): только когда прошлый head — предок
+ * нынешнего и между ними есть изменения; иначе (история переписана, тот же
+ * head, diff больше предела) — undefined, раздела нет.
+ */
+export async function releaseDelta(
+  path: string,
+  from: string,
+  head: string,
+): Promise<ReleaseDelta | undefined> {
+  if (from === head) return undefined;
+  const ancestor = await rawGit(path, ['merge-base', '--is-ancestor', from, head]).then(
+    () => true,
+    () => false,
+  );
+  if (!ancestor) return undefined;
+  try {
+    const names = (await rawGit(path, ['diff', '--name-only', '-z', '--no-renames', from, head]))
+      .toString('utf8')
+      .split('\0')
+      .filter((n) => n.length > 0);
+    if (!names.length) return undefined;
+    const diff = (
+      await rawGit(path, ['diff', '--no-ext-diff', '--no-textconv', from, head], {
+        maxBuffer: REVIEW_CODE_DIFF_LIMIT,
+      })
+    ).toString('utf8');
+    return { from, files: names.length, names, digest: digestOf(diff), diff };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Как ревью выпуска закрывает прежние находки (alpha.82, P16a-3): в пилоте
+ * находку о устаревшем README закрыли по её строке, а та же ошибка осталась
+ * в соседних строках файла.
+ */
+export const RELEASE_PREVIOUS_TEXT =
+  ' (a release finding is closed only when the defect it describes is gone everywhere it applies — every file, section and place of the same kind — not only at the cited path and line; check the whole class, and keep it open otherwise)';
+
+/** Раздел запроса раунда 2+: изменения с прошлого раунда и проверка «новое — везде». */
+export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): string {
+  const diff =
+    delta.diff.length > RELEASE_DELTA_LIMIT
+      ? delta.diff.slice(0, RELEASE_DELTA_LIMIT) +
+        `\n[обрезано: ${delta.diff.length - RELEASE_DELTA_LIMIT} символов; полный diff выпуска — ниже]`
+      : delta.diff;
+  return [
+    `CHANGES SINCE THE PREVIOUS RELEASE REVIEW ROUND (round ${previousRound} reviewed ${delta.from}; ${delta.files} files changed since, usually the fixes of its findings). Fixes often introduce new defects: review this delta first and with extra care, then the whole release as usual.`,
+    'New-setting check: for every setting, environment variable, config key, route, command, file path or public name that this delta adds, renames or removes, find every place that must know it and check it is updated there too: environment examples (.env.example and its sections), setup, run and deploy docs and READMEs, config schemas and environment checks, worktree or environment generators and scripts, deploy topology (compose files, gateway or proxy routes, production env files), and tests. Each place left out is a blocking finding; name the file.',
+    'Files changed since the previous round: ' + JSON.stringify(delta.names.slice(0, 200)),
+    'Diff since the previous round:\n' + diff,
+  ].join('\n\n');
 }

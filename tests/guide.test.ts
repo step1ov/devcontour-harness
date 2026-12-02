@@ -110,6 +110,8 @@ test('guide thin (alpha.73): весь поток тонкого режима д�
     /retry --start-over/,
     // Ревью a74 M3: разрушающую миграцию ведущий не решает.
     /migration question, check it is additive or reversible.*is the owner's — do not answer it, pass it on/s,
+    // P16a-5: таблица этого выпуска — вопрос ведущего.
+    /User data means\s+data at the release base: a table absent at\s+`git show <release base>:<path>` has no production rows — yours\s+\(technical\)/,
     // alpha.80: вопросы о продукте до выдачи и в потоке works.
     /Product questions first.*record each in the task source.*dispatch the rest, then `lead end --waiting owner`.*`goals-changed`/s,
   ])
@@ -118,6 +120,18 @@ test('guide thin (alpha.73): весь поток тонкого режима д�
     guideSection('recovery').text,
     /Before you answer a\s+`migration` question, check that every option is additive or reversible.*is the owner's even when marked `impact: technical`: do not\s+answer it, pass it on/s,
   );
+  const recovery = guideSection('recovery').text;
+  assert.match(
+    recovery,
+    /before you\s+pass a `migration` question to the owner, check whether the table \(or\s+column\) exists at the release base/,
+    'P16a-5: ведущий проверяет таблицу по базе выпуска',
+  );
+  assert.match(
+    recovery,
+    /If it is created inside this release, production has no\s+rows: the question is technical — answer it yourself \(`--actor lead`\)/,
+    'P16a-5: таблица выпуска — ответ ведущего',
+  );
+  assert.match(recovery, /`releaseReview\.base` in `status`/, 'где взять базу выпуска');
   assert.ok(skill.includes('`$H guide thin`'), 'тема в оглавлении skill');
   const cli = harness('guide', 'thin');
   assert.equal(cli.status, 0, cli.stderr);

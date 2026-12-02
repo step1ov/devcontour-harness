@@ -1136,8 +1136,21 @@ test('Хуки хоста: сведения в запросах writer и review
   const writer = readFileSync(ctx.scenarioPath + '.writer.0.prompt', 'utf8');
   assert.match(writer, /HOST-WRITER-NOTE/);
   assert.doesNotMatch(writer, /HOST-REVIEWER-NOTE/);
+  // P16a-5: writer знает базу выпуска (без записи — база ранней попытки выпуска)
+  // и правило о данных, которые ввёл сам выпуск.
+  assert.ok(
+    writer.includes(`Release base: ${a.baseSha} (this repository before the first work`),
+    'база выпуска в запросе writer',
+  );
+  assert.match(writer, /Data this release introduced is not production data/, 'правило writer');
   // Ревью плана в фикстуре записано без вызова: ревью кандидата — первый вызов reviewer.
-  assert.match(readFileSync(ctx.scenarioPath + '.reviewer.0.prompt', 'utf8'), /HOST-REVIEWER-NOTE/);
+  const reviewerPrompt = readFileSync(ctx.scenarioPath + '.reviewer.0.prompt', 'utf8');
+  assert.match(reviewerPrompt, /HOST-REVIEWER-NOTE/);
+  assert.doesNotMatch(
+    reviewerPrompt,
+    /Release base: /,
+    'reviewer заметку базы выпуска не получает',
+  );
   assert.deepEqual(seen, [{ sha: a.candidateSha, summary: 'Добавлена greet' }]);
 
   const failing = setup({
@@ -1629,27 +1642,30 @@ test('P13-4: drain занимает освободившийся слот, не 
   });
   let releaseSlow!: () => void;
   const slow = new Promise<void>((r) => (releaseSlow = r));
+  let thirdStarted!: () => void;
+  const third = new Promise<void>((r) => (thirdStarted = r));
   const started: string[] = [];
   let slowId: string | undefined;
   // Исполнение попытки подменено: первая выданная держится до конца теста,
-  // прочие сразу заканчиваются отказом.
+  // прочие сразу заканчиваются отказом. Старт третьей — событие для теста.
   (ctx.runner as unknown as { execute: (a: AttemptState) => Promise<void> }).execute = async (
     a: AttemptState,
   ) => {
     started.push(a.workId);
+    if (started.length === 3) thirdStarted();
     if (!slowId) {
       slowId = a.workId;
       await slow;
     } else await new Promise((r) => setTimeout(r, 20));
     ctx.engine.fail(a.id, a.token, 'fixture', { kind: 'unknown' });
   };
-  const timer = setTimeout(releaseSlow, 10_000);
   const drained = runAll(ctx);
-  for (const end = Date.now() + 5000; started.length < 3 && Date.now() < end;)
-    await new Promise((r) => setTimeout(r, 20));
+  // Срок — только на дефект: без третьей выдачи первая держалась бы вечно.
+  let guard: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([third, new Promise<void>((r) => (guard = setTimeout(r, 10_000)))]);
+  clearTimeout(guard);
   const whileSlowRuns = [...started];
   releaseSlow();
-  clearTimeout(timer);
   await drained;
   assert.equal(whileSlowRuns.length, 3, 'третья работа выдана, пока первая ещё идёт');
   ctx.store.close();

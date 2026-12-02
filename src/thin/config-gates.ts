@@ -8,11 +8,23 @@
 // определения (конфигурация и раннер — как у совета `THIN_GATE_CONFIG`, и
 // script `package.json`, через который gate зовёт раннер) правка работы
 // (база..кандидат) задевает.
+//
+// Сдача исправления выпуска (alpha.82, P16a-2): работа, созданная после
+// раунда ревью выпуска, добавила настройку окружения, а дешёвый `env-check`
+// (`when.always`) не был в её поручении — он упал только в полном прогоне
+// выпуска, и понадобилась ещё одна работа-исправление. Теперь сдача такой
+// работы исполняет ещё и все дешёвые gates репозитория (`check` без `ui`),
+// которые она не исполнила, — с учётом применимости.
 
-import type { GatePolicy } from '../contracts/index.ts';
+import { WORKSPACE_OWNER, type ExecutionView, type GatePolicy } from '../contracts/index.ts';
 import { git } from '../environment/process.ts';
 import { gateConfigPaths } from '../planning/check.ts';
-import { gatePrerequisites, orderedScope } from '../verification/gate-scope.ts';
+import { changedPaths, explicitCondition, gateDecisions } from '../verification/applicability.ts';
+import {
+  explicitPrerequisites,
+  gatePrerequisites,
+  orderedScope,
+} from '../verification/gate-scope.ts';
 import { workspaceGraphAt } from '../verification/workspace-graph.ts';
 
 /** Gate вне поручения, исполненный на сдаче, и почему. */
@@ -235,3 +247,90 @@ export const configGateReason = (g: ConfigGate) =>
   g.prerequisiteOf
     ? `${g.gate}: prerequisite of ${g.prerequisiteOf}`
     : `${g.gate}: gate config changed (${g.paths.join(', ')})`;
+
+/** Стадия замеров gate, исполненного сдачей исправления выпуска (alpha.82). */
+export const releaseFixStage = (gate: string) => `integration-gate-release-fix:${gate}`;
+
+/** Дешёвый gate (alpha.82): проверка (`check`) без UI. */
+export const cheapGate = (gate: Pick<GatePolicy, 'kind' | 'ui'>) =>
+  gate.kind === 'check' && !gate.ui;
+
+/**
+ * Сдача — исправление выпуска (alpha.82): у нынешнего выпуска (после итога
+ * прежнего `release done`, если он был) уже есть раунд ревью выпуска.
+ */
+export function releaseFixHandover(view: Pick<ExecutionView, 'local' | 'locals'>): boolean {
+  const done = view.local('lead', WORKSPACE_OWNER, 'log')?.release?.doneAt;
+  return view
+    .locals('code-reviews', WORKSPACE_OWNER)
+    .some((r) => r.value.kind === 'release' && !(done && r.value.at <= done));
+}
+
+/** Gate сдачи исправления выпуска и почему. */
+export interface ReleaseFixGate {
+  gate: string;
+  /** Предпосылка (явная `dependsOn` или по порядку профиля) дешёвого gate. */
+  prerequisiteOf?: string;
+}
+
+/**
+ * Применимость дешёвых gates вне поручения (alpha.82) по правке работы
+ * (`ranges`: база..кандидат и база..слияние): gate без `when.paths`
+ * (`when.always`, без `when`, пакет workspace) исполняется; с `when.paths`
+ * — если правка задевает его путь или неявный вход (`gateDecisions`).
+ * Записи `not-applicable` нет: её принимают только у gate области попытки;
+ * пропущенные — в `skipped` (артефакт сдачи).
+ */
+export async function applicableCheap(
+  repo: { gates: GatePolicy[]; protectedPaths: readonly string[] },
+  candidates: GatePolicy[],
+  cwd: string,
+  ranges: { from: string; to: string }[],
+): Promise<{ run: string[]; skipped: string[] }> {
+  if (!candidates.length) return { run: [], skipped: [] };
+  const changed = candidates.some((g) => explicitCondition(g))
+    ? await changedPaths(cwd, ranges)
+    : undefined;
+  const decisions = gateDecisions({
+    repo,
+    scope: candidates,
+    proof: new Set(),
+    changedFor: () => changed,
+    conditionFor: explicitCondition,
+  });
+  return {
+    run: decisions.filter((d) => d.run).map((d) => d.gate.id),
+    skipped: decisions.filter((d) => !d.run).map((d) => d.gate.id),
+  };
+}
+
+/**
+ * Gates сдачи исправления выпуска: `cheap` (дешёвые gates, уже прошедшие
+ * применимость) вне `scope` (исполненные сдачей и выбранные по изменённой
+ * конфигурации) с их предпосылками вне `scope` — в порядке профиля.
+ */
+export function releaseFixGates(
+  gates: readonly GatePolicy[],
+  scope: readonly string[],
+  cheap: readonly string[],
+  skipped: readonly string[] = [],
+): ReleaseFixGate[] {
+  const hit = cheap.filter((id) => !scope.includes(id));
+  if (!hit.length) return [];
+  const out = new Map<string, ReleaseFixGate>();
+  for (const id of hit) {
+    // Явные предпосылки (`dependsOn`) — всегда; неявные (более ранние check
+    // профиля) — только дешёвые и не признанные неприменимыми (ревью a82 M1):
+    // ранний UI-gate или gate вне правки сдачу исправления не удлиняет.
+    const explicit = new Set(explicitPrerequisites([...gates], id));
+    for (const dep of gatePrerequisites([...gates], id)) {
+      const gate = gates.find((g) => g.id === dep)!;
+      if (!explicit.has(dep) && (!cheapGate(gate) || skipped.includes(dep))) continue;
+      if (!scope.includes(dep) && !hit.includes(dep) && !out.has(dep))
+        out.set(dep, { gate: dep, prerequisiteOf: id });
+    }
+    out.set(id, { gate: id });
+  }
+  const ids = gates.filter((g) => out.has(g.id)).map((g) => g.id);
+  return orderedScope([...gates], ids).map((g) => out.get(g.id)!);
+}

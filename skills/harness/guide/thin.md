@@ -4,9 +4,9 @@
 
 Thin mode (`harnessMode: thin`, alpha.73) uses the light environment (the
 writer and gates run on the host with Docker, network, browser and ports,
-with a write guard). The flow is thinner than light. The writer is treated
-as honest but fallible. Quality comes from a clean-checkout check of the
-order's gates and one independent review against the brief.
+with a write guard). The writer is treated as honest but fallible. Quality
+comes from a clean-checkout check of the order's gates and one independent
+review against the brief.
 
 - One **work tree** per work (`worktrees/work-<id>`, branch
   `harness/work-<id>`) and one **writer session** per work. A rejected
@@ -27,8 +27,8 @@ order's gates and one independent review against the brief.
 ### Set up
 
 1. `$H init --repository <repo> --harness-mode thin`. This writes
-   `harnessMode: thin` and `review.passes: { code: off }` (thin has one review
-   per handover).
+   `harnessMode: thin` and `review.passes: { code: off }` (one review per
+   handover).
 2. `$H doctor --policy .harness/policy.json` names the mode. It warns
    `THIN_NO_RESUME` when the writer CLI cannot resume a session (then every
    handover is a new session with a summary of the tree; update the CLI). It
@@ -73,8 +73,7 @@ loop). Under the lead driver (`HARNESS_LEAD_DRIVE=1`, `$H lead drive`, see
 
 - **The work ran out of handovers** (`maxAttempts`, default 3). A rejection
   does not stop the work: the same session gets it, even the same failure
-  again. After the last
-  handover, diagnose the failure (`guide recovery`: explain, `diagnose`,
+  again. After the last handover, diagnose the failure (`guide recovery`: explain, `diagnose`,
   `retry --by lead`). After a lead diagnosis (`diagnose`, then `retry`
   without `--reset`), the next handover **resumes the same session** with
   your diagnosis, the failure reason and the gate tails. A changed order
@@ -88,7 +87,7 @@ loop). Under the lead driver (`HARNESS_LEAD_DRIVE=1`, `$H lead drive`, see
   handover check failed on the environment twice (an environment-class gate
   failure, a gate timeout with no failing test, a setup failure), each after
   one automatic rerun. On a tree from
-  earlier handovers a setup failure (a conflicted manifest, say) does not stop
+  earlier handovers a setup failure does not stop
   the handover: the writer gets its output and fixes the files. Read the gate
   output in the failure, fix the environment or the gate command, then run
   `retry --by lead`.
@@ -99,14 +98,15 @@ loop). Under the lead driver (`HARNESS_LEAD_DRIVE=1`, `$H lead drive`, see
   conflict repeats: `retry --by lead` does the same again, or change the
   order of the works.
 - **Questions** from the writer: technical ones are yours (`input-answer
---actor lead --reason …`), product ones go to the owner, as in
-  `guide recovery`. A technical question rated 10 is still yours when every
-  area it names is `internal` or `migration`; `contract`, `api`, `product`,
-  `acceptance`, no area or a critical path go to the owner. Before answering
-  a migration question, check it is additive or reversible: a migration that
-  deletes, truncates or irreversibly rewrites user data, or has no rollback,
-  is the owner's — do not answer it, pass it on. The answer reaches the same
-  session.
+--actor lead --reason …`), product ones go to the owner (`guide recovery`).
+  Rated 10, yours when every named area is `internal` or `migration`;
+  `contract`, `api`, `product`, `acceptance`, no area or a critical path go
+  to the owner. Before answering a migration question, check it is additive or reversible:
+  one that deletes, truncates or irreversibly rewrites user data, or has no
+  rollback, is the owner's — do not answer it, pass it on. User data means
+  data at the release base: a table absent at
+  `git show <release base>:<path>` has no production rows — yours
+  (technical). The answer reaches the same session.
 - **Release ready**: all works accepted.
 
 A target move between the review and the CAS is not your event: the
@@ -141,5 +141,5 @@ Solo flow (`thinFlow: solo`): `$H guide solo`.
 
 `$H status` and `$H explain` read the light-mode records (phase
 `integration`). In `$H view --work <id>` each attempt shows `writerSession`:
-`fresh` (a new session), `resumed` (continued) or `fallback` (a new session
+`fresh` (new), `resumed` or `fallback` (a new session
 after context overflow or a lost session, in the same attempt, at most once).

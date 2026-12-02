@@ -242,7 +242,20 @@ do not decide it: pass it on to the human as above. Before you answer a
 (new tables or columns, backfill, a rollback exists). A migration that
 deletes, truncates or irreversibly rewrites existing user data, or has no
 rollback, is the owner's even when marked `impact: technical`: do not
-answer it, pass it on.
+answer it, pass it on. "Existing user data" means data that existed at the
+release base, not rows of a table this release itself created: before you
+pass a `migration` question to the owner, check whether the table (or
+column) exists at the release base:
+`git show <release base>:<schema or migration path>`, or
+`git log --oneline <release base>..<target> -- <migration path>`, which
+shows the migration that creates it inside this release (the release base
+is `releaseReview.base` in `status`, or the "Release base" line of the
+writer request). If it is created inside this release, production has no
+rows: the question is technical — answer it yourself (`--actor lead`), and
+prefer an option that edits the release's own unreleased migration over a
+new one. If the writer marked such a question `user-visible`, the harness
+still keeps it for the owner: pass it on with your line saying that the
+table is new in this release and has no production data.
 
 Never close a question that changes the result for the user (`impact`
 absent or `user-visible`) with `--actor lead`: the harness refuses it with
