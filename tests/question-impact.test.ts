@@ -135,6 +135,34 @@ test('alpha.55: запрос writer объясняет классификаци�
     text,
     /A data migration that deletes, truncates or irreversibly rewrites existing user data, or has no rollback, is always "user-visible"/,
   );
+  // P16a-5: таблица, которую создал сам выпуск, — технический вопрос, не migration.
+  for (const t of [text, inputPolicyText({ threshold: 11, criticalPaths: [] })]) {
+    assert.match(
+      t,
+      /Data this release introduced is not production data/,
+      'правило в обоих режимах',
+    );
+    assert.match(
+      t,
+      /does not exist at the release base.*`git show <release base>:<schema or migration path>`/s,
+      'как проверить по базе выпуска',
+    );
+    assert.match(
+      t,
+      /it is technical, name it `internal` in `affects` \(not `migration`\).*do not ask about it/s,
+      'техническое, internal, без вопроса',
+    );
+    assert.match(
+      t,
+      /Prefer editing the unreleased migration of this release that created it over adding a new migration/,
+      'правка своей невыпущенной миграции',
+    );
+    assert.match(
+      t,
+      /data that already existed at the release base stays a critical `migration` fork, and a destructive one stays "user-visible"/,
+      'данные базы выпуска — по прежним правилам',
+    );
+  }
   const q = (implementationOutputSchema.properties.inputRequest as { required: string[] }).required;
   assert.ok(q.includes('impact'));
   const option = (

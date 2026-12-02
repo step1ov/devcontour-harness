@@ -5607,6 +5607,10 @@ export class Runner {
             : `Lead decision after two failures on property ${r.property} (source: ${source}): confirmed cases were added to the mandatory corpus. Reason: ${d.reason}. Fix the class of defect, not only these inputs.`,
         );
       }
+      // База выпуска (P16a-5): writer отличает данные, которые ввёл сам
+      // выпуск (в production их нет), от данных, бывших до выпуска.
+      const releaseBase = review ? undefined : releaseBaseSha(v, attempt.repositoryId);
+      if (releaseBase) out.push(releaseBaseNote(releaseBase));
       const self = this.selfChecks.get(attempt.id);
       if (!review && self) out.push(selfCheckNote(self.plan));
       const binding = attempt.checks?.corpus;
@@ -6336,3 +6340,22 @@ function inputClassesOf(
   });
   return [...new Set(classes)].slice(0, 20);
 }
+
+/**
+ * База выпуска репозитория (P16a-5), как у приёмки выпуска: записанная при
+ * регистрации графа или `lead outline` и не старше итога прежнего выпуска,
+ * иначе база самой ранней попытки нынешнего выпуска.
+ */
+export function releaseBaseSha(view: ExecutionView, repositoryId: string): string | undefined {
+  const recorded = view.local('release-base', WORKSPACE_OWNER, repositoryId);
+  const done = view.local('lead', WORKSPACE_OWNER, 'log')?.release?.doneAt;
+  if (recorded && !(done && recorded.at < done)) return recorded.sha;
+  return view
+    .attempts()
+    .filter((a) => a.repositoryId === repositoryId && a.baseSha && (!done || a.startedAt > done))
+    .sort((a, b) => a.startedAt.localeCompare(b.startedAt) || a.id.localeCompare(b.id))[0]?.baseSha;
+}
+
+/** Заметка writer о базе выпуска: что было до выпуска, а что ввёл он сам. */
+export const releaseBaseNote = (sha: string) =>
+  `Release base: ${sha} (this repository before the first work of the current release). Tables, columns and data absent at this commit were introduced by this unreleased release and have no production data; see the decision policy.`;
