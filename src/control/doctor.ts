@@ -46,6 +46,8 @@ import { BROWSER_ADVICE, isBrowserRunner } from './browser-checks.ts';
 import { decisionSettingsView, recoveryPolicyOf } from '../projections/decisions.ts';
 import { timeBudgetWarnings } from '../verification/time-budget.ts';
 import { packageBinding } from '../verification/workspace-graph.ts';
+import { coveredSkips, gateCoverageAt } from '../verification/gate-coverage.ts';
+import { git } from '../environment/process.ts';
 import { processListBackend, sandboxLimitBackend } from '../verification/gates.ts';
 import {
   sandboxLimitLine,
@@ -401,6 +403,9 @@ export async function doctor(
           );
   }
   if (policy) notes.push(...alwaysRunsNotes(policy));
+  // Gates, покрытые другим gate профиля (alpha.83): нужен checkout репозитория.
+  if (policy && (toolchain ?? checkouts))
+    notes.push(...(await coveredGateNotes(policy, (toolchain ?? checkouts)!.baseDir)));
   if (decisions?.warning) warnings.push(decisions.warning.ru);
   const noBudget = policy ? lightBudgetWarning(policy) : undefined;
   const contractBudget = policy ? lightContractBudgetNote(policy) : undefined;
@@ -869,6 +874,34 @@ export function loginCopyNote(policy: ExecutionPolicy): string | undefined {
   return keyed
     ? undefined
     : 'light-login-copy: исполнители получают копию входа; если исполнитель обновит токен, Codex может однажды попросить `codex login` — с API-ключом для исполнителей (OPENAI_API_KEY / ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN в environment.inherit) этого не бывает';
+}
+
+/**
+ * Gates, покрытые другим gate того же профиля (alpha.83, `GATE_COVERED`):
+ * статический разбор команд и scripts на HEAD checkout
+ * (`gate-coverage.ts`). Полный прогон gates их не повторяет (статус
+ * `skipped-covered`); в поручениях gates не меняются. Заметка, не проблема;
+ * checkout не читается — заметки нет.
+ */
+export async function coveredGateNotes(
+  policy: Pick<ExecutionPolicy, 'repositories'>,
+  baseDir: string,
+): Promise<string[]> {
+  const out: string[] = [];
+  for (const repo of policy.repositories) {
+    const path = isAbsolute(repo.path) ? repo.path : resolve(baseDir, repo.path);
+    try {
+      const sha = await git(path, 'rev-parse', '--verify', 'HEAD^{commit}');
+      const skips = coveredSkips(repo.gates, await gateCoverageAt(path, sha, repo.gates));
+      if (skips.length)
+        out.push(
+          `GATE_COVERED ${repo.id} (${skips.map((c) => `${c.gate} — в ${c.by}`).join(', ')}): ${skips.map((c) => c.reason).join('; ')}. Полный прогон gates (review-release, harness gates без --gate) их не повторяет (skipped-covered); в поручениях они остаются — чтобы не исполнять одно и то же дважды, назовите в поручениях только один из них или уберите дубль из профиля`,
+        );
+    } catch {
+      /* checkout не читается — заметки нет */
+    }
+  }
+  return out;
 }
 
 /**

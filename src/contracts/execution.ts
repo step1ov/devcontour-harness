@@ -1747,6 +1747,8 @@ export const localSchemas = {
                 gate: idSchema,
                 status: z.string().min(1).max(40),
                 basis: digestSchema,
+                /** Покрывающий gate прогона (`skipped-covered`, alpha.83). */
+                coveredBy: idSchema.optional(),
                 /**
                  * Провал среды, а не кода (ревью final M3): причина gate
                  * (`sandbox-process-list`, `gate-definition` — нет инструмента…).

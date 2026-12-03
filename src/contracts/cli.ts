@@ -3306,11 +3306,15 @@ export const gatesDataSchema = z.strictObject({
        * `not-run` — не исполнен: не прошла предпосылка или потомки прежнего
        * gate не остановлены или проверка прервана; `skipped` — не исполнен
        * из-за `--fail-fast`; `cancelled` — прерван сигналом или пределом
-       * проверки (CLI тогда отвечает отказом `CANCELLED`).
+       * проверки (CLI тогда отвечает отказом `CANCELLED`); `skipped-covered`
+       * (alpha.83) — не исполнен в полном наборе: его команду исполняет gate
+       * `coveredBy` того же набора, исход — у него.
        */
-      status: z.enum(['passed', 'failed', 'cancelled', 'not-run', 'skipped']),
+      status: z.enum(['passed', 'failed', 'cancelled', 'not-run', 'skipped', 'skipped-covered']),
       /** Digest определения gate (`gateDigest`, alpha.69). */
       definition: digestSchema.optional(),
+      /** Покрывающий gate набора (`skipped-covered`, alpha.83). */
+      coveredBy: z.string().min(1).max(200).optional(),
       exitCode: z.number().int().optional(),
       summary: z.string().optional(),
       /** Лог gate. */

@@ -9,13 +9,15 @@ import {
   gateDigest,
 } from '../contracts/index.ts';
 import { git } from '../environment/process.ts';
+import { coveredSkips, gateCoverageAt } from '../verification/gate-coverage.ts';
 import { runGatesAt } from '../verification/gates-at.ts';
 import { sandboxLimitBackend } from '../verification/gates.ts';
 import { sandboxLimitLine } from '../verification/sandbox-signatures.ts';
 import { failureSummaryLine } from '../verification/failure-summary.ts';
 
 /** Исход одного gate проверки `harness gates`. */
-export type GateCheckStatus = 'passed' | 'failed' | 'cancelled' | 'not-run' | 'skipped';
+export type GateCheckStatus =
+  'passed' | 'failed' | 'cancelled' | 'not-run' | 'skipped' | 'skipped-covered';
 
 export interface GateCheckInput {
   policy: ExecutionPolicy;
@@ -30,6 +32,13 @@ export interface GateCheckInput {
   /** Gates и группы (`@имя`); нет — все gates репозитория. */
   gates?: string[];
   failFast?: boolean;
+  /**
+   * Не исполнять gates, покрытые другим gate полного набора (alpha.83,
+   * `gate-coverage.ts`): статус `skipped-covered` с `coveredBy`. По
+   * умолчанию — только для полного набора (`gates` не названы); `false` —
+   * исполнять все.
+   */
+  skipCovered?: boolean;
   signal?: AbortSignal;
   /** Каждое записанное evidence — до следующего gate (CLI печатает ход в stderr). */
   onEvidence?(evidence: EvidenceRecord): void;
@@ -103,6 +112,16 @@ export async function checkGates(input: GateCheckInput) {
   const stateDir = resolve(input.stateDir);
   const repos = policy.repositories.map(repoPath);
   const started = Date.now();
+  // Полный набор (alpha.83): gate, чью команду наверняка исполняет другой
+  // gate набора, не повторяется. Разбор не удался — исполняются все.
+  const covered =
+    (input.skipCovered ?? input.gates === undefined)
+      ? await (async () => {
+          const set = repo.gates.filter((g) => ids.includes(g.id));
+          return coveredSkips(set, await gateCoverageAt(repoPath(repo), sha, set).catch(() => []));
+        })()
+      : [];
+  const coverOf = new Map(covered.map((c) => [c.gate, c]));
   const result = await runGatesAt(
     {
       policy,
@@ -124,8 +143,10 @@ export async function checkGates(input: GateCheckInput) {
       record: (e) => input.onEvidence?.(e),
       ...(input.signal ? { signal: input.signal } : {}),
       ...(input.failFast ? { failFast: true } : {}),
+      ...(covered.length ? { covered } : {}),
     },
   );
+  const coveredRun = new Set((result.covered ?? []).map((c) => c.gate));
   const failures = new Map(result.failures.map((f) => [f.gate, f.message]));
   const causes = new Map(
     result.failures.flatMap((f) => (f.environment ? [[f.gate, f.environment] as const] : [])),
@@ -138,31 +159,36 @@ export async function checkGates(input: GateCheckInput) {
     const status: GateCheckStatus =
       interrupted?.gate === gate
         ? 'cancelled'
-        : evidence
-          ? evidence.passed
-            ? 'passed'
-            : 'failed'
-          : skipped.has(gate)
-            ? interrupted
-              ? 'not-run'
-              : 'skipped'
-            : 'not-run';
+        : coveredRun.has(gate)
+          ? 'skipped-covered'
+          : evidence
+            ? evidence.passed
+              ? 'passed'
+              : 'failed'
+            : skipped.has(gate)
+              ? interrupted
+                ? 'not-run'
+                : 'skipped'
+              : 'not-run';
     const failure = failures.get(gate);
     // Причина отказа без повтора того, что уже сказано в summary (в любую сторону).
     const duplicate =
       failure !== undefined &&
       evidence !== undefined &&
       (evidence.summary.includes(failure) || failure.includes(evidence.summary));
+    const cover = status === 'skipped-covered' ? coverOf.get(gate) : undefined;
     const message =
       status === 'cancelled'
         ? 'прерван: ' + interrupted!.reason
-        : status === 'skipped'
-          ? 'не исполнен: --fail-fast после первого провала'
-          : skipped.has(gate) && interrupted
-            ? 'не исполнен: проверка прервана'
-            : failure !== undefined && !duplicate
-              ? failure
-              : undefined;
+        : cover
+          ? `не исполнен: покрыт gate ${cover.by} (${cover.reason})`
+          : status === 'skipped'
+            ? 'не исполнен: --fail-fast после первого провала'
+            : skipped.has(gate) && interrupted
+              ? 'не исполнен: проверка прервана'
+              : failure !== undefined && !duplicate
+                ? failure
+                : undefined;
     const definition = repo.gates.find((g) => g.id === gate);
     return {
       gate,
@@ -170,6 +196,7 @@ export async function checkGates(input: GateCheckInput) {
       // Определение gate (alpha.69): итог на базе освобождает от засчитанного
       // молчаливого провала только при том же определении.
       ...(definition ? { definition: gateDigest(definition) } : {}),
+      ...(cover ? { coveredBy: cover.by } : {}),
       ...(evidence
         ? { exitCode: evidence.exitCode, summary: evidence.summary, log: evidence.log }
         : {}),
@@ -187,7 +214,8 @@ export async function checkGates(input: GateCheckInput) {
     id: result.id,
     repositoryId: repo.id,
     sha,
-    passed: gates.every((g) => g.status === 'passed'),
+    // Покрытый gate проходит вместе с покрывающим: тот — в этом же наборе.
+    passed: gates.every((g) => g.status === 'passed' || g.status === 'skipped-covered'),
     failFast: Boolean(input.failFast),
     ...(interrupted ? { interrupted: interrupted.reason } : {}),
     durationMs: Date.now() - started,
