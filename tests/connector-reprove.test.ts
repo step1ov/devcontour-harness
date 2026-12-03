@@ -170,9 +170,19 @@ test('P-ii1-6: привязка без приставки classname (`greets` п
   }
 });
 
-test('P-ii1-6/resolveTestId: точный ID первым; приставка classname из одного сегмента — в обе стороны; несколько кандидатов и приставка с точками — не догадка', () => {
+test('P-ii1-6/resolveTestId: точный ID первым; разница в приставке — только общий classname gate; несколько кандидатов и приставка с точками — не догадка', () => {
   assert.equal(resolveTestId(['test.orders.access'], 'orders.access'), 'test.orders.access');
-  assert.equal(resolveTestId(['orders.access'], 'test.orders.access'), 'orders.access');
+  assert.equal(
+    resolveTestId(['test.orders.access', 'test.x'], 'orders.access'),
+    'test.orders.access',
+  );
+  // Лишняя приставка привязки снимается, только если это общий classname gate.
+  assert.equal(resolveTestId(['test.a', 'test.b'], 'test.test.a'), 'test.a');
+  assert.equal(
+    resolveTestId(['orders.access'], 'test.orders.access'),
+    undefined,
+    'test — не classname ID gate',
+  );
   assert.equal(
     resolveTestId(['orders.access', 'test.orders.access'], 'orders.access'),
     'orders.access',
@@ -188,6 +198,15 @@ test('P-ii1-6/resolveTestId: точный ID первым; приставка cl
   );
   assert.equal(resolveTestId(['test.orders.access'], 'access.x'), undefined);
   assert.equal(resolveTestId([], 'orders.access'), undefined);
+});
+
+// Ревью alpha.83: ложное доказательство критерия — приставка, которая не общий
+// classname gate, не снимается и не добавляется.
+test('ревью alpha.83/resolveTestId: чужая приставка привязки или ID с другим classname — не доказательство', () => {
+  assert.equal(resolveTestId(['access', 'other'], 'checkout.access'), undefined);
+  assert.equal(resolveTestId(['UserTest.access', 'test.x'], 'access'), undefined);
+  // Тот же ID, когда UserTest — общий classname gate, доказывает привязку.
+  assert.equal(resolveTestId(['UserTest.access', 'UserTest.x'], 'access'), 'UserTest.access');
 });
 
 test('P4-6/preflight: после первой попытки testcase gate известен — привязка, похожая на ID отчёта с длинной приставкой, — ошибка с верным ID; без приставки classname — не ошибка', () => {
