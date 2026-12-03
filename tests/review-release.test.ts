@@ -1389,7 +1389,7 @@ test('alpha.83: второй первый проход — другой запр
         findings: [{ ...finding('user_settings: второй INSERT', 'note'), rule: 'unique', line: 4 }],
       }),
       verdict(false, {
-        findings: [{ ...finding('singleton user_settings conflicts'), rule: 'unique', line: 9 }],
+        findings: [{ ...finding('singleton user_settings conflicts'), rule: 'unique', line: 6 }],
       }),
     ],
   });
@@ -1404,6 +1404,28 @@ test('alpha.83: второй первый проход — другой запр
   assert.match(second, /Your angle in this independent pass: a checklist/);
   assert.match(second, /secure context/);
   assert.equal(second.replace(SECOND_FIRST_PASS_TEXT + '\n\n', ''), first, 'остальное — то же');
+});
+
+// Ревью a83: общее правило одного файла далеко друг от друга — два дефекта.
+test('alpha.83: два разных дефекта с общим правилом в одном файле далеко друг от друга — две находки', async () => {
+  const f = fixture((p) => (p.review.passes = { release: 'off' }));
+  ready(f.engine, graphOf({ w: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({
+    reviewer: [
+      verdict(false, {
+        findings: [{ ...finding('токен пишется в журнал'), rule: 'correctness', line: 5 }],
+      }),
+      verdict(false, {
+        findings: [
+          { ...finding('очистка сессий гонится с входом'), rule: 'correctness', line: 90 },
+        ],
+      }),
+    ],
+  });
+  const r = await f.review();
+  assert.equal(r.findings.length, 2, 'два дефекта — две находки');
+  assert.equal(r.independent?.added, 1);
 });
 
 // alpha.83: статическая пропущенная находка второго прохода (без исполненной

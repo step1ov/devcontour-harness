@@ -971,8 +971,9 @@ export const SAME_DEFECT_SIMILARITY = 0.5;
 export const SAME_DEFECT_LINES = 3;
 
 /**
- * Один дефект в двух первых проходах (alpha.83): тот же ID находки; тот же
- * путь и то же правило; или тот же путь, строки рядом и похожий текст.
+ * Один дефект в двух первых проходах (alpha.83): тот же ID находки; или тот
+ * же путь, строки не дальше `SAME_DEFECT_LINES` и (то же правило или похожий
+ * текст); без строки у одной из находок — тот же путь, правило и похожий текст.
  */
 export function sameDefect(
   subject: string,
@@ -983,14 +984,17 @@ export function sameDefect(
   const path = norm(a.path);
   if (!path || path !== norm(b.path)) return false;
   const rule = norm(a.rule);
-  if (rule && rule === norm(b.rule)) return true;
-  if (a.line == null || b.line == null || Math.abs(a.line - b.line) > SAME_DEFECT_LINES)
-    return false;
+  const sameRule = rule !== undefined && rule === norm(b.rule);
   const x = words(a.message);
   const y = words(b.message);
   const common = [...x].filter((w) => y.has(w)).length;
   const union = x.size + y.size - common;
-  return union > 0 && common / union >= SAME_DEFECT_SIMILARITY;
+  const similar = union > 0 && common / union >= SAME_DEFECT_SIMILARITY;
+  // Общее правило одного файла само не сливает (ревью a83): строки рядом и
+  // (то же правило или похожий текст); без строки — и правило, и текст.
+  if (a.line != null && b.line != null)
+    return Math.abs(a.line - b.line) <= SAME_DEFECT_LINES && (sameRule || similar);
+  return sameRule && similar;
 }
 
 /**
