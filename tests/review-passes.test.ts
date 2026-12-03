@@ -333,7 +333,7 @@ test('ревью 3: запрос второго прохода называет 
   // Ревью alpha.83 S3: чтение и тест, показывающие дефект, — исполненная команда.
   assert.match(
     text,
-    /read-only command whose output shows a defect[^.]*grep, cat or running a test[^.]*counts as an executed `command`/,
+    /writes nothing to the checkout and whose output shows a defect[^.]*grep, cat, git show[^;]*counts as an executed `command`; do not run tests/,
   );
 });
 

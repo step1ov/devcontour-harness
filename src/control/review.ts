@@ -393,6 +393,10 @@ export async function technicalReview(
   // не повтор; повтор пишет в свой подкаталог `latency-retry/` — устаревший
   // ответ первого вызова не читается как ответ повтора (ревью alpha.83).
   const latency = reviewLatencyMs(policy, Buffer.byteLength(prompt));
+  // Каталог ревью не зависит от digest: ответ прежнего вызова того же номера
+  // раунда (не записанного) не должен читаться как ответ этого (ревью
+  // alpha.83, раунд 2).
+  await rm(join(dir, 'result.json'), { force: true }).catch(() => undefined);
   const startedAt = Date.now();
   let response = await invoke(latency ?? policy.runTimeoutMs);
   let latencyRetry:

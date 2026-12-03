@@ -4,7 +4,7 @@
 import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -76,6 +76,7 @@ const open = (latency: number, stalls: number, runTimeoutMs = 600_000, firstWrit
   const stateDir = mkdtempSync(join(tmpdir(), 'harness-plan-latency-'));
   return {
     requests,
+    stateDir,
     h: Harness.open({ policy, stateDir, baseDir: process.cwd(), adapters }),
   };
 };
@@ -212,4 +213,25 @@ test('ревью alpha.83: planReviewLatencyMs — 0 (без предела) и�
       }).planReviewLatencyMs,
       value,
     );
+});
+
+test('ревью alpha.83, раунд 2: result.json прежнего вызова того же номера раунда не читается как ответ остановленного вызова', async () => {
+  const graph = graphOf({ a: [] });
+  const { h, requests, stateDir } = open(10_000, 1);
+  try {
+    // Каталог ревью не зависит от digest: прежний вызов того же раунда мог
+    // оставить свой ответ (раунд не записан).
+    const dir = join(stateDir, 'reviews', `plan-${graph.id}-1`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'result.json'),
+      JSON.stringify({ approved: false, summary: 'stale answer', findings: [], previous: [] }),
+    );
+    const record = await h.review({ kind: 'plan', graph, author: 'claude' });
+    assert.equal(requests.length, 2, 'прежний ответ не взят — повтор');
+    assert.equal(record.approved, true);
+    assert.doesNotMatch(record.summary, /stale answer/);
+  } finally {
+    h.close();
+  }
 });
