@@ -15,7 +15,8 @@
 //
 // Поток solo (alpha.79, `thinFlow: solo`): на шаге 5 ревью сдачи нет (и
 // регрессионных gates — их отклоняет validate), кроме чувствительной работы
-// (`handoverReviewOn`, alpha.81): её сдача проходит ревью, как в works. Принятие дерево и сессии не
+// (`handoverReviewOn`, alpha.81): её сдача проходит ревью, как в works; у
+// исправления выпуска (alpha.83) — нет при любых метках. Принятие дерево и сессии не
 // убирает — их продолжает следующая работа репозитория в выпуске (`thread.ts`).
 
 import { randomUUID } from 'node:crypto';
@@ -38,6 +39,7 @@ import {
   soloFlowOn,
 } from '../contracts/index.ts';
 import { gateFeedback } from '../engine/gate-feedback.ts';
+import { releaseFixMark, releaseFixWork } from '../engine/release-fix.ts';
 import { countedFailure } from '../projections/lead-recovery.ts';
 import { evaluateInput, normalizeImplementation } from '../engine/input-policy.ts';
 import { attemptSecretsNote, leadDiagnosisNote, prompt } from '../engine/prompt.ts';
@@ -76,6 +78,7 @@ import {
   cheapGate,
   configChangedGates,
   configGateStage,
+  releaseFixCandidates,
   releaseFixGates,
   releaseFixHandover,
   releaseFixStage,
@@ -195,11 +198,26 @@ async function writer(
     });
     const others = repo.gates.filter((g) => !gates.some((x) => x.id === g.id));
     const fix = kit.engine.read((v) => releaseFixHandover(v));
+    // Дешёвый gate с тем же запуском, что gate поручения, не повторяется
+    // (alpha.83). Здесь — со всеми gates поручения: какие из них окажутся
+    // неприменимыми, решит только сдача, а текст — лишь подсказка исполнителю
+    // (сама сдача сверяет с исполненными, ревью alpha.83 B3).
+    const cheap = fix ? releaseFixCandidates(repo.gates, gates).candidates : [];
+    // Ревью сдачи — по тому же правилу, что на шаге 5 (alpha.83): у
+    // исправления выпуска метка его не включает, и текст о нём молчит.
+    const reviewed = handoverReviewOn(
+      kit.policy,
+      work.order.labels,
+      kit.engine.read((v) => releaseFixWork(v, work.id)),
+    );
     return soloWriterText(
       t.thread,
       others.filter((g) => !fix || !cheapGate(g)).map(shown),
-      sensitiveLabelOf(kit.policy.review.passes, work.order.labels),
-      fix ? others.filter(cheapGate).map(shown) : undefined,
+      reviewed ? sensitiveLabelOf(kit.policy.review.passes, work.order.labels) : undefined,
+      fix ? cheap.map(shown) : undefined,
+      // «Настройку — во все места» — по записанному признаку (alpha.83), как
+      // решение о ревью; без записи регистрации — по раунду выпуска.
+      kit.engine.read((v) => releaseFixMark(v, work.id)) ?? fix,
     );
   };
   const full = prompt({
@@ -516,8 +534,17 @@ async function verify(
               .filter(Boolean),
           )
         : [];
-      const run = (gate: Gates[number]) =>
-        thinGate(kit, { attempt: at, cwd, sha, gate, artifacts, signal, execution });
+      const run = (gate: Gates[number], stage?: string) =>
+        thinGate(kit, {
+          attempt: at,
+          cwd,
+          sha,
+          gate,
+          artifacts,
+          signal,
+          execution,
+          ...(stage ? { stage } : {}),
+        });
       // Порядок профиля сохраняется (P13b-5): регрессионный gate, который
       // профиль ставит раньше своего, исполняется до ревью на своём месте.
       // Иначе он шёл после своих и мог отменить их результат (генерация SDK
@@ -558,37 +585,57 @@ async function verify(
           { cwd, from, to: candidate },
         );
         const config = new Set(extra.map((g) => g.gate));
-        // Дешёвые gates вне поручения: о своих применимость уже решена.
-        const cheap = await applicableCheap(
-          repo,
-          kit.engine.read((v) => releaseFixHandover(v))
-            ? repo.gates.filter(
-                (g) => cheapGate(g) && !gates.some((x) => x.id === g.id) && !config.has(g.id),
-              )
-            : [],
-          cwd,
+        // Дешёвые gates вне поручения: о своих применимость уже решена. Gate
+        // с тем же запуском (команда и каталог), что исполненный gate
+        // поручения (`applicable`) или выбранный по конфигурации, не
+        // повторяется (alpha.83). Двойник своего gate, пропущенного как
+        // неприменимый, исполняется: его запуска не было (ревью alpha.83 B3,
+        // как L6 выше).
+        const releaseFix = kit.engine.read((v) => releaseFixHandover(v));
+        const pool = releaseFix
+          ? releaseFixCandidates(repo.gates, gates, config, applicable)
+          : { candidates: [], duplicates: [] };
+        const cheap = await applicableCheap(repo, pool.candidates, cwd, [
+          { from, to: candidate },
+          { from, to: sha },
+        ]);
+        // Свой gate, признанный неприменимым, неявной предпосылкой (по порядку
+        // профиля) дешёвого не тянется — как неприменимый дешёвый (ревью a82
+        // M1); явный `dependsOn` — тянется.
+        const fix = releaseFixGates(
+          repo.gates,
+          [...ran, ...config, ...pool.duplicates.map((d) => d.gate)],
+          cheap.run,
           [
-            { from, to: candidate },
-            { from, to: sha },
+            ...cheap.skipped,
+            ...gates.filter((g) => !ran.includes(g.id) && !config.has(g.id)).map((g) => g.id),
           ],
         );
-        const fix = releaseFixGates(repo.gates, [...ran, ...config], cheap.run, cheap.skipped);
         const dir = join(artifacts, 'integration');
-        const listed = fix.length > 0 || cheap.skipped.length > 0;
-        if (extra.length || listed) await mkdir(dir, { recursive: true });
+        if (extra.length || releaseFix) await mkdir(dir, { recursive: true });
         if (extra.length)
           await writeFile(
             join(dir, 'config-gates.json'),
             JSON.stringify({ reason: 'gate config changed', gates: extra }, null, 2),
           );
-        if (listed)
+        // Сдача исправления выпуска пишет список всегда (alpha.83), и пустой —
+        // с причиной: по артефакту видно, что шаг был.
+        if (releaseFix)
           await writeFile(
             join(dir, 'release-fix-gates.json'),
             JSON.stringify(
               {
                 reason: 'release fix: cheap gates of the repository',
                 gates: fix,
+                ...(fix.length
+                  ? {}
+                  : {
+                      empty: pool.candidates.length
+                        ? 'no cheap gate beyond the order applies to this change'
+                        : 'every cheap gate of the repository is already in the order',
+                    }),
                 ...(cheap.skipped.length ? { notApplicable: cheap.skipped } : {}),
+                ...(pool.duplicates.length ? { sameRunAsOrder: pool.duplicates } : {}),
               },
               null,
               2,
@@ -603,8 +650,12 @@ async function verify(
         for (const gate of order) {
           // Срок фазы — на каждый gate, как у своих (ревью alpha.80 L4).
           h.rearm();
-          const stage = config.has(gate.id) ? configGateStage(gate.id) : releaseFixStage(gate.id);
-          await kit.timed(at, stage, () => run(gate));
+          // Одна запись замеров на gate (alpha.83): стадия gate — своя, без
+          // обёртки поверх `integration-test:<gate>`.
+          await run(
+            gate,
+            config.has(gate.id) ? configGateStage(gate.id) : releaseFixStage(gate.id),
+          );
         }
       }
       await kit.consumers(at, cwd, sha, artifacts, signal);
@@ -614,7 +665,15 @@ async function verify(
       // сдачи. Поток solo (alpha.79) ревью сдачи не делает: независимое ревью
       // — у выпуска, один раз на принятой цели; чувствительная работа
       // (метки `sensitiveLabels`, alpha.81) проходит ревью сдачи и в solo.
-      if (handoverReviewOn(kit.policy, work.order.labels))
+      // Исправление выпуска (alpha.83, `work-seen.releaseFix`) — без ревью
+      // сдачи при любых метках: следом идёт раунд ревью выпуска.
+      if (
+        handoverReviewOn(
+          kit.policy,
+          work.order.labels,
+          kit.engine.read((v) => releaseFixWork(v, work.id)),
+        )
+      )
         await kit.review(at, work, cwd, target, sha, 'integration', artifacts, signal, context);
       // Регрессионные gates (alpha.76, R3) — после одобренного ревью, в том же
       // дереве и окружении, до CAS. Провал — обычный провал gate: writer

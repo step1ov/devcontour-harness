@@ -82,9 +82,11 @@ export function thinGate(
     artifacts: string;
     signal: AbortSignal;
     execution: Execution;
+    /** Стадия замеров первого запуска вместо `integration-test:<gate>` (alpha.83). */
+    stage?: string;
   },
 ) {
-  const { attempt, cwd, sha, gate, artifacts, signal, execution } = input;
+  const { attempt, cwd, sha, gate, artifacts, signal, execution, stage } = input;
   const environmental = (error: unknown) => {
     if (error instanceof GateTimeout) {
       const record = lastRecord(kit, attempt, gate.id, sha);
@@ -107,6 +109,8 @@ export function thinGate(
       execution,
       undefined,
       again ? lastRecord(kit, attempt, gate.id, sha)?.id : undefined,
+      undefined,
+      stage,
     ),
   );
 }

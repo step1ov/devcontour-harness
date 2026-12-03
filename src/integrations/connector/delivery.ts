@@ -18,6 +18,7 @@ import {
   type TaskMapping,
 } from './config.ts';
 import type { HistoryRecorder } from './history.ts';
+import { resolveTestId } from './bindings.ts';
 import { maskError, redactingTransport } from './redact.ts';
 import {
   legacyStatementSame,
@@ -108,9 +109,23 @@ const evidenceFor = (result: RunResult, m: TaskMapping['criteria'][number]) =>
       e.phase === 'integration' &&
       e.passed &&
       !e.consumer &&
-      (m.evidence === 'gate' ||
-        (e.tests ?? []).some((t) => t.id === m.testId && t.status === 'passed')),
+      (m.evidence === 'gate' || testcasePassed(e.tests ?? [], m.testId!)),
   );
+
+/**
+ * Прошёл ли testcase привязки в evidence: ID — точно или с приставкой
+ * classname, которой у привязки нет (или лишней, `resolveTestId`, P-ii1-6).
+ */
+const testcasePassed = (
+  tests: NonNullable<RunResult['evidence'][number]['tests']>,
+  testId: string,
+) => {
+  const id = resolveTestId(
+    tests.filter((t) => !t.opaque).map((t) => t.id),
+    testId,
+  );
+  return id !== undefined && tests.some((t) => t.id === id && t.status === 'passed');
+};
 
 /**
  * Почему testcase критерия не найден в evidence gate: отсутствует (с
@@ -120,8 +135,12 @@ export const testcaseMiss = (result: RunResult, gate: string, testId: string) =>
   const tests = result.evidence
     .filter((e) => e.gate === gate && e.phase === 'integration' && !e.consumer)
     .flatMap((e) => e.tests ?? []);
-  const same = tests.find((t) => t.id === testId);
-  if (same) return `testcase ${testId}: ${same.status}`;
+  const id = resolveTestId(
+    tests.filter((t) => !t.opaque).map((t) => t.id),
+    testId,
+  );
+  const same = id !== undefined ? tests.find((t) => t.id === id) : undefined;
+  if (same) return `testcase ${same.id}: ${same.status}`;
   const near = tests.find((t) => t.id.endsWith('.' + testId) || testId.endsWith('.' + t.id));
   return (
     `testcase ${testId} отсутствует в evidence gate ${gate}` +

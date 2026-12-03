@@ -563,6 +563,19 @@ export const executionPolicySchema = z.strictObject({
    */
   gateTimeoutFloorMs: z.number().int().min(1000).max(600_000).optional(),
   /**
+   * Предел ожидания первого вызова reviewer плана и контракта (мс,
+   * 0.1.0-alpha.83): вызов дольше останавливается и один раз повторяется
+   * новой сессией с прежним пределом `runTimeoutMs`; раунд не засчитывается
+   * (задержка провайдера, не ответ ревью). Нет поля — предел по размеру
+   * запроса (`reviewLatencyMs`: 2 мин + 20 с на каждые 40 КБ, не больше
+   * `runTimeoutMs`); 0 — без предела. Ненулевой предел — не меньше 10 с
+   * (ревью alpha.83): более короткий останавливал бы почти каждый ответ.
+   * Умолчание не подставляется в политику.
+   */
+  planReviewLatencyMs: z
+    .union([z.literal(0), z.number().int().min(10_000).max(86_400_000)])
+    .optional(),
+  /**
    * Обход зависших попыток controller: каждые `intervalMs` он оценивает
    * движение исполняющегося (вывод, команды, стадии, процессор дерева):
    * `quiet` — нет движения дольше `quietMs`, `stalled` — дольше `stalledMs`.
@@ -851,8 +864,11 @@ export const soloFlowOn = (policy: {
  * Независимое ревью сдачи (alpha.81). Вне потока solo — всегда; в solo —
  * только у чувствительной работы (метка из `review.passes.sensitiveLabels`,
  * без поля — `SENSITIVE_WORK_LABELS`): её сдача проходит то же ревью, что в
- * потоке works, второй проход — по режиму `sensitive`. Одно правило для
- * сдачи (`thinFlow.verify`), приёмки движка и проверки у получателя.
+ * потоке works, второй проход — по режиму `sensitive`. Работа-исправление
+ * выпуска (`releaseFix`, alpha.83: запись `work-seen.releaseFix`) в solo
+ * ревью сдачи не проходит при любых метках — сразу за ней идёт раунд ревью
+ * выпуска. Одно правило для сдачи (`thinFlow.verify`), приёмки движка и
+ * проверки у получателя.
  */
 export const handoverReviewOn = (
   policy: {
@@ -861,7 +877,10 @@ export const handoverReviewOn = (
     review?: { passes?: ReviewPassesPolicy | undefined } | undefined;
   },
   labels: readonly string[] | undefined,
-): boolean => !soloFlowOn(policy) || sensitiveLabelOf(policy.review?.passes, labels) !== undefined;
+  releaseFix = false,
+): boolean =>
+  !soloFlowOn(policy) ||
+  (!releaseFix && sensitiveLabelOf(policy.review?.passes, labels) !== undefined);
 
 /** Отказ `thinFlow: solo` вне тонкого режима (validate и doctor). */
 export const SOLO_OUTSIDE_THIN =

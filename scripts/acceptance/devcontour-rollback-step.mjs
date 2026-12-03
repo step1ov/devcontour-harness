@@ -20,6 +20,11 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
+
 const [step, dir, topology, letter] = process.argv.slice(2);
 const copy = process.env.DEVCONTOUR_COPY;
 if (step !== 'crash-review' || !dir || !topology || !letter || !copy) {

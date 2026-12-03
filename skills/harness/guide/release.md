@@ -127,7 +127,11 @@ The lead session rules (`lead begin`, roles of your commands, notes) are in
   work** (one per repository when they span several), its acceptance naming
   every finding — never one work per finding, and never fix one finding and
   rerun the review to see the next. Plan it like any task, then run
-  `review-release` again on the new target.
+  `review-release` again on the new target. Do not copy the labels of the
+  work it fixes: give it `security`, `auth` or `payments` only when the fix
+  itself changes authentication, authorization, security or payment code.
+  In the solo flow a fix work registered after a release review round has
+  no handover review whatever its labels (the next round reviews it).
   With a release docs step (`release.docs`), let that fix work also update
   the documentation its changes affect, and name it the docs work
   (`--docs-work <fix-id>` on `review-release` and `release done`). A work

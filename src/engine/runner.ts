@@ -1,6 +1,10 @@
 import { freshDiagnosis, repeatedDefect } from '../projections/lead-recovery.ts';
 import { silentGateOnSha } from '../verification/gates-at.ts';
-import { controllerTemp } from '../environment/controller-temp.ts';
+import {
+  controllerTemp,
+  controllerTempSweepDisabled,
+  sweepControllerTemp,
+} from '../environment/controller-temp.ts';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
@@ -86,6 +90,8 @@ import {
   writeGuardActive,
   blockingOf,
   mergePasses,
+  rejectSummary,
+  strictMissedOf,
   needsSecondPass,
   refutePromptText,
   refuteResultSchema,
@@ -505,8 +511,13 @@ export async function copyNoFollow(from: string, to: string, seen: Stats): Promi
   }
 }
 
+/** Уборка корней controller уже запущена этим процессом (alpha.83). */
+let controllerTempSwept = false;
+
 /** Каталог выходов проекта, рабочий в копии проверок reviewer (P13b-4). */
 const SCRATCH_DIR = '.artifacts';
+/** Общепринятый каталог отчётов проекта, рабочий в копии проверок (P-ii1-3). */
+const REPORTS_DIR = '.reports';
 /** Файлы рабочего каталога выходов больше этого в копию не переносятся. */
 const SCRATCH_FILE_LIMIT = 1024 * 1024;
 
@@ -768,6 +779,11 @@ export class Runner {
     this.sweep.start();
     // Брошенные копии проверок прежнего controller (ревью A1 L4).
     void this.sweepProbeCopies();
+    // Брошенные корни controller в `/tmp` (alpha.83): один раз на процесс.
+    if (!controllerTempSwept && !controllerTempSweepDisabled()) {
+      controllerTempSwept = true;
+      void sweepControllerTemp().catch(() => undefined);
+    }
     // Группы, оставшиеся замороженными после гибели прежнего controller
     // посреди остановки (ревью alpha.78 M2).
     void reapFrozenGroups().catch(() => undefined);
@@ -3334,12 +3350,29 @@ export class Runner {
    * до удаления. В сомнении дерево остаётся: отказ назван поимённо и не срывает
    * остальные деревья. Один запуск на каталог состояния; `dryRun` ничего не пишет.
    */
-  async cleanupWorktrees({ dryRun = false }: { dryRun?: boolean } = {}) {
+  async cleanupWorktrees({
+    dryRun = false,
+    tempBase,
+  }: {
+    dryRun?: boolean;
+    /** Каталог корней controller для уборки (тесты); нет — системный, если уборка не выключена. */
+    tempBase?: string;
+  } = {}) {
     const unlock = dryRun
       ? undefined
       : await lockCleanup(join(this.options.stateDir, 'worktree-cleanup.lock'));
     try {
-      return await this.sweepWorktrees(dryRun);
+      const data = await this.sweepWorktrees(dryRun);
+      // Брошенные корни controller (alpha.83): та же команда уборки.
+      const temp =
+        tempBase !== undefined || !controllerTempSweepDisabled()
+          ? await sweepControllerTemp({
+              dryRun,
+              legacy: true,
+              ...(tempBase ? { base: tempBase } : {}),
+            }).catch(() => undefined)
+          : undefined;
+      return { ...data, ...(temp ? { controllerTemp: temp } : {}) };
     } finally {
       await unlock?.();
     }
@@ -3528,6 +3561,11 @@ export class Runner {
     recheck?: string,
     /** Каталог лога повтора: у запуска после падения исполнителя — свой. */
     recheckDir = 'recheck',
+    /**
+     * Стадия замеров вместо `<фаза>-test:<gate>` (alpha.83): gate сдачи
+     * вне поручения записывается один раз под своей стадией.
+     */
+    label?: string,
   ) {
     // Время проверок потребителя — отдельная стадия: в метриках области оно
     // не смешивается с собственными gates поручения. Повтор — тоже своя
@@ -3536,7 +3574,7 @@ export class Runner {
       ? `${phase}-consumer:${consumer.repositoryId}:${gate.id}`
       : recheck
         ? `${phase}-recheck:${gate.id}`
-        : `${phase}-test:${gate.id}`;
+        : (label ?? `${phase}-test:${gate.id}`);
     await this.timed(attempt, stage, () =>
       this.runOneGate(
         attempt,
@@ -4329,14 +4367,33 @@ export class Runner {
         .filter((r) => r && !r.startsWith('..') && !isAbsolute(r))
         .map((r) => r.split(sep).join('/'));
       const normal = (r: string) => relative(cwd, resolve(cwd, r)).split(sep).join('/');
+      // Каталог пути отчёта — рабочий, только если он не отслеживается git
+      // (ревью alpha.83): отслеживаемый каталог пакета (`packages/web` для
+      // `packages/web/junit.xml`) рабочим не становится — его `dist` иначе
+      // стал бы пустым каталогом вместо копии выходов сборки.
+      const reportDirs: string[] = [];
+      for (const d of new Set(reportPaths.map((r) => dirname(r)))) {
+        if (!d || d === '.') continue;
+        if (!(await git(checkout, 'ls-tree', '--name-only', 'HEAD', '--', d).catch(() => '')))
+          reportDirs.push(d);
+      }
       const scratchPaths = [
         SCRATCH_DIR,
+        // Каталог отчётов проекта и неотслеживаемые каталоги путей JUnit gates
+        // (P-ii1-3, alpha.83): репортеры проекта и проверки с настоящими
+        // сервисами пишут туда не только отчёт gate (JUnit своих наборов,
+        // квитанции сервисов) — ссылка на кандидата давала EPERM.
+        REPORTS_DIR,
+        ...reportDirs,
         ...outputs.map(normal).filter((r) => r && !r.startsWith('..') && !isAbsolute(r)),
       ];
       // Рабочий каталог выходов (P13b-4): в пилоте 13b 9 из 10 ревью получали
       // EPERM, когда проба писала в `.artifacts/acceptance/…` или
       // `.last-run.json` Playwright — через ссылку на кандидата.
+      // Пакеты (`node_modules`) рабочим каталогом не становятся, даже под
+      // каталогом выходов или отчётов: их элементы — ссылки, как всегда.
       const underScratch = (m: string) =>
+        !m.split('/').includes('node_modules') &&
         scratchPaths.some((p) => m === p || m.startsWith(p + '/'));
       // Выходы сборки и генерации (P14a-8, alpha.79): проба reviewer
       // пересобирает их (`prisma generate` удаляет и пишет
@@ -4359,7 +4416,10 @@ export class Runner {
       // машины мал; не перенесённое записано в probe-copy.json и review.json.
       const budget = { files: 0, bytes: 0 };
       const dropped: ProbeCopyDropped = { count: 0, bytes: 0, entries: [] };
+      /** Все не перенесённые пути (в `dropped.entries` — не больше 50). */
+      const droppedPaths: string[] = [];
       const drop = (path: string, reason: ProbeCopyDropReason, bytes = 0) => {
+        droppedPaths.push(path);
         dropped.count++;
         dropped.bytes += bytes;
         if (dropped.entries.length < 50) dropped.entries.push({ path, reason });
@@ -4419,6 +4479,66 @@ export class Runner {
           budget.bytes += st.size;
         } else drop(m, 'changed', st.size);
       };
+      // Ссылки workspace в `node_modules` (P-ii1-3, alpha.83): pnpm, npm и
+      // yarn связывают пакеты монорепозитория ссылкой на их каталог в дереве
+      // (`node_modules/@acme/lib -> ../../packages/lib`). Ссылка на элемент
+      // кандидата уводила разрешение модулей из копии в исходники кандидата:
+      // два экземпляра пакета, сборка копии не видна потребителю, tsc с
+      // project references видит файлы вне проекта. Ссылка, которая в
+      // кандидате ведёт в его отслеживаемый каталог вне `node_modules`, в
+      // копии ведёт в тот же каталог копии (относительной ссылкой); прочие
+      // пакеты — по-прежнему ссылки на кандидата (хранилище `.pnpm`).
+      // Ссылки workspace ставятся после всех элементов (ревью alpha.83): если
+      // что-то под каталогом пакета не перенесено (предел копии выходов,
+      // `dropped`), пакет копии неполон — тогда ссылка на кандидата, как прежде.
+      const realCwd = await realpath(cwd);
+      const deferred: string[] = [];
+      const workspaceTarget = async (m: string): Promise<string | undefined> => {
+        const st = await lstat(join(cwd, m)).catch(() => undefined);
+        if (!st?.isSymbolicLink()) return undefined;
+        const target = await realpath(join(cwd, m)).catch(() => undefined);
+        if (!target) return undefined;
+        const rel = relative(realCwd, target);
+        if (!rel || rel.startsWith('..') || isAbsolute(rel)) return undefined;
+        const parts = rel.split(sep);
+        if (parts.includes('node_modules') || parts[0] === '.git') return undefined;
+        // Только каталог, который уже есть в копии (отслеживаемый): иначе ссылка повисла бы.
+        const own = await lstat(join(checkout, rel)).catch(() => undefined);
+        return own?.isDirectory() ? rel : undefined;
+      };
+      const workspaceLink = async (m: string) => {
+        const rel = await workspaceTarget(m);
+        const partial =
+          rel &&
+          droppedPaths.some((d) => d === rel || d.startsWith(rel + '/') || rel.startsWith(d + '/'));
+        if (
+          rel &&
+          !partial &&
+          (await link(relative(dirname(join(checkout, m)), join(checkout, rel)), join(checkout, m)))
+        )
+          return;
+        await link(join(cwd, m), join(checkout, m));
+      };
+      /** Элемент `node_modules`: ссылка workspace (позже), каталог области `@scope` или ссылка на кандидата. */
+      const moduleEntry = async (m: string) => {
+        if (await workspaceTarget(m)) {
+          deferred.push(m);
+          return;
+        }
+        const st = await lstat(join(cwd, m)).catch(() => undefined);
+        if (st?.isDirectory() && basename(m).startsWith('@')) {
+          const entries = await readdir(join(cwd, m)).catch(() => [] as string[]);
+          const linked = await Promise.all(entries.map((e) => workspaceTarget(m + '/' + e)));
+          if (linked.some(Boolean)) {
+            await mkdir(join(checkout, m));
+            for (const [i, e] of entries.entries())
+              if (linked[i]) deferred.push(m + '/' + e);
+              else await link(join(cwd, m, e), join(checkout, m, e));
+            return;
+          }
+        }
+        await link(join(cwd, m), join(checkout, m));
+      };
       const place = async (m: string): Promise<boolean> => {
         if (reportPaths.includes(m)) return false;
         const st = await lstat(join(cwd, m)).catch(() => undefined);
@@ -4464,6 +4584,7 @@ export class Runner {
             }
             if (holds(child) || (!modules && fresh(child))) await place(child);
             else if (underScratch(child)) await scratch(child);
+            else if (modules) await moduleEntry(child);
             else await link(join(cwd, child), join(checkout, child));
           }
           return true;
@@ -4477,6 +4598,7 @@ export class Runner {
         await mkdir(dirname(join(checkout, m)), { recursive: true });
         if (await place(m)) linked.push(m);
       }
+      for (const m of deferred) await workspaceLink(m);
       if (linked.length)
         await writeFile(
           join(checkout, '.git', 'info', 'exclude'),
@@ -4612,7 +4734,7 @@ export class Runner {
         // Срок вызова инструмента покрывает и самый долгий gate (P14a-8).
         runCapMs: probeRunCapMs(limits.commandTimeoutMs, budgetMs, spec.gates),
       } satisfies ProbeServer,
-      prompt: `Run checks with the ${probeTool} tool (argv, no shell; ${probeCwd ? 'checks run in a disposable writable copy of the same commit, discarded after your review — your verdict is about the candidate' : 'sources are read-only'}, temporary files go to TMPDIR). The controller stops each command after ${seconds(limits.commandTimeoutMs)} s and all checks share ${seconds(budgetMs)} s; ${seconds(limits.reserveMs)} s stay reserved for your verdict. A declared gate run is stopped after its own policy time limit instead, within the shared budget. A timeout is an observation about that command on that input, not proof of a defect: name the input and the limit if you report it, and give your verdict with what you have when the budget runs out. When a finding rests on a run, put its runId into reproduction.run.${spec.gates?.length ? ' ' + gateProbePrompt(spec.gates) : ''}`,
+      prompt: `Run checks with the ${probeTool} tool (argv, no shell; ${probeCwd ? 'checks run in a disposable writable copy of the same commit, discarded after your review — your verdict is about the candidate' : 'sources are read-only'}, temporary files go to TMPDIR). The controller stops each command after ${seconds(limits.commandTimeoutMs)} s and all checks share ${seconds(budgetMs)} s; ${seconds(limits.reserveMs)} s stay reserved for your verdict. A declared gate run is stopped after its own policy time limit instead, within the shared budget. A timeout is an observation about that command on that input, not proof of a defect: name the input and the limit if you report it, and give your verdict with what you have when the budget runs out. When a finding rests on a run, put its runId into reproduction.run.${spec.gates?.length ? ' ' + gateProbePrompt(spec.gates, !!probeCwd) : ''}`,
     };
   }
 
@@ -4834,7 +4956,7 @@ export class Runner {
               notes: this.notes(attempt, true, input.sha),
             }) +
             '\n\n' +
-            refutePromptText(blocking, choice.mode),
+            refutePromptText(blocking, choice.mode, { strict: strictMissedOf(choice) }),
           outputSchema: refuteOutputSchema,
           timeoutMs: input.remaining,
         },
@@ -4884,13 +5006,23 @@ export class Runner {
         t.to === 'open' &&
         input.history.findings.find((f) => f.id === t.id)?.severity === 'blocking',
     );
+    // Работа с чувствительной меткой (ревью alpha.83 S3): пропущенная
+    // находка без исполненной команды остаётся блокирующей.
     const merged = mergePasses(
       { approved: first.approved, findings: first.findings, reopened },
       parsed.data,
       choice.mode,
+      { strict: strictMissedOf(choice) },
     );
+    // Отказ после одобрившего первого прохода (alpha.83): причина — свои
+    // блокирующие находки, а не сводка одобрения.
     const next = checkCodeReview(
-      { ...first, approved: merged.approved, findings: merged.findings },
+      {
+        ...first,
+        approved: merged.approved,
+        findings: merged.findings,
+        ...(first.approved && !merged.approved ? { summary: rejectSummary(merged.findings) } : {}),
+      },
       input.history,
       { runId: attempt.id, phase: input.phase, sha: input.sha },
       { redact: response.redact },
@@ -4915,6 +5047,7 @@ export class Runner {
           basis: response.redact(r.basis).slice(0, 4000),
         })),
         missed: merged.missed,
+        ...(merged.advisory ? { advisory: merged.advisory } : {}),
         overturned: !first.approved && merged.approved,
         log,
       },
@@ -6171,6 +6304,7 @@ function passesText(passes: ReviewPassesRecord | undefined) {
     ` [второй проход: подтверждено ${passes.confirmed} из ${passes.first}` +
     (passes.refuted.length ? `, снято ${passes.refuted.length}` : '') +
     (passes.missed ? `, пропущено первым ${passes.missed}` : '') +
+    (passes.advisory ? `, без исполненной проверки (заметки) ${passes.advisory}` : '') +
     (passes.overturned ? '; отказ первого прохода снят' : '') +
     ']'
   );

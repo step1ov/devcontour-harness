@@ -45,6 +45,11 @@ import {
   writeReport,
 } from './package-lib.mjs';
 
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
+
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
@@ -90,6 +95,7 @@ const env = {
   TMPDIR: join(work, 'tmp'),
   LANG: 'C.UTF-8',
   NODE_OPTIONS: trace.nodeOptions,
+  HARNESS_TEMP_SWEEP: 'off',
 };
 mkdirSync(env.TMPDIR);
 const leakedKeys = Object.keys(env).filter((k) => /RELAY|HINDSIGHT|MEMORY|API_KEY|TOKEN/i.test(k));

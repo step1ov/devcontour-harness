@@ -15,6 +15,13 @@ export const THIN_WRITER_TEXT =
   'Thin mode: this is the one writer session for the whole work order, and it will be resumed with the controller findings if a handover is rejected. Work like a developer in this worktree: run the gates listed above yourself (the exact commands; only these), fix what fails and repeat until they pass, then hand back (completed=true). The harness commits your worktree, merges it into the current target on a clean checkout (untracked and ignored files such as build output do not travel), reruns these gates there and asks one independent review. Do not switch branches or rewrite history.';
 
 /**
+ * Исправление выпуска добавило настройку не везде (alpha.83): писатель
+ * обновляет каждое место, где она живёт.
+ */
+export const RELEASE_FIX_SETTING_TEXT =
+  'When your fix adds or changes a setting (an environment variable, a config key, a flag or a default), update every place it lives in the same handover: the environment example, the compose and deploy files, the config schema and its validation, the docs and the tests; the release review checks every such place.';
+
+/**
  * Правило потока solo (alpha.79) в запросе новой сессии вместо
  * `THIN_WRITER_TEXT`: ревью сдачи нет, тяжёлые наборы исполнитель гоняет сам.
  * `thread` — сессия нити репозитория (весь выпуск), иначе — своя у работы
@@ -22,13 +29,16 @@ export const THIN_WRITER_TEXT =
  * командами (замаскированными). `sensitive` — чувствительная метка работы
  * (alpha.81): её сдача проходит независимое ревью, как в потоке works.
  * `releaseFix` — работа-исправление выпуска (alpha.82): дешёвые gates
- * репозитория вне поручения, которые сдача исполнит; их нет в `heavy`.
+ * репозитория вне поручения, которые сдача исполнит; их нет в `heavy`; с
+ * alpha.83 — и правило «настройку — во все места» (`RELEASE_FIX_SETTING_TEXT`).
  */
 export function soloWriterText(
   thread: boolean,
   heavy: readonly { id: string; command: readonly string[] }[],
   sensitive?: string,
   releaseFix?: readonly { id: string; command: readonly string[] }[],
+  /** Правило «настройку — во все места» (alpha.83); по умолчанию — у `releaseFix`. */
+  settingNote: boolean = releaseFix !== undefined,
 ): string {
   const commands = (gates: readonly { id: string; command: readonly string[] }[]) =>
     gates
@@ -39,7 +49,7 @@ export function soloWriterText(
     thread
       ? 'Solo flow: you own the whole release in this repository. This is the one writer session for it: it is resumed after a rejected handover and again for every later work order of this release in this repository (release-review fixes included), in this same worktree.'
       : 'Solo flow: this is the one writer session for this work order; it is resumed with the reason if a handover is rejected.',
-    `Your attempt environment has real services: ports, the compose project and test secrets (read HARNESS_ATTEMPT_ENV_FILE). Work like a developer in this worktree: run the gates listed above yourself (the exact commands), and before you hand back also run the heavy suites that your change touches (end-to-end, browser, full integration) yourself and fix what fails. The harness commits your worktree, merges it into the current target on a clean checkout (untracked and ignored files such as build output do not travel), reruns the gates listed above there and ${sensitive ? `asks an independent review of the handover (this work order is labelled "${sensitive}": sensitive works are reviewed at every handover, also in the solo flow); the full gates and the release review still run once, at release` : 'accepts without a review of the handover; the full gates and the independent review run once, at release'}. If your change touches the definition of another gate (its runner config such as playwright.config.ts, a --config file it names, or the package.json script it runs), the harness also runs that gate at the handover, and its failure comes back to you with its tail.${releaseFix ? ' The release review of this release has already run, so this handover counts as a release fix: at it the harness also runs every cheap check of this repository that your gates do not cover and that applies to your change' + (releaseFix.length ? ` (${commands(releaseFix)})` : '') + '; run them yourself too before you hand back, and fix what fails.' : ''} Hand back (completed=true) only when your gates and the heavy suites you ran pass. Do not switch branches or rewrite history.`,
+    `Your attempt environment has real services: ports, the compose project and test secrets (read HARNESS_ATTEMPT_ENV_FILE). Work like a developer in this worktree: run the gates listed above yourself (the exact commands), and before you hand back also run the heavy suites that your change touches (end-to-end, browser, full integration) yourself and fix what fails. The harness commits your worktree, merges it into the current target on a clean checkout (untracked and ignored files such as build output do not travel), reruns the gates listed above there and ${sensitive ? `asks an independent review of the handover (this work order is labelled "${sensitive}": sensitive works are reviewed at every handover, also in the solo flow); the full gates and the release review still run once, at release` : 'accepts without a review of the handover; the full gates and the independent review run once, at release'}. If your change touches the definition of another gate (its runner config such as playwright.config.ts, a --config file it names, or the package.json script it runs), the harness also runs that gate at the handover, and its failure comes back to you with its tail.${releaseFix ? ' The release review of this release has already run, so this handover counts as a release fix: at it the harness also runs every cheap check of this repository that your gates do not cover and that applies to your change' + (releaseFix.length ? ` (${commands(releaseFix)})` : '') + '; run them yourself too before you hand back, and fix what fails.' : ''}${settingNote ? ' ' + RELEASE_FIX_SETTING_TEXT : ''} Hand back (completed=true) only when your gates and the heavy suites you ran pass. Do not switch branches or rewrite history.`,
     heavy.length
       ? 'Other checks of this repository (heavy suites; run the ones your change touches): ' +
         commands(heavy)

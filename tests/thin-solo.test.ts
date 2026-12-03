@@ -918,3 +918,211 @@ test('поток works (alpha.82): раунд ревью выпуска не д�
     JSON.stringify(stages(first!)),
   );
 });
+
+// alpha.83: дешёвый gate с тем же запуском (команда и каталог), что gate
+// поручения, на сдаче исправления не повторяется; шаг пишет список и пустым
+// — с причиной; gate сдачи вне поручения — одна запись замеров.
+test('solo (alpha.83): дешёвый gate с той же командой, что gate поручения, не повторяется; пустой список — артефакт с причиной', async () => {
+  const lint = [process.execPath, '-e', "console.log('lint ok')"];
+  const ctx = solo({
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates.push(
+        { id: 'lint', kind: 'check', command: lint },
+        { id: 'lint-copy', kind: 'check', command: lint },
+      );
+    },
+    graph: (g: Record<string, any>) => {
+      for (const o of g.orders) o.gates = ['unit', 'lint'];
+    },
+    scenario: {
+      writer: [rec(implement()), rec(implement({ 'src/bye.js': bye }))],
+      reviewer: approve(),
+    },
+  });
+  releaseRound(ctx);
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.deepEqual(ranGate(a!, 'lint-copy'), [], 'тот же запуск — не повторяется');
+  assert.equal(ranGate(a!, 'lint').length, 1);
+  assert.doesNotMatch(ctx.prompt(0), /lint-copy/, 'исполнителю не назван');
+  const record = JSON.parse(
+    readFileSync(
+      join(
+        dirname(dirname(a!.worktree!)),
+        'artifacts',
+        a!.id,
+        'integration',
+        'release-fix-gates.json',
+      ),
+      'utf8',
+    ),
+  );
+  assert.deepEqual(record, {
+    reason: 'release fix: cheap gates of the repository',
+    gates: [],
+    empty: 'every cheap gate of the repository is already in the order',
+    sameRunAsOrder: [{ gate: 'lint-copy', of: 'lint' }],
+  });
+});
+
+// Ревью alpha.83 B3: двойник gate поручения, пропущенного как неприменимый
+// (`when.paths` не задет), на сдаче исправления исполняется — его запуска не было.
+test('solo (ревью alpha.83 B3): дешёвый двойник неприменимого gate поручения исполняется на сдаче исправления', async () => {
+  const lint = [process.execPath, '-e', "console.log('lint ok')"];
+  const ctx = solo({
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates.push(
+        { id: 'lint', kind: 'check', command: lint, when: { paths: ['docs/**'] } },
+        { id: 'lint-copy', kind: 'check', command: lint },
+      );
+    },
+    graph: (g: Record<string, any>) => {
+      for (const o of g.orders) o.gates = ['unit', 'lint'];
+    },
+    scenario: {
+      writer: [rec(implement()), rec(implement({ 'src/bye.js': bye }))],
+      reviewer: approve(),
+    },
+  });
+  releaseRound(ctx);
+  await ctx.run();
+  // Первая работа: зелёного SHA у lint нет — он исполняется, двойник — нет.
+  const [a] = ctx.attempts('add-greeting');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.equal(ranGate(a!, 'lint').length, 1);
+  assert.deepEqual(ranGate(a!, 'lint-copy'), [], 'тот же запуск исполнен — не повторяется');
+  // Вторая: docs/ не задеты, lint прошёл — свой lint неприменим, двойник исполняется.
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(b!.status, 'succeeded', b!.error);
+  assert.deepEqual(
+    ranGate(b!, 'lint'),
+    [],
+    'docs/ не задеты — свой lint неприменим и неявной предпосылкой не исполняется',
+  );
+  assert.equal(ranGate(b!, 'lint-copy').at(-1)?.passed, true, 'двойник исполнен');
+  assert.ok(
+    stages(b!).includes('integration-gate-release-fix:lint-copy'),
+    JSON.stringify(stages(b!)),
+  );
+  const record = JSON.parse(
+    readFileSync(
+      join(
+        dirname(dirname(b!.worktree!)),
+        'artifacts',
+        b!.id,
+        'integration',
+        'release-fix-gates.json',
+      ),
+      'utf8',
+    ),
+  );
+  assert.deepEqual(record.gates, [{ gate: 'lint-copy' }]);
+  assert.equal(record.sameRunAsOrder, undefined);
+});
+
+test('solo (alpha.83): gate сдачи исправления — одна запись замеров под своей стадией', async () => {
+  const ctx = releaseFixCtx();
+  releaseRound(ctx);
+  await ctx.run();
+  const [first, second] = ctx.attempts('add-greeting');
+  for (const x of [first!, second!]) {
+    const s = stages(x);
+    assert.equal(
+      s.filter((t) => t === 'integration-gate-release-fix:env-check').length,
+      1,
+      JSON.stringify(s),
+    );
+    assert.equal(s.includes('integration-test:env-check'), false, JSON.stringify(s));
+    assert.equal(
+      s.filter((t) => t === 'integration-test:unit').length,
+      1,
+      'свой gate — как прежде',
+    );
+  }
+});
+
+// alpha.83: исправление выпуска (работа, впервые зарегистрированная после
+// раунда ревью выпуска её репозитория) в solo ревью сдачи не проходит при
+// любых метках — сразу за ней идёт раунд выпуска. Признак записан при
+// регистрации (`work-seen.releaseFix`); сдача, приёмка движка и проверка
+// получателя читают его одинаково.
+test('solo (alpha.83): исправление выпуска с меткой auth — без ревью сдачи; признак записан при регистрации; получатель согласован', async () => {
+  const ctx = solo({
+    graph: (g: Record<string, any>) => {
+      for (const o of g.orders) o.labels = ['auth'];
+    },
+    scenario: {
+      writer: [rec(implement()), rec(implement({ 'src/bye.js': bye }))],
+      reviewer: approve(),
+    },
+  });
+  releaseRound(ctx);
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.equal(b!.status, 'succeeded', b!.error);
+  for (const x of [a!, b!])
+    assert.equal(
+      x.evidence.some((e) => e.kind === 'review'),
+      false,
+      'исправление выпуска: ревью сдачи нет',
+    );
+  assert.equal(ctx.calls('codex', 'reviewer'), 1, 'reviewer — только ревью плана');
+  const seen = ctx
+    .h()
+    .engine.read((v) => v.local('work-seen', WORKSPACE_OWNER, 'add-greeting')?.releaseFix);
+  assert.equal(seen, 'release-round-1', 'признак — ID раунда при регистрации');
+  // Текст писателю: о ревью сдачи молчит; настройка — во все места.
+  assert.doesNotMatch(ctx.prompt(0), /sensitive works are reviewed at every handover/);
+  assert.match(ctx.prompt(0), /update every place it lives in the same handover/);
+  const { result, order } = ctx.h().engine.read((v) => ({
+    result: runResult(v.attempts('add-greeting')[0]!, '0.1.0-test'),
+    order: v.work('add-greeting')!.order,
+  }));
+  const context = (releaseFix?: boolean) => ({
+    order,
+    graphId: ctx.graph.id,
+    contracts: [],
+    policy: ctx.policy,
+    contextDigest: null,
+    ...(releaseFix !== undefined ? { releaseFix } : {}),
+  });
+  const review = (p: string[]) => p.filter((x) => /independent-review/.test(x));
+  assert.deepEqual(review(resultProblems(result, context(true))), [], 'получатель знает признак');
+  assert.ok(
+    review(resultProblems(result, context())).length > 0,
+    'без признака у получателя чувствительная работа требует ревью',
+  );
+});
+
+test('solo (alpha.83): работа, зарегистрированная до раунда ревью выпуска, исправлением не становится — ревью сдачи по метке', async () => {
+  const ctx = solo({
+    graph: (g: Record<string, any>) => {
+      g.orders[0].labels = ['auth'];
+      g.orders.pop();
+    },
+    scenario: { writer: [rec(implement())], reviewer: approve() },
+  });
+  // Регистрация графа без исполнения: раунд выпуска появляется позже.
+  const h = ctx.open();
+  h.engine.register(ctx.graph, { trusted: () => false, reachable: () => true });
+  h.close();
+  releaseRound(ctx);
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.equal(
+    ctx.h().engine.read((v) => v.local('work-seen', WORKSPACE_OWNER, 'add-greeting')?.releaseFix),
+    undefined,
+  );
+  assert.ok(
+    a!.evidence.some((e) => e.kind === 'review' && e.passed),
+    'основная работа с меткой auth — ревью сдачи',
+  );
+  // Правило «настройку — во все места» — по тому же признаку, что ревью:
+  // основная работа его не получает; дешёвые gates раунда — как прежде.
+  assert.doesNotMatch(ctx.prompt(0), /update every place it lives/);
+  assert.match(ctx.prompt(0), /counts as a release fix/);
+});

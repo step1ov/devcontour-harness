@@ -90,6 +90,12 @@ export interface GatesAtInput {
    */
   failFast?: boolean;
   /**
+   * Gates, покрытые другим gate этой же проверки (alpha.83,
+   * `coveredSkips`): не исполняются и названы в `covered` результата —
+   * их исход даёт покрывающий gate. Покрывающий gate сам в списке не стоит.
+   */
+  covered?: readonly { gate: string; by: string; reason: string }[];
+  /**
    * Переход живости проверки по обходу зависших (`stallSweep`), в обоих
    * режимах: при `report` — единственный путь узнать о зависании до конца
    * проверки. Нагрузка — как у события `attempt.liveness`.
@@ -147,6 +153,8 @@ export interface GatesAtResult {
    * исход неизвестен. Нет поля — исполнены все.
    */
   skipped?: string[];
+  /** Gates, не исполненные как покрытые другим gate проверки (`covered` входа). */
+  covered?: { gate: string; by: string; reason: string }[];
   /**
    * Проверка прервана сигналом вызывающего или своим пределом времени
    * (`runTimeoutMs`): `gate` — исполнявшийся в тот момент, следующие gates не
@@ -280,6 +288,8 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
   const warnings: string[] = [];
   const failed = new Set<string>();
   const skipped: string[] = [];
+  const coveredBy = new Map((input.covered ?? []).map((c) => [c.gate, c]));
+  const covered: NonNullable<GatesAtResult['covered']> = [];
   let interrupted: GatesAtResult['interrupted'];
   /** Прерывание сигналом или пределом проверки, не обходом зависших. */
   const interruption = () => {
@@ -468,6 +478,13 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
                 });
                 continue;
               }
+              // Покрытый gate (alpha.83): его команду исполняет другой gate
+              // этой проверки; исход — у покрывающего.
+              const cover = coveredBy.get(gate.id);
+              if (cover && gates.some((g) => g.id === cover.by) && !coveredBy.has(cover.by)) {
+                covered.push({ ...cover });
+                continue;
+              }
               const blocked = explicitPrerequisites(repo.gates, gate.id).filter((g) =>
                 failed.has(g),
               );
@@ -608,6 +625,7 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
     ...(failures.length ? { failure: failures[0] } : {}),
     failures,
     ...(skipped.length ? { skipped } : {}),
+    ...(covered.length ? { covered } : {}),
     ...(interrupted ? { interrupted } : {}),
     ...(warnings.length ? { warnings } : {}),
   };

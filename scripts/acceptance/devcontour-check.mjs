@@ -63,6 +63,11 @@ import {
   writeReport,
 } from './package-lib.mjs';
 
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
+
 const DEFAULT_COMMIT = 'e26f8f4385bb0077b7abf8ff1ce019a2c5baa3f5';
 const HARNESS_TESTS = [
   'tests/harness-host.test.ts',

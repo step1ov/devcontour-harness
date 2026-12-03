@@ -31,6 +31,7 @@ import {
   type ReviewPassesRecord,
   blockingOf,
   mergePasses,
+  rejectSummary,
   needsSecondPass,
   refutePromptText,
   refuteResultSchema,
@@ -395,35 +396,40 @@ export async function reviewBranch(
   const cwd = join(trees, 'worktree');
   await mkdir(dirname(cwd), { recursive: true });
 
-  const prompt = [
-    release
-      ? 'You independently review a release before it is declared done: the accepted target of all works of this release. Do not edit files. Every work already passed its own gates and per-attempt review; your job is the release as a whole against the RELEASE CONTRACT below: the orders and their acceptance criteria, the briefs, the owner answers and answer documents, and the deploy topology. Check that what the tests exercised is what production will run: production routing and environment (gateway/proxy configs, production env files, public URLs of media, uploads and API) must route every user-visible path the works added, not only the API port the tests called directly. A missing or inconsistent production route, env value or deploy step is a blocking finding. Report concrete findings with path, line, rule, consequence and evidence.'
-      : 'You independently review an already written branch: code written outside the harness. Do not edit files. This is a technical review, not acceptance. Reject missing tests, weakened tests or checks, policy changes and unsafe changes. Report concrete findings with path, line, rule, consequence and evidence.',
-    `Role: ${role}. Repository: ${repo.id}. Author: ${author}. Review subject round ${round}.`,
-    `Base ${input.base} (${base}); merge base ${mergeBase}; head ${input.head} (${head}); ${commits} commits, ${names.length} files. The working directory is a detached checkout of head.`,
-    gates
-      ? `Gates run by the controller on head (harness gates ${gates.id}, ${gates.at}): ` +
-        JSON.stringify({ passed: gates.passed, gates: gates.gates })
-      : 'No controller gate results are recorded for head; gates were not run by the harness for this review.',
-    open.length
-      ? 'Previous open findings. For each, report its state in `previous` (closed, open or withdrawn) with a concrete basis' +
-        (release ? RELEASE_PREVIOUS_TEXT : '') +
-        ': ' +
-        JSON.stringify(open.map((f) => ({ id: f.id, severity: f.severity, message: f.message })))
-      : '',
-    delta ? releaseDeltaText(delta, last!.round) : '',
-    contract?.prompt ?? '',
-    release ? FAILURE_PATHS_RELEASE_TEXT : '',
-    release ? RELEASE_REVIEW_COMPLETENESS_TEXT : '',
-    release ? PLAIN_CHECKOUT_RELEASE_TEXT : '',
-    'Report execution.commands or an empty list with execution.noCommandsReason. Findings need a message; use null where a field does not apply.',
-    names.length
-      ? 'Exact diff to review:\n' + diff
-      : 'There are no changes between the release base and head in this repository (the release changed nothing here): review the accepted tree at head against the release contract and approve only if it already satisfies every criterion.',
-    'No secrets in output. Explain actions and evidence, not private reasoning.',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  // Запрос; `angle` — раздел второго независимого первого прохода (alpha.83)
+  // перед diff: тот же договор, другой угол. Первый проход — без него.
+  const assemble = (angle?: string) =>
+    [
+      release
+        ? 'You independently review a release before it is declared done: the accepted target of all works of this release. Do not edit files. Every work already passed its own gates and per-attempt review; your job is the release as a whole against the RELEASE CONTRACT below: the orders and their acceptance criteria, the briefs, the owner answers and answer documents, and the deploy topology. Check that what the tests exercised is what production will run: production routing and environment (gateway/proxy configs, production env files, public URLs of media, uploads and API) must route every user-visible path the works added, not only the API port the tests called directly. A missing or inconsistent production route, env value or deploy step is a blocking finding. Report concrete findings with path, line, rule, consequence and evidence.'
+        : 'You independently review an already written branch: code written outside the harness. Do not edit files. This is a technical review, not acceptance. Reject missing tests, weakened tests or checks, policy changes and unsafe changes. Report concrete findings with path, line, rule, consequence and evidence.',
+      `Role: ${role}. Repository: ${repo.id}. Author: ${author}. Review subject round ${round}.`,
+      `Base ${input.base} (${base}); merge base ${mergeBase}; head ${input.head} (${head}); ${commits} commits, ${names.length} files. The working directory is a detached checkout of head.`,
+      gates
+        ? `Gates run by the controller on head (harness gates ${gates.id}, ${gates.at}): ` +
+          JSON.stringify({ passed: gates.passed, gates: gates.gates })
+        : 'No controller gate results are recorded for head; gates were not run by the harness for this review.',
+      open.length
+        ? 'Previous open findings. For each, report its state in `previous` (closed, open or withdrawn) with a concrete basis' +
+          (release ? RELEASE_PREVIOUS_TEXT : '') +
+          ': ' +
+          JSON.stringify(open.map((f) => ({ id: f.id, severity: f.severity, message: f.message })))
+        : '',
+      delta ? releaseDeltaText(delta, last!.round) : '',
+      contract?.prompt ?? '',
+      release ? FAILURE_PATHS_RELEASE_TEXT : '',
+      release ? RELEASE_REVIEW_COMPLETENESS_TEXT : '',
+      release ? PLAIN_CHECKOUT_RELEASE_TEXT : '',
+      angle ?? '',
+      'Report execution.commands or an empty list with execution.noCommandsReason. Findings need a message; use null where a field does not apply.',
+      names.length
+        ? 'Exact diff to review:\n' + diff
+        : 'There are no changes between the release base and head in this repository (the release changed nothing here): review the accepted tree at head against the release contract and approve only if it already satisfies every criterion.',
+      'No secrets in output. Explain actions and evidence, not private reasoning.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  const prompt = assemble();
   await writeFile(join(dir, 'prompt.txt'), prompt);
 
   const signal = input.signal ?? AbortSignal.timeout(policy.runTimeoutMs + 5000);
@@ -436,7 +442,12 @@ export async function reviewBranch(
   let passes: ReviewPassesRecord | undefined;
   let independent: CodeReviewRecord['independent'];
   /** Первый проход в своём detached-дереве head; изменённое дерево — `mutated`. */
-  const firstPass = async (treeCwd: string, artifactDir: string, stage: string) => {
+  const firstPass = async (
+    treeCwd: string,
+    artifactDir: string,
+    stage: string,
+    request: string = prompt,
+  ) => {
     await git(path, 'worktree', 'add', '--detach', treeCwd, head);
     trees_.push(treeCwd);
     const out = await measuredInvoke(
@@ -447,7 +458,7 @@ export async function reviewBranch(
         task: 'review-code',
         binding: choice.reviewer,
         cwd: treeCwd,
-        prompt,
+        prompt: request,
         outputSchema: reviewOutputSchema,
         session: { kind: 'fresh' },
         sandbox: {
@@ -497,9 +508,14 @@ export async function reviewBranch(
   const count = release && round === 1 ? releaseFirstPassesOf(policy.review.passes) : 1;
   try {
     if (count === 2) {
+      // Второй первый проход (alpha.83) — с другим углом: чек-лист по
+      // договору выпуска и известные классы дефектов; запрос — в артефактах.
+      const second = assemble(SECOND_FIRST_PASS_TEXT);
+      await mkdir(join(dir, 'second'), { recursive: true });
+      await writeFile(join(dir, 'second', 'prompt.txt'), second);
       const settled = await Promise.allSettled([
         firstPass(cwd, dir, 'code-review'),
-        firstPass(cwd + '-second', join(dir, 'second'), 'code-review-second'),
+        firstPass(cwd + '-second', join(dir, 'second'), 'code-review-second', second),
       ]);
       // Отмена — отказ всего вызова, как у одного прохода. Исчерпанный бюджет
       // одного из двух (ревью a82 L1) — итог по другому с причиной; обоих —
@@ -540,20 +556,7 @@ export async function reviewBranch(
                 : undefined;
       if (valid.length === 2) {
         const [x, y] = valid as [ReviewResult, ReviewResult];
-        // Одинаковая находка (тот же класс и текст) — один раз, с более
-        // строгой оценкой (ревью a82 M2): блокирующая второго прохода не
-        // теряется за заметкой первого.
-        const merged = x.findings.map((f) => ({ ...f }));
-        const at = new Map(merged.map((f, i) => [findingId(subject, f), i]));
-        const extra: typeof y.findings = [];
-        for (const f of y.findings) {
-          const i = at.get(findingId(subject, f));
-          if (i === undefined) extra.push(f);
-          else if (f.severity === 'blocking' && merged[i]!.severity !== 'blocking')
-            merged[i] = { ...f };
-        }
-        // Сверх предела — сначала блокирующие: обрезка не снимает находку, держащую раунд.
-        const all = [...merged, ...extra];
+        const { all, added } = mergeFirstPassFindings(subject, x.findings, y.findings);
         const kept =
           all.length > REVIEW_ITEMS_LIMIT
             ? [
@@ -575,7 +578,7 @@ export async function reviewBranch(
           used: 2,
           approved: [x.approved, y.approved],
           blocking: [blockingOf(x.findings).length, blockingOf(y.findings).length],
-          added: extra.length,
+          added,
         };
       } else {
         const reason = [why(a, pa), why(b, pb)].filter(Boolean).join('; ');
@@ -701,6 +704,8 @@ export async function reviewBranch(
                 t.status === 'open' &&
                 lastFindings.find((f) => f.id === t.id)?.severity === 'blocking',
             );
+            // Ревью выпуска не строгое (ревью alpha.83 S3): статическая
+            // пропущенная находка против одобрения — заметка.
             const merged = mergePasses(
               { approved: first.data.approved, findings: first.data.findings, reopened },
               parsed2.data,
@@ -712,6 +717,10 @@ export async function reviewBranch(
                 ...first.data,
                 approved: merged.approved,
                 findings: merged.findings,
+                // Отказ после одобрения (alpha.83) — своя причина, не сводка одобрения.
+                ...(first.data.approved && !merged.approved
+                  ? { summary: rejectSummary(merged.findings) }
+                  : {}),
               },
             };
             passes = {
@@ -723,6 +732,7 @@ export async function reviewBranch(
                 basis: execution.redact(r.basis).slice(0, 4000),
               })),
               missed: merged.missed,
+              ...(merged.advisory ? { advisory: merged.advisory } : {}),
               overturned: !first.data.approved && merged.approved,
             };
           }
@@ -934,7 +944,112 @@ export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): st
   return [
     `CHANGES SINCE THE PREVIOUS RELEASE REVIEW ROUND (round ${previousRound} reviewed ${delta.from}; ${delta.files} files changed since, usually the fixes of its findings). Fixes often introduce new defects: review this delta first and with extra care, then the whole release as usual.`,
     'New-setting check: for every setting, environment variable, config key, route, command, file path or public name that this delta adds, renames or removes, find every place that must know it and check it is updated there too: environment examples (.env.example and its sections), setup, run and deploy docs and READMEs, config schemas and environment checks, worktree or environment generators and scripts, deploy topology (compose files, gateway or proxy routes, production env files), and tests. Each place left out is a blocking finding; name the file.',
+    'Fixed-class check: for every defect this delta fixes, find the same class of defect elsewhere in the release (other files, routes, settings, tables and places of the same kind), not only at the fixed line. Each remaining instance is a blocking finding; name the file and line.',
     'Files changed since the previous round: ' + JSON.stringify(delta.names.slice(0, 200)),
     'Diff since the previous round:\n' + diff,
   ].join('\n\n');
+}
+
+/**
+ * Угол второго независимого первого прохода раунда 1 ревью выпуска
+ * (alpha.83): два прохода с одним запросом пропускали одни и те же дефекты.
+ * Второй идёт по чек-листу договора выпуска и по известным классам дефектов.
+ */
+export const SECOND_FIRST_PASS_TEXT = [
+  'Your angle in this independent pass: a checklist, not a read-through. Another reviewer reads the same release independently; do not repeat a general read.',
+  '1. Contract checklist: before reading the diff, write down every item of the RELEASE CONTRACT above — each acceptance criterion of each order, each requirement of the briefs and each owner answer — and check each item against the code at head (where it is implemented, which path a user takes, what happens on its failure path). An item that is not met at head is a blocking finding that names the item.',
+  '2. Known defect classes: search the whole release for each of these, everywhere it applies: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives (environment examples, compose and deploy files, config schema and validation, docs, tests); a defect fixed at one line but not by class — when you find one instance, look for the same class in every other file and place.',
+  'Report every instance as its own finding with path, line, rule and evidence.',
+].join('\n');
+
+/** Слова сообщения находки для сравнения похожести (длиной от 3 символов). */
+const words = (message: string) =>
+  new Set(message.toLowerCase().match(/[\p{L}\p{N}_]{3,}/gu) ?? []);
+const norm = (x: string | null | undefined) =>
+  x?.trim().replace(/^\.\//, '').toLowerCase() || undefined;
+/** Порог похожести сообщений (Жаккар по словам) при близких строках. */
+export const SAME_DEFECT_SIMILARITY = 0.5;
+/** Порог похожести при близких строках и том же правиле (ревью alpha.83 S2). */
+export const SAME_DEFECT_RULE_SIMILARITY = 0.3;
+/** Близкие строки одного файла: разница не больше. */
+export const SAME_DEFECT_LINES = 3;
+/** Похожесть, ниже которой текст поглощённой находки дописывается к оставленной. */
+const SAME_TEXT = 0.8;
+
+/** Похожесть двух сообщений: Жаккар по словам. */
+function similarity(a: string, b: string): number {
+  const x = words(a);
+  const y = words(b);
+  const common = [...x].filter((w) => y.has(w)).length;
+  const union = x.size + y.size - common;
+  return union > 0 ? common / union : a.trim() === b.trim() ? 1 : 0;
+}
+
+/**
+ * Один дефект в двух первых проходах (alpha.83): тот же ID находки; или тот
+ * же путь, строки не дальше `SAME_DEFECT_LINES` и похожий текст (при том же
+ * правиле — от `SAME_DEFECT_RULE_SIMILARITY`, иначе — от
+ * `SAME_DEFECT_SIMILARITY`); без строки у одной из находок — тот же путь,
+ * правило и похожий текст.
+ */
+export function sameDefect(
+  subject: string,
+  a: ReviewResult['findings'][number],
+  b: ReviewResult['findings'][number],
+): boolean {
+  if (findingId(subject, a) === findingId(subject, b)) return true;
+  const path = norm(a.path);
+  if (!path || path !== norm(b.path)) return false;
+  const rule = norm(a.rule);
+  const sameRule = rule !== undefined && rule === norm(b.rule);
+  const score = similarity(a.message, b.message);
+  // Общее правило одного файла само не сливает (ревью a83): и рядом, и с
+  // тем же правилом нужен похожий текст (ревью alpha.83 S2: две разные
+  // находки `security` в строках 10 и 12 — два дефекта).
+  if (a.line != null && b.line != null)
+    return (
+      Math.abs(a.line - b.line) <= SAME_DEFECT_LINES &&
+      score >= (sameRule ? SAME_DEFECT_RULE_SIMILARITY : SAME_DEFECT_SIMILARITY)
+    );
+  return sameRule && score >= SAME_DEFECT_SIMILARITY;
+}
+
+/** Оставленная находка с текстом поглощённой, если тот заметно другой. */
+function absorb(
+  kept: ReviewResult['findings'][number],
+  other: ReviewResult['findings'][number],
+): ReviewResult['findings'][number] {
+  if (
+    kept.message.includes(other.message.trim()) ||
+    similarity(kept.message, other.message) >= SAME_TEXT
+  )
+    return kept;
+  return { ...kept, message: `${kept.message}\nAlso reported by the other pass: ${other.message}` };
+}
+
+/**
+ * Находки двух первых проходов (alpha.82/83): дефект, названный обоими
+ * (`sameDefect`), — один раз, с более строгой оценкой: блокирующая второго
+ * прохода не теряется за заметкой первого. Заметно другой текст поглощённой
+ * находки дописывается к оставленной (ревью alpha.83 S2): исправляющий видит
+ * оба описания. `added` — новые находки второго.
+ */
+export function mergeFirstPassFindings(
+  subject: string,
+  first: ReviewResult['findings'],
+  second: ReviewResult['findings'],
+): { all: ReviewResult['findings']; added: number } {
+  const merged = first.map((f) => ({ ...f }));
+  // Сравнение — с находкой без дописанных текстов.
+  const basis = first.map((f) => ({ ...f }));
+  const extra: ReviewResult['findings'] = [];
+  for (const f of second) {
+    const i = basis.findIndex((m) => sameDefect(subject, m, f));
+    if (i < 0) extra.push(f);
+    else if (f.severity === 'blocking' && basis[i]!.severity !== 'blocking') {
+      merged[i] = absorb({ ...f }, merged[i]!);
+      basis[i] = { ...f };
+    } else merged[i] = absorb(merged[i]!, f);
+  }
+  return { all: [...merged, ...extra], added: extra.length };
 }

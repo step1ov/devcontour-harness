@@ -27,7 +27,12 @@ The default flow (`works`, no field) is unchanged.
   with one of `review.passes.sensitiveLabels` (default `security`,
   `payments`, `auth`) gets the per-handover independent review as in the
   works flow, its second pass per `review.passes.sensitive` (default
-  `always`). Label such works when you register them. A gate
+  `always`). Label a work sensitive only when it itself changes
+  authentication, authorization, security or payment code paths — not every
+  work of a product that has accounts. A **release fix** (a work first
+  registered after a release review round of its repository in this
+  release) has no handover review whatever its labels: the next release
+  round reviews it; do not copy the labels of the work it fixes. A gate
   outside the order whose definition the work changed (its runner config,
   `--config` file or `package.json` script) runs there too, after the own
   gates (stage `integration-gate-config-changed:<gate>`).

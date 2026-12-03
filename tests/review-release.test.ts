@@ -63,6 +63,7 @@ import {
   releaseGatesProblems,
 } from '../src/control/release-gates.ts';
 import { checkGates } from '../src/control/gates-check.ts';
+import { SECOND_FIRST_PASS_TEXT } from '../src/control/review-code.ts';
 import { releaseReviewRequired, releaseReviewState } from '../src/control/release-review-state.ts';
 import { checkDocsWorks, releaseDocsLine, releaseDocsState } from '../src/control/release-docs.ts';
 import { engineOf, graphOf, policyOf, ready } from './engine-fixture.ts';
@@ -660,7 +661,9 @@ test('alpha.70: приёмка выпуска — второй проход по
             path: 'deploy/prod.env',
             line: null,
             rule: null,
-            evidence: null,
+            evidence: 'grep: нет строки MEDIA_URL',
+            // alpha.83: против одобрения держит только исполненная находка.
+            command: 'grep -n MEDIA_URL deploy/prod.env',
           },
         ],
       },
@@ -1371,4 +1374,126 @@ test('ревью a82 M2: одинаковая находка заметкой у
   assert.equal(r.findings.length, 1, 'одна находка, не две');
   assert.equal(r.findings[0]?.severity, 'blocking', 'оценка — более строгая');
   assert.equal(r.approved, false, 'блокирующая держит раунд');
+});
+
+// alpha.83: второй первый проход — свой угол (чек-лист договора и классы
+// дефектов), первый — прежний запрос; один дефект обоих проходов — одна
+// находка с более строгой оценкой.
+test('alpha.83: второй первый проход — другой запрос; одинаковый дефект двух проходов (путь и правило) — одна блокирующая находка', async () => {
+  const f = fixture((p) => (p.review.passes = { release: 'off' }));
+  ready(f.engine, graphOf({ w: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({
+    reviewer: [
+      verdict(true, {
+        findings: [
+          { ...finding('user_settings: второй INSERT падает', 'note'), rule: 'unique', line: 4 },
+        ],
+      }),
+      verdict(false, {
+        findings: [
+          {
+            ...finding('singleton user_settings: второй INSERT конфликтует'),
+            rule: 'unique',
+            line: 6,
+          },
+        ],
+      }),
+    ],
+  });
+  const r = await f.review();
+  assert.equal(r.findings.length, 1, 'один дефект — одна находка');
+  assert.equal(r.findings[0]?.severity, 'blocking', 'оценка — более строгая');
+  assert.match(
+    r.findings[0]?.message ?? '',
+    /конфликтует\nAlso reported by the other pass: user_settings: второй INSERT падает$/,
+    'исправляющий видит оба описания',
+  );
+  assert.equal(r.approved, false);
+  const dir = dirname(r.artifact);
+  const first = readFileSync(join(dir, 'prompt.txt'), 'utf8');
+  const second = readFileSync(join(dir, 'second', 'prompt.txt'), 'utf8');
+  assert.doesNotMatch(first, /Your angle in this independent pass/, 'первый — прежний запрос');
+  assert.match(second, /Your angle in this independent pass: a checklist/);
+  assert.match(second, /secure context/);
+  assert.equal(second.replace(SECOND_FIRST_PASS_TEXT + '\n\n', ''), first, 'остальное — то же');
+});
+
+// Ревью alpha.83 S2: то же правило в соседних строках, разный текст — два дефекта.
+test('ревью alpha.83 S2: security в строках 10 и 12 с разным текстом — две находки', async () => {
+  const f = fixture((p) => (p.review.passes = { release: 'off' }));
+  ready(f.engine, graphOf({ w: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({
+    reviewer: [
+      verdict(false, {
+        findings: [{ ...finding('токен пишется в журнал'), rule: 'security', line: 10 }],
+      }),
+      verdict(false, {
+        findings: [{ ...finding('форма без проверки CSRF'), rule: 'security', line: 12 }],
+      }),
+    ],
+  });
+  const r = await f.review();
+  assert.equal(r.findings.length, 2, 'два дефекта — две находки');
+  assert.equal(r.independent?.added, 1);
+});
+
+// Ревью a83: общее правило одного файла далеко друг от друга — два дефекта.
+test('alpha.83: два разных дефекта с общим правилом в одном файле далеко друг от друга — две находки', async () => {
+  const f = fixture((p) => (p.review.passes = { release: 'off' }));
+  ready(f.engine, graphOf({ w: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({
+    reviewer: [
+      verdict(false, {
+        findings: [{ ...finding('токен пишется в журнал'), rule: 'correctness', line: 5 }],
+      }),
+      verdict(false, {
+        findings: [
+          { ...finding('очистка сессий гонится с входом'), rule: 'correctness', line: 90 },
+        ],
+      }),
+    ],
+  });
+  const r = await f.review();
+  assert.equal(r.findings.length, 2, 'два дефекта — две находки');
+  assert.equal(r.independent?.added, 1);
+});
+
+// alpha.83: статическая пропущенная находка второго прохода (без исполненной
+// команды) одобрение обоих первых проходов не снимает — заметка; исполненная
+// снимает, и сводка раунда — причина отказа, а не сводка одобрения.
+test('alpha.83: refute — статическая пропущенная находка против одобрения — заметка; исполненная — отказ со своей причиной', async () => {
+  const missed = (command: string | null) => ({
+    message: 'crypto.randomUUID по HTTP в локальной сети',
+    path: 'web/id.ts',
+    line: 3,
+    rule: 'secure-context',
+    evidence: 'crypto.randomUUID()',
+    command,
+  });
+  const run = async (command: string | null) => {
+    const f = fixture();
+    ready(f.engine, graphOf({ w: [] }));
+    accept(f.engine, f.base, f.head);
+    f.scenario({
+      reviewer: [
+        verdict(true, { summary: 'No blocking findings established' }),
+        verdict(true, { summary: 'No blocking findings established' }),
+      ],
+      refuter: { result: { summary: 'пропущено', verdicts: [], missed: [missed(command)] } },
+    });
+    return f.review();
+  };
+  const advisory = await run(null);
+  assert.equal(advisory.approved, true, advisory.summary);
+  assert.equal(advisory.passes?.advisory, 1);
+  assert.equal(advisory.passes?.missed, 0);
+  assert.equal(advisory.findings[0]?.severity, 'note');
+  const rejected = await run('grep -n randomUUID web/id.ts');
+  assert.equal(rejected.approved, false);
+  assert.equal(rejected.passes?.missed, 1);
+  assert.doesNotMatch(rejected.summary, /No blocking findings/, 'не сводка одобрения');
+  assert.match(rejected.summary, /web\/id\.ts:3: crypto\.randomUUID по HTTP/);
 });

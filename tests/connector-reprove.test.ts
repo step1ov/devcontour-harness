@@ -2,8 +2,9 @@
  * P4-6: все задачи приняты harness, доставки подтверждены, но
  * задачи у получателя не закрыты — привязки критериев называли testcase без
  * classname (`orders.api.access` вместо `test.orders.api.access`: node:test
- * пишет `classname="test"`). Здесь то же на fixture: testcase отчёта
- * `greet.greets`, привязка `greets`.
+ * пишет `classname="test"`). С alpha.83 (P-ii1-6) такая привязка
+ * доказывается (`resolveTestId`); неверная привязка fixture — опечатка
+ * `greet.greetz` при testcase отчёта `greet.greets`.
  *
  * Проверяется: причина «не доказан» называет отсутствие и похожий ID;
  * правка привязок не меняет постановку (ни нового плана, ни доработки);
@@ -15,14 +16,17 @@
 import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { HarnessError } from '../src/contracts/index.ts';
 import {
   fakeSuiteBackend,
   harnessComments,
   scenario,
   type Scenario,
 } from '../src/integrations/connector/testing.ts';
-import { criteriaBindingIssues, knownTestcases } from '../src/integrations/connector/bindings.ts';
+import {
+  criteriaBindingIssues,
+  knownTestcases,
+  resolveTestId,
+} from '../src/integrations/connector/bindings.ts';
 import { parseConfig } from '../src/integrations/connector/config.ts';
 import {
   buildSnapshot,
@@ -36,13 +40,16 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const wrong = { title: 'Greets by name', gate: 'unit', testId: 'greets' };
+// Привязка без приставки classname (`greets`) с alpha.83 доказывается
+// (P-ii1-6, `resolveTestId`); неверная привязка здесь — опечатка в имени.
+const wrong = { title: 'Greets by name', gate: 'unit', testId: 'greet.greetz' };
+const unprefixed = { title: 'Greets by name', gate: 'unit', testId: 'greets' };
 const fixBinding = (s: Scenario) => {
   (s.config.tasks as { criteria: { testId?: string }[] }[])[0]!.criteria[0]!.testId =
     'greet.greets';
 };
 
-test('P4-6/reproduce: принятый результат доставлен, критерий не доказан — причина называет отсутствие testcase и похожий ID; задача не закрыта', async () => {
+test('P4-6/reproduce: принятый результат доставлен, критерий не доказан — причина называет отсутствие testcase; задача не закрыта', async () => {
   const s = await scenario(fakeSuiteBackend(), { mapping: [{ ...wrong }] });
   try {
     const { opened } = await s.snapshotAndRun();
@@ -54,7 +61,7 @@ test('P4-6/reproduce: принятый результат доставлен, к
     const op = opened.connector.store.operations({ workId: s.workId }).at(-1)!;
     const criteria = op.receipt!.criteria as { outcome: string; reason?: string }[];
     assert.equal(criteria[0]!.outcome, 'unproven');
-    assert.match(criteria[0]!.reason!, /отсутствует в evidence gate unit \(есть greet\.greets/);
+    assert.match(criteria[0]!.reason!, /testcase greet\.greetz отсутствует в evidence gate unit/);
     // Без --reprove повтор доставки ничего не меняет: доставка подтверждена.
     const again = await opened.connector.deliver(opened.h, s.workId);
     assert.equal(again.deliveries[0]!.delivery.at(-1)?.status, 'delivered');
@@ -139,34 +146,126 @@ test('P4-6/reprove-conflict: изменённая постановка — confl
   }
 });
 
-test('P4-6/preflight: после первой попытки testcase gate известен — привязка без classname отказ NOT_READY до попыток; source-check называет её; исправленная проходит', async () => {
-  const s = await scenario(fakeSuiteBackend(), { mapping: [{ ...wrong }] });
+test('P-ii1-6: привязка без приставки classname (`greets` при отчёте `greet.greets`) закрывает критерий принятой работы; запуск и source-check её не отклоняют', async () => {
+  const s = await scenario(fakeSuiteBackend(), { mapping: [{ ...unprefixed }] });
   try {
     const { opened } = await s.snapshotAndRun();
-    await assert.rejects(
-      opened.connector.prepareRun(opened.h),
-      (e: unknown) =>
-        e instanceof HarnessError &&
-        e.code === 'NOT_READY' &&
-        /Привязки критериев не доказываются/.test(e.message) &&
-        /укажите testId «greet\.greets»/.test(e.message) &&
-        /новый план не нужен/.test(e.message),
-    );
+    assert.equal(opened.h.engine.read((v) => v.work(s.workId))?.status, 'done');
+    const read = await opened.transport.readTask(s.task.id);
+    assert.equal(read.task.criteria[0]!.completed, true, 'критерий закрыт');
+    assert.equal(read.task.column, 'done', 'задача закрыта');
+    const op = opened.connector.store.operations({ workId: s.workId }).at(-1)!;
+    const criteria = op.receipt!.criteria as { outcome: string }[];
+    assert.equal(criteria[0]!.outcome, 'closed');
+    // Testcase gate уже известен: привязка не ошибка запуска и не строка source-check.
+    await opened.connector.prepareRun(opened.h);
     const known = (await import('../src/integrations/connector/commands.ts')).Connector.known(
       opened.h,
     );
     const check = await opened.connector.check(s.policy, s.repo, known);
-    assert.ok(
-      check.problems.some((p) => /greet\.greets/.test(p)),
-      check.problems.join('\n'),
-    );
+    assert.ok(!check.problems.some((p) => /greets/.test(p)), check.problems.join('\n'));
     opened.close();
-    fixBinding(s);
-    const o = await s.open();
-    await o.connector.prepareRun(o.h);
   } finally {
     await s.cleanup();
   }
+});
+
+test('P-ii1-6/resolveTestId: точный ID первым; разница в приставке — только общий classname gate; несколько кандидатов и приставка с точками — не догадка', () => {
+  assert.equal(resolveTestId(['test.orders.access'], 'orders.access'), 'test.orders.access');
+  assert.equal(
+    resolveTestId(['test.orders.access', 'test.x'], 'orders.access'),
+    'test.orders.access',
+  );
+  // Лишняя приставка привязки снимается, только если это общий classname gate.
+  assert.equal(resolveTestId(['test.a', 'test.b'], 'test.test.a'), 'test.a');
+  assert.equal(
+    resolveTestId(['orders.access'], 'test.orders.access'),
+    undefined,
+    'test — не classname ID gate',
+  );
+  assert.equal(
+    resolveTestId(['orders.access', 'test.orders.access'], 'orders.access'),
+    'orders.access',
+  );
+  assert.equal(
+    resolveTestId(['test.orders.access', 'e2e.orders.access'], 'orders.access'),
+    undefined,
+  );
+  assert.equal(
+    resolveTestId(['test.orders.api.access'], 'api.access'),
+    undefined,
+    'test.orders — не classname',
+  );
+  assert.equal(resolveTestId(['test.orders.access'], 'access.x'), undefined);
+  assert.equal(resolveTestId([], 'orders.access'), undefined);
+});
+
+// Ревью alpha.83: ложное доказательство критерия — приставка, которая не общий
+// classname gate, не снимается и не добавляется.
+test('ревью alpha.83/resolveTestId: чужая приставка привязки или ID с другим classname — не доказательство', () => {
+  assert.equal(resolveTestId(['access', 'other'], 'checkout.access'), undefined);
+  assert.equal(resolveTestId(['UserTest.access', 'test.x'], 'access'), undefined);
+  // Тот же ID, когда UserTest — общий classname gate, доказывает привязку.
+  assert.equal(resolveTestId(['UserTest.access', 'UserTest.x'], 'access'), 'UserTest.access');
+});
+
+test('P4-6/preflight: после первой попытки testcase gate известен — привязка, похожая на ID отчёта с длинной приставкой, — ошибка с верным ID; без приставки classname — не ошибка', () => {
+  const config = parseConfig(
+    {
+      version: 1,
+      provider: 'relay-v1-http',
+      projectId: 'p1',
+      actor: 'harness',
+      relay: { endpoint: 'http://127.0.0.1:1' },
+      repository: { id: 'app' },
+      tasks: [
+        {
+          ref: 'T-1',
+          writeScope: ['src'],
+          gates: ['unit'],
+          criteria: [
+            { title: 'near', gate: 'unit', testId: 'api.access' },
+            { title: 'bare', gate: 'unit', testId: 'orders.list' },
+          ],
+        },
+      ],
+    },
+    '/project',
+  ).config;
+  const policy = {
+    repositories: [
+      {
+        id: 'app',
+        gates: [
+          {
+            id: 'unit',
+            kind: 'test',
+            command: ['true'],
+            timeoutMs: 1000,
+            report: { type: 'junit', path: 'r.xml' },
+          },
+        ],
+      },
+    ],
+  } as never;
+  const known = knownTestcases([
+    {
+      gate: 'unit',
+      phase: 'integration',
+      tests: [
+        { id: 'test.orders.api.access', status: 'passed' },
+        { id: 'test.orders.list', status: 'passed' },
+      ],
+    } as never,
+  ]);
+  const issues = criteriaBindingIssues(config, policy, known);
+  const near = issues.find((i) => i.criterion === 'near');
+  assert.equal(near?.level, 'error');
+  assert.match(near.message, /укажите testId «test\.orders\.api\.access»/);
+  assert.equal(
+    issues.find((i) => i.criterion === 'bare'),
+    undefined,
+  );
 });
 
 test('P4-6/bindings: gate вне политики, без JUnit, вне gates задачи — ошибки; приставка classname — предупреждение; новый ID без отчётов — не ошибка', () => {

@@ -94,6 +94,8 @@ export {
   type ReceiverContext,
   type ReceiverPolicy,
 } from './verification/acceptance.ts';
+/** Исправление выпуска (alpha.83): признак для `ReceiverContext.releaseFix`. */
+export { currentReleaseRound, releaseFixWork } from './engine/release-fix.ts';
 export { runSpike, spikeOf, spikesOf } from './verification/spike.ts';
 export { writeSelfCheck, type SelfCheckPlan } from './verification/self-check.ts';
 /**

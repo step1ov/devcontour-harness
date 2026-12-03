@@ -172,7 +172,7 @@ test('S05: оверлей controller mode закреплён контексто�
   };
   const dir = join(r.dir, '..', 'ctx-' + Date.now());
   const { provenance } = controllerContext(fixture, dir);
-  assert.equal(provenance.overlay.version, 2);
+  assert.equal(provenance.overlay.version, 3);
   assert.deepEqual(
     provenance.product.files.map((f: { path: string }) => f.path),
     ['AGENTS.md', 'apps/web/AGENTS.md'],
@@ -190,7 +190,7 @@ test('S05: оверлей controller mode закреплён контексто�
     assert.equal(ref.digest, pinned.sha256, ref.path);
   }
   const text = contextText(snapshot);
-  assert.match(text, /# Controller mode \(devcontour-harness overlay v2\)/);
+  assert.match(text, /# Controller mode \(devcontour-harness overlay v3\)/);
   assert.match(text, /When the environment blocks a mandated step/);
   assert.match(text, /References \(not inlined\): references\/AGENTS\.md/);
   assert.ok(!text.includes('Субагент коммитит'), 'правило product не вложено как инструкция');
@@ -227,6 +227,62 @@ test('S05: оверлей controller mode закреплён контексто�
   for (const rule of ['worktree:create', 'Relay', 'harness', 'pnpm rest-api-sdk:generate'])
     assert.ok(overlay.includes(rule), rule);
   assert.doesNotMatch(overlay, COMMIT_MUST);
+});
+
+// P-ii1-7: оверлей v2 запрещал зависимости и отдавал приёмочные gates
+// controller даже там, где план (решение владельца) разрешал изменение
+// зависимостей, а запуск настоящих сервисов поручал исполнителю: ревью плана
+// отклоняло первый раунд из-за противоречия шаблона.
+test('P-ii1-7: оверлей v3 не противоречит плану — зависимости по разрешению поручения, проверки поручения запускает исполнитель; прежние версии не меняются', () => {
+  const read = (file: string) =>
+    readFileSync(
+      fileURLToPath(new URL('../templates/controller-mode/' + file, import.meta.url)),
+      'utf8',
+    );
+  const v3 = read('AGENTS.controller.v3.md');
+  const flat = v3.replace(/\s+/g, ' ');
+  // Безусловного запрета зависимостей и lockfile нет; разрешение поручения названо.
+  assert.doesNotMatch(flat, /Do not change lockfiles, dependencies/);
+  assert.match(flat, /When the work order or the approved plan allows a dependency change/);
+  assert.match(flat, /lockfile agree/);
+  // Controller повторяет объявленные gates, а проверки поручения — исполнителя.
+  assert.doesNotMatch(flat, /\| Running acceptance gates and recording evidence \|/);
+  assert.match(
+    flat,
+    /Running the checks the work order or plan asks of the worker .*\| worker \(you\)/,
+  );
+  assert.match(
+    flat,
+    /Starting and stopping services inside that environment to run your checks \| worker/,
+  );
+  assert.match(flat, /Write the tests the work order asks for/);
+  assert.match(flat, /The work order and the approved plan .* decide what this task may change/);
+  for (const rule of ['worktree:create', 'Relay', 'harness', 'pnpm rest-api-sdk:generate'])
+    assert.ok(v3.includes(rule), rule);
+  assert.doesNotMatch(v3, COMMIT_MUST);
+  // Ревью alpha.83: защищённые пути политики сильнее разрешения поручения;
+  // делегированные controller операции — не умолчания, которые поручение меняет.
+  assert.match(flat, /A protected path wins over a work order permission/);
+  assert.match(
+    flat,
+    /needs a path the policy protects .*`completed=false` with an `inputRequest` whose `impact` is `technical`/,
+  );
+  assert.match(
+    flat,
+    /delegated to the controller .* The worker never does them, even when a work order/,
+  );
+  // Пример Turbo Starter согласован: его политика защищает манифест и lockfile.
+  const starterPolicy = readFileSync(
+    fileURLToPath(new URL('../examples/turbo-starter/policy.json', import.meta.url)),
+    'utf8',
+  );
+  for (const path of ['package.json', 'pnpm-lock.yaml']) {
+    assert.ok(starterPolicy.includes(`"${path}"`), path);
+    assert.ok(v3.includes('`' + path + '`'), path);
+  }
+  // Закреплённые пакеты прежних версий не меняются молча.
+  assert.match(read('AGENTS.controller.v2.md'), /Do not change lockfiles, dependencies/);
+  assert.match(read('AGENTS.controller.md'), /overlay v1/);
 });
 
 test('S01/F05: подготовка Starter поставляется в пакете и не зависит от checkout harness', () => {

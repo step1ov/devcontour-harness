@@ -9,6 +9,11 @@
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
+
 /**
  * HARNESS_PACKAGE_DIR — установленный пакет (например, из финального архива):
  * подготовка Starter берётся из его поставляемого `examples/turbo-starter/setup.mjs`.
@@ -21,6 +26,7 @@ const setup = await import(
 export const {
   EXAMPLE,
   CONTROLLER_TEMPLATE,
+  OVERLAY,
   STARTER,
   SETUP_VERSION,
   git,

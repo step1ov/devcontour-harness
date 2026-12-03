@@ -1,6 +1,6 @@
 import { RU, ruCount } from '../contracts/plural.ts';
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   HarnessError,
@@ -44,6 +44,7 @@ import {
 } from '../contracts/index.ts';
 import { technicalReviewOutputSchema } from '../agents/schemas.ts';
 import { redactInspection } from '../agents/inspect.ts';
+import { readBounded } from '../environment/bounded-read.ts';
 import { executionEnvironment } from '../environment/lifecycle.ts';
 import { redactDeep, redactThenClip } from '../environment/redaction.ts';
 import type { CallMeta } from '../engine/budget.ts';
@@ -348,38 +349,85 @@ export async function technicalReview(
   // Сохранённый запрос маскируется: находки прежнего хоста приходят без маски.
   await writeFile(join(dir, 'prompt.txt'), execution.redact(prompt));
   // Вызов под учётом: бюджет проверяется до вызова, расход закрепляется за предметом.
-  const response = await measuredInvoke(
-    engine,
-    adapter,
-    {
-      callId: randomUUID(),
-      task: kind === 'plan' ? 'review-plan' : 'review-contract',
-      binding: choice.reviewer,
-      cwd: input.cwd,
-      prompt,
-      outputSchema: technicalReviewOutputSchema,
-      session: { kind: 'fresh' },
-      sandbox: {
-        mode: policy.isolation.mode,
-        writable: [],
-        denied: input.denied,
-        readable: [input.cwd, ...(input.readable ?? [])],
-        network: { domains: policy.isolation.domains },
+  const invoke = (timeoutMs: number, artifactDir = dir) => {
+    const limit = AbortSignal.timeout(timeoutMs + 5000);
+    return measuredInvoke(
+      engine,
+      adapter,
+      {
+        callId: randomUUID(),
+        task: kind === 'plan' ? 'review-plan' : 'review-contract',
+        binding: choice.reviewer,
+        cwd: input.cwd,
+        prompt,
+        outputSchema: technicalReviewOutputSchema,
+        session: { kind: 'fresh' },
+        sandbox: {
+          mode: policy.isolation.mode,
+          writable: [],
+          denied: input.denied,
+          readable: [input.cwd, ...(input.readable ?? [])],
+          network: { domains: policy.isolation.domains },
+        },
+        timeoutMs,
+        env: Object.fromEntries(
+          Object.entries(execution.env).filter((e): e is [string, string] => e[1] !== undefined),
+        ),
+        artifactDir,
+        secrets: [...(execution.redact.secrets ?? [])],
       },
-      timeoutMs: policy.runTimeoutMs,
-      env: Object.fromEntries(
-        Object.entries(execution.env).filter((e): e is [string, string] => e[1] !== undefined),
-      ),
-      artifactDir: dir,
-      secrets: [...(execution.redact.secrets ?? [])],
-    },
-    input.signal ?? AbortSignal.timeout(policy.runTimeoutMs + 5000),
-    { ...input.meta, stage: input.meta.stage ?? kind + '-review' },
-  ).catch((error: unknown) => {
-    if (error instanceof TaskFailure && error.kind === 'budget')
-      throw new HarnessError('BUDGET_EXHAUSTED', error.message);
-    throw error;
-  });
+      input.signal ? AbortSignal.any([input.signal, limit]) : limit,
+      { ...input.meta, stage: input.meta.stage ?? kind + '-review' },
+    ).catch((error: unknown) => {
+      if (error instanceof TaskFailure && error.kind === 'budget')
+        throw new HarnessError('BUDGET_EXHAUSTED', error.message);
+      throw error;
+    });
+  };
+  // Предел задержки (P-ii1-8, alpha.83): ревью плана без команд обычно
+  // отвечает за десятки секунд, а один вызов провайдера висел 6 минут.
+  // Первый вызов дольше предела останавливается и один раз повторяется новой
+  // сессией с полным `runTimeoutMs` — как оборванный провайдером ответ, это
+  // отказ окружения: раунд не записан и не засчитан. Если остановленный
+  // вызов успел записать целый валидный ответ (`result.json`), берётся он, а
+  // не повтор; повтор пишет в свой подкаталог `latency-retry/` — устаревший
+  // ответ первого вызова не читается как ответ повтора (ревью alpha.83).
+  const latency = reviewLatencyMs(policy, Buffer.byteLength(prompt));
+  // Каталог ревью не зависит от digest: ответ прежнего вызова того же номера
+  // раунда (не записанного) не должен читаться как ответ этого (ревью
+  // alpha.83, раунд 2).
+  await rm(join(dir, 'result.json'), { force: true }).catch(() => undefined);
+  const startedAt = Date.now();
+  let response = await invoke(latency ?? policy.runTimeoutMs);
+  let latencyRetry:
+    { timeoutMs: number; elapsedMs: number; status: string; firstResult?: true } | undefined;
+  if (
+    latency !== undefined &&
+    (response.status === 'timeout' || response.status === 'cancelled') &&
+    !input.signal?.aborted
+  ) {
+    latencyRetry = {
+      timeoutMs: latency,
+      elapsedMs: Date.now() - startedAt,
+      status: response.status,
+    };
+    const first = await completeResult(join(dir, 'result.json'));
+    if (first !== undefined) {
+      latencyRetry.firstResult = true;
+      await writeFile(join(dir, 'result.json'), execution.redact(first.text)).catch(
+        () => undefined,
+      );
+      response = { ...response, status: 'ok', output: first.output };
+      await writeFile(join(dir, 'latency-retry.json'), JSON.stringify(latencyRetry, null, 2));
+    } else {
+      await writeFile(join(dir, 'latency-retry.json'), JSON.stringify(latencyRetry, null, 2));
+      // Неполный ответ первого вызова не остаётся рядом с ответом повтора.
+      await rm(join(dir, 'result.json'), { force: true }).catch(() => undefined);
+      const retryDir = join(dir, 'latency-retry');
+      await mkdir(retryDir, { recursive: true });
+      response = await invoke(policy.runTimeoutMs, retryDir);
+    }
+  }
   if (response.status !== 'ok')
     throw new HarnessError(
       'RUNTIME_UNAVAILABLE',
@@ -453,7 +501,12 @@ export async function technicalReview(
   // Сохраняемые представления маскируются полным окружением вызова: сырой
   // структурированный ответ адаптера может нести значение секрета профиля.
   const artifact = redactDeep(
-    { response: parsed.success ? parsed.data : null, issues, inspection: null },
+    {
+      response: parsed.success ? parsed.data : null,
+      issues,
+      inspection: null,
+      ...(latencyRetry ? { latencyRetry } : {}),
+    },
     execution.redact,
   );
   // Inspection маскируется по полям: служебные значения не текст reviewer.
@@ -481,6 +534,38 @@ export async function technicalReview(
     input.contract,
     prior?.rounds ?? 0,
   );
+}
+
+/**
+ * Целый валидный ответ ревью, который остановленный по пределу задержки
+ * вызов успел записать (`result.json` codex): обычный файл без ссылки, не
+ * больше 1 МБ, JSON по схеме ответа ревью. Иначе `undefined`.
+ */
+async function completeResult(
+  path: string,
+): Promise<{ text: string; output: unknown } | undefined> {
+  try {
+    const text = await readBounded(path, 1024 * 1024);
+    const output: unknown = JSON.parse(text);
+    return reviewResultSchema.safeParse(output).success ? { text, output } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Предел ожидания первого вызова reviewer плана и контракта (P-ii1-8,
+ * alpha.83): `planReviewLatencyMs` политики, иначе 2 мин + 20 с на каждые
+ * начатые 40 КБ запроса; не больше `runTimeoutMs`. `undefined` — без
+ * предела (0 в политике или предел не короче `runTimeoutMs`).
+ */
+export function reviewLatencyMs(
+  policy: Pick<ExecutionPolicy, 'runTimeoutMs' | 'planReviewLatencyMs'>,
+  promptBytes: number,
+): number | undefined {
+  const bound =
+    policy.planReviewLatencyMs ?? 120_000 + 20_000 * Math.ceil(Math.max(0, promptBytes) / 40_000);
+  return bound > 0 && bound < policy.runTimeoutMs ? bound : undefined;
 }
 
 /**

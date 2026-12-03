@@ -29,6 +29,7 @@ import {
   approve,
   changeFiles,
   controllerContext,
+  OVERLAY,
   git,
   implement,
   prepareStarterFixture,
@@ -45,6 +46,11 @@ import {
   traceShims,
   walk,
 } from './starter-lib.mjs';
+
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
 
 const { values } = parseArgs({
   options: {
@@ -413,8 +419,8 @@ async function main() {
       r.text('writer-prompt.txt', writerPrompt);
       reviewerPrompts.forEach((f, i) => r.copy(f, `reviewer-prompt-${i}.txt`));
       r.check(
-        'S05: writer видит оверлей controller-mode v1',
-        writerPrompt.includes('# Controller mode (devcontour-harness overlay v1)'),
+        `S05: writer видит оверлей controller-mode v${OVERLAY.version}`,
+        writerPrompt.includes(`# Controller mode (devcontour-harness overlay v${OVERLAY.version})`),
         'overlay',
       );
       r.check(
@@ -438,7 +444,9 @@ async function main() {
         'S05: reviewer видит тот же оверлей',
         reviewerPrompts.length > 0 &&
           reviewerPrompts.every((f) =>
-            readFileSync(f, 'utf8').includes('# Controller mode (devcontour-harness overlay v1)'),
+            readFileSync(f, 'utf8').includes(
+              `# Controller mode (devcontour-harness overlay v${OVERLAY.version})`,
+            ),
           ),
         reviewerPrompts,
       );

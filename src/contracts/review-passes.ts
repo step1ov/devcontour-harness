@@ -124,6 +124,12 @@ export const refuteResultSchema = z.object({
         line: z.number().int().positive().nullable().optional(),
         rule: z.string().max(200).nullable().optional(),
         evidence: z.string().max(4000).nullable().optional(),
+        /**
+         * Исполненная вторым проходом команда (проба), вывод которой
+         * показывает дефект (alpha.83). Нет или пусто — находка статическая:
+         * одобрение первого прохода она одна не снимает (`mergePasses`).
+         */
+        command: z.string().max(4000).nullable().optional(),
       }),
     )
     .max(50)
@@ -149,6 +155,12 @@ export const reviewPassesRecordSchema = z.strictObject({
     .array(z.strictObject({ message: z.string().max(4000), basis: z.string().max(4000) }))
     .max(500),
   missed: z.number().int().min(0),
+  /**
+   * Статические пропущенные находки (alpha.83): без исполненной команды
+   * против одобрившего первого прохода — записаны заметками, раунд не
+   * держат. Нет поля — таких не было.
+   */
+  advisory: z.number().int().min(1).optional(),
   /** Первый проход отклонил, второй снял все блокирующие находки. */
   overturned: z.boolean(),
   reason: z.string().max(1000).optional(),
@@ -171,8 +183,29 @@ export const blockingOf = <F extends FirstPassFinding>(findings: readonly F[]) =
   findings.flatMap((f, i) => (f.severity === 'blocking' ? [{ index: i, finding: f }] : []));
 
 /**
+ * Пропущенная находка второго прохода исполнена (alpha.83): названа команда
+ * (проба), вывод которой показывает дефект. Иначе она статическая — чтение
+ * кода без исполнения.
+ */
+export const executedMissed = (m: { command?: string | null | undefined }) =>
+  typeof m.command === 'string' && m.command.trim().length > 0;
+
+/**
+ * Пропущенные находки без исполненной команды остаются блокирующими (ревью
+ * alpha.83 S3): ревью кода работы с чувствительной меткой (`sensitive` в
+ * выборе режима). Ревью выпуска и ревью кода без такой метки статическую
+ * находку против одобрения понижают до заметки.
+ */
+export const strictMissedOf = (choice: Pick<ReviewPassChoice, 'sensitive'>) =>
+  choice.sensitive !== undefined;
+
+/**
  * Слияние проходов: опровергнутые блокирующие находки снимаются, пропущенные
- * (только `always`) добавляются блокирующими. Одобрение пересчитывается:
+ * (только `always`) добавляются блокирующими. Статическая пропущенная
+ * находка (без исполненной команды, `executedMissed`) против одобрившего
+ * первого прохода — заметка (`advisory`): одобрение она одна не снимает
+ * (alpha.83); в строгом режиме (`strict`, `strictMissedOf`) — блокирующая,
+ * как прежде. Одобрение пересчитывается:
  * нет ни одной блокирующей находки и ни одной прежней, оставшейся открытой;
  * явный отказ первого прохода снимается, только если второй опроверг все
  * его блокирующие находки (отказ без них остаётся отказом).
@@ -181,12 +214,14 @@ export function mergePasses<F extends FirstPassFinding>(
   first: { approved: boolean; findings: readonly F[]; reopened: boolean },
   refute: RefuteResult,
   mode: ReviewPassMode,
+  options: { strict?: boolean } = {},
 ): {
   findings: (F | FirstPassFinding)[];
   approved: boolean;
   refuted: { message: string; basis: string }[];
   confirmed: number;
   missed: number;
+  advisory: number;
 } {
   const blocking = blockingOf(first.findings);
   const verdicts = new Map<number, { verdict: 'confirmed' | 'refuted'; basis: string }>();
@@ -202,11 +237,18 @@ export function mergePasses<F extends FirstPassFinding>(
       refuted.push({ message: f.message, basis: v.basis.trim() });
     else kept.push(f);
   });
+  // Одобрение первого прохода снимает только исполненная находка: статическая
+  // против него — заметка с пометкой; против отказа и в строгом режиме —
+  // блокирующая, как прежде.
+  const advisoryOf = (m: RefuteResult['missed'][number]) =>
+    !options.strict && first.approved && !executedMissed(m);
   const missed: FirstPassFinding[] =
     mode === 'always'
       ? refute.missed.map((m) => ({
-          severity: 'blocking' as const,
-          message: m.message,
+          severity: advisoryOf(m) ? ('note' as const) : ('blocking' as const),
+          message: advisoryOf(m)
+            ? `[advisory: второй проход, без исполненной проверки] ${m.message}`
+            : m.message,
           path: m.path ?? null,
           line: m.line ?? null,
           rule: m.rule ?? null,
@@ -227,21 +269,50 @@ export function mergePasses<F extends FirstPassFinding>(
     approved,
     refuted,
     confirmed: blocking.length - refuted.length,
-    missed: missed.length,
+    missed: missed.filter((f) => f.severity === 'blocking').length,
+    advisory: missed.filter((f) => f.severity !== 'blocking').length,
   };
+}
+
+/**
+ * Причина отказа, когда первый проход одобрил, а итог — нет (alpha.83): свои
+ * блокирующие находки итога, а не сводка одобрившего прохода («блокирующих
+ * находок нет…»), которая противоречила бы отказу.
+ */
+export function rejectSummary(findings: readonly FirstPassFinding[]): string {
+  const blocking = findings.filter((f) => f.severity === 'blocking');
+  // Без блокирующих находок отказ держат прежние, снова открытые (ревью
+  // alpha.83 N1).
+  if (!blocking.length)
+    return 'Одобрение первого прохода не подтверждено: новых блокирующих находок нет, отказ держат прежние блокирующие находки, которые остаются открытыми.';
+  return (
+    `Одобрение первого прохода не подтверждено: блокирующих находок ${blocking.length}: ` +
+    blocking
+      .map(
+        (f) =>
+          (f.path ? `${f.path}${f.line ? ':' + String(f.line) : ''}: ` : '') +
+          f.message.replace(/\s+/g, ' ').slice(0, 600),
+      )
+      .join('; ')
+  ).slice(0, 12000);
 }
 
 /** Запрос второго прохода: только находки и основание опровержения, без вердикта первого. */
 export function refutePromptText(
   blocking: { index: number; finding: FirstPassFinding }[],
   mode: ReviewPassMode,
+  options: { strict?: boolean } = {},
 ): string {
   return [
     'Second review pass (refute). A first, independent review pass of this exact commit raised the blocking findings listed below. Your job is to try to REFUTE each one against the code, the diff, the acceptance criteria and the gate evidence: a finding is refuted only when you can show concretely (file, line, behaviour, test) that it is wrong, already handled, or outside the approved acceptance criteria. Otherwise it is confirmed. Do not soften a real defect; a missing acceptance criterion or a weakened test is always confirmed.',
     'Return one entry in `verdicts` per finding with its exact `index`, `verdict` (confirmed | refuted) and a concrete `basis`. A finding without a verdict counts as confirmed.',
-    'Your working directory is a clean checkout of the same commit made for this pass: it has no installed dependencies, build output or running services, and any change you make there is discarded and fails this pass. Judge from the code, the diff, the acceptance criteria and the gate evidence of the first pass; do not rely on running the project commands here.',
+    'Your working directory is a clean checkout of the same commit made for this pass: it has no installed dependencies, build output or running services, and any change you make there is discarded and fails this pass. Judge from the code, the diff, the acceptance criteria and the gate evidence of the first pass; do not rely on builds, installs or services here. A command that writes nothing to the checkout and whose output shows a defect (for example grep, cat, git show or git log) is allowed and counts as an executed `command`; do not run tests, builds or scripts that leave files behind — a changed or new file in the checkout fails this pass.',
     mode === 'always'
-      ? 'This work requires two passes on every review: also check the commit yourself and list in `missed` EVERY blocking defect the first pass did not report (concrete path, line and evidence). Search, do not only refute: go through each scenario and acceptance criterion and each applicable failure path yourself, and keep going after the first missed defect — all of them in this one answer. Leave `missed` empty when there is none.'
+      ? 'This work requires two passes on every review: also check the commit yourself and list in `missed` EVERY blocking defect the first pass did not report (concrete path, line and evidence). Search, do not only refute: go through each scenario and acceptance criterion and each applicable failure path yourself, and keep going after the first missed defect — all of them in this one answer. For each missed defect put in `command` the command or probe you actually executed in this checkout whose output shows it (for example a grep, a script or a request), with that output in `evidence`; when you only read the code, set `command` to null. ' +
+        (options.strict
+          ? 'This work is sensitive: every missed defect is blocking, with or without an executed command. '
+          : 'Against an approving first pass a missed defect without an executed command is recorded as advisory, not blocking. ') +
+        'Leave `missed` empty when there is none.'
       : 'Return `missed` as an empty list.',
     'Blocking findings of the first pass:\n' +
       JSON.stringify(

@@ -16,6 +16,8 @@
 // работы исполняет ещё и все дешёвые gates репозитория (`check` без `ui`),
 // которые она не исполнила, — с учётом применимости.
 
+import { posix } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { WORKSPACE_OWNER, type ExecutionView, type GatePolicy } from '../contracts/index.ts';
 import { git } from '../environment/process.ts';
 import { gateConfigPaths } from '../planning/check.ts';
@@ -264,6 +266,50 @@ export function releaseFixHandover(view: Pick<ExecutionView, 'local' | 'locals'>
   return view
     .locals('code-reviews', WORKSPACE_OWNER)
     .some((r) => r.value.kind === 'release' && !(done && r.value.at <= done));
+}
+
+/**
+ * Тот же запуск: та же команда в том же каталоге (alpha.83), того же вида и с
+ * тем же JUnit `report` (или оба без него; ревью alpha.83 N4) — gate с
+ * отчётом проверяет больше, чем исход команды.
+ */
+export const sameGateRun = (
+  a: Pick<GatePolicy, 'command' | 'cwd' | 'kind'> & Partial<Pick<GatePolicy, 'report'>>,
+  b: Pick<GatePolicy, 'command' | 'cwd' | 'kind'> & Partial<Pick<GatePolicy, 'report'>>,
+) =>
+  a.kind === b.kind &&
+  isDeepStrictEqual(a.report, b.report) &&
+  a.command.length === b.command.length &&
+  a.command.every((x, i) => x === b.command[i]) &&
+  posix.normalize(a.cwd ?? '.') === posix.normalize(b.cwd ?? '.');
+
+/**
+ * Дешёвые gates репозитория вне поручения для сдачи исправления выпуска
+ * (alpha.83): без gates поручения и `exclude` (выбранных по изменённой
+ * конфигурации) — по ID; повтор того же запуска (`sameGateRun`) под другим
+ * ID — в `duplicates` (артефакт сдачи). Запуск сравнивается с `ran` — gates,
+ * которые сдача действительно исполнила (по умолчанию — все `order`), и с
+ * `exclude`: двойник gate поручения, пропущенного как неприменимый, сам
+ * исполняется (ревью alpha.83 B3).
+ */
+export function releaseFixCandidates(
+  repoGates: readonly GatePolicy[],
+  order: readonly Pick<GatePolicy, 'id' | 'command' | 'cwd' | 'kind' | 'report'>[],
+  exclude: ReadonlySet<string> = new Set(),
+  ran: readonly Pick<GatePolicy, 'id' | 'command' | 'cwd' | 'kind' | 'report'>[] = order,
+): { candidates: GatePolicy[]; duplicates: { gate: string; of: string }[] } {
+  const excluded = repoGates.filter((g) => exclude.has(g.id));
+  const known = [...order, ...excluded];
+  const executed = [...ran, ...excluded];
+  const candidates: GatePolicy[] = [];
+  const duplicates: { gate: string; of: string }[] = [];
+  for (const g of repoGates) {
+    if (!cheapGate(g) || known.some((x) => x.id === g.id)) continue;
+    const same = executed.find((x) => sameGateRun(x, g));
+    if (same) duplicates.push({ gate: g.id, of: same.id });
+    else candidates.push(g);
+  }
+  return { candidates, duplicates };
 }
 
 /** Gate сдачи исправления выпуска и почему. */

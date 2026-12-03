@@ -1,4 +1,4 @@
-# Controller mode (opt-in, v2)
+# Controller mode (opt-in, v3)
 
 `AGENTS.controller.md` is an overlay for projects whose own AGENTS.md tells an
 agent to manage worktrees, commits, merges or Relay history itself. Turbo
@@ -13,10 +13,16 @@ not a file committed to the target repository. Some projects forbid new
 
 1. Next to the graph, create the context source directory
    `context/controller-mode/` and copy the current overlay
-   `AGENTS.controller.v2.md` into it unchanged as `AGENTS.controller.md`.
-   v2 adds «implement first, then ask» for steps the environment blocks
-   (in light mode only writes outside the attempt worktree are blocked);
-   `AGENTS.controller.md` (v1) stays for existing pins.
+   `AGENTS.controller.v3.md` into it unchanged as `AGENTS.controller.md`.
+   v3 defers to the work order and the approved plan: dependencies and
+   lockfiles change when they allow it (a path the policy protects still
+   wins: the worker then asks with a technical `inputRequest`; the operations
+   delegated to the controller are never the worker's), and the checks the work order asks
+   of the worker (including real-service runs) are the worker's; the
+   controller re-runs the declared gates. v2 added «implement first, then
+   ask» for steps the environment blocks (in light mode only writes outside
+   the attempt worktree are blocked). `AGENTS.controller.md` (v1) and
+   `AGENTS.controller.v2.md` stay for existing pins.
 2. Put copies of the product AGENTS.md files under
    `context/controller-mode/references/`. Keep their repository paths, for
    example `references/AGENTS.md` and `references/apps/nest-backend/AGENTS.md`.
@@ -48,5 +54,5 @@ not a file committed to the target repository. Some projects forbid new
   project's own `worktree:create`.
 - Gates, the independent review and acceptance happen only in the harness.
 
-The overlay is versioned. A new version is a new file, `AGENTS.controller.v2.md`,
+The overlay is versioned. A new version is a new file, such as `AGENTS.controller.v3.md`,
 with a new `provenance.json` version. Existing pins never change silently.

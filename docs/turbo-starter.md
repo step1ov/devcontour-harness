@@ -15,7 +15,7 @@
 | `examples/turbo-starter/policy.lifecycle.json` | Политика с lifecycle `compose-bridge` (PostgreSQL на попытку и фазу)                                                                                   |
 | `examples/turbo-starter/harness/`              | Копируется в `.harness/` проекта: `compose-bridge.mjs`, `compose.acceptance.yml`, `env/*.template`, `acceptance/*.test.mjs`                            |
 | `examples/turbo-starter/changes/*.patch`       | Подготовленные изменения для fixture writer: `issued-at.patch` (верное, вместе с выходом генератора) и `issued-at-consumer-only.patch` (несовместимое) |
-| `templates/controller-mode/`                   | Оверлей `AGENTS.controller.md` v1 и инструкция включения                                                                                               |
+| `templates/controller-mode/`                   | Оверлей controller mode (v1, v2, действующий v3 — `AGENTS.controller.v3.md`) и инструкция включения                                                    |
 
 ## Как повторить
 
@@ -224,9 +224,14 @@ Harness принимает попытку **после** teardown. Teardown cand
 
 AGENTS.md starter обязывают агента самому создавать worktree, коммитить и
 сливать изменения и вести историю Relay. Под harness эти операции выполняет
-controller. Оверлей `templates/controller-mode/AGENTS.controller.md` v1
-подключается **источником контекста**, а не файлом в репозитории (starter
-запрещает новые `.md` файлы):
+controller. Оверлей `templates/controller-mode/AGENTS.controller.v3.md`
+(действующий; v1 и v2 остаются для прежних закреплений) подключается
+**источником контекста**, а не файлом в репозитории (starter запрещает новые
+`.md` файлы). v3 (0.1.0-alpha.83) не противоречит плану: зависимости и
+lockfile меняются, когда поручение или согласованный план это разрешает;
+проверки, которые поручение отдаёт исполнителю (в том числе с настоящими
+сервисами), запускает он, а controller повторяет объявленные gates на
+коммите:
 
 - `context/controller-mode/AGENTS.controller.md` содержит неизменённый
   оверлей. Он вкладывается в запросы writer и обоих reviewer;
