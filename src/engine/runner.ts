@@ -507,6 +507,8 @@ export async function copyNoFollow(from: string, to: string, seen: Stats): Promi
 
 /** Каталог выходов проекта, рабочий в копии проверок reviewer (P13b-4). */
 const SCRATCH_DIR = '.artifacts';
+/** Общепринятый каталог отчётов проекта, рабочий в копии проверок (P-ii1-3). */
+const REPORTS_DIR = '.reports';
 /** Файлы рабочего каталога выходов больше этого в копию не переносятся. */
 const SCRATCH_FILE_LIMIT = 1024 * 1024;
 
@@ -4331,12 +4333,21 @@ export class Runner {
       const normal = (r: string) => relative(cwd, resolve(cwd, r)).split(sep).join('/');
       const scratchPaths = [
         SCRATCH_DIR,
+        // Каталог отчётов проекта и каталоги путей JUnit gates (P-ii1-3,
+        // alpha.83): репортеры проекта и проверки с настоящими сервисами
+        // пишут туда не только отчёт gate (JUnit своих наборов, квитанции
+        // сервисов) — ссылка на кандидата давала EPERM.
+        REPORTS_DIR,
+        ...reportPaths.map((r) => dirname(r)).filter((d) => d && d !== '.'),
         ...outputs.map(normal).filter((r) => r && !r.startsWith('..') && !isAbsolute(r)),
       ];
       // Рабочий каталог выходов (P13b-4): в пилоте 13b 9 из 10 ревью получали
       // EPERM, когда проба писала в `.artifacts/acceptance/…` или
       // `.last-run.json` Playwright — через ссылку на кандидата.
+      // Пакеты (`node_modules`) рабочим каталогом не становятся, даже под
+      // каталогом выходов или отчётов: их элементы — ссылки, как всегда.
       const underScratch = (m: string) =>
+        !m.split('/').includes('node_modules') &&
         scratchPaths.some((p) => m === p || m.startsWith(p + '/'));
       // Выходы сборки и генерации (P14a-8, alpha.79): проба reviewer
       // пересобирает их (`prisma generate` удаляет и пишет
@@ -4419,6 +4430,51 @@ export class Runner {
           budget.bytes += st.size;
         } else drop(m, 'changed', st.size);
       };
+      // Ссылки workspace в `node_modules` (P-ii1-3, alpha.83): pnpm, npm и
+      // yarn связывают пакеты монорепозитория ссылкой на их каталог в дереве
+      // (`node_modules/@acme/lib -> ../../packages/lib`). Ссылка на элемент
+      // кандидата уводила разрешение модулей из копии в исходники кандидата:
+      // два экземпляра пакета, сборка копии не видна потребителю, tsc с
+      // project references видит файлы вне проекта. Ссылка, которая в
+      // кандидате ведёт в его отслеживаемый каталог вне `node_modules`, в
+      // копии ведёт в тот же каталог копии (относительной ссылкой); прочие
+      // пакеты — по-прежнему ссылки на кандидата (хранилище `.pnpm`).
+      const realCwd = await realpath(cwd);
+      const workspaceTarget = async (m: string): Promise<string | undefined> => {
+        const st = await lstat(join(cwd, m)).catch(() => undefined);
+        if (!st?.isSymbolicLink()) return undefined;
+        const target = await realpath(join(cwd, m)).catch(() => undefined);
+        if (!target) return undefined;
+        const rel = relative(realCwd, target);
+        if (!rel || rel.startsWith('..') || isAbsolute(rel)) return undefined;
+        const parts = rel.split(sep);
+        if (parts.includes('node_modules') || parts[0] === '.git') return undefined;
+        // Только каталог, который уже есть в копии (отслеживаемый): иначе ссылка повисла бы.
+        const own = await lstat(join(checkout, rel)).catch(() => undefined);
+        return own?.isDirectory() ? rel : undefined;
+      };
+      const workspaceLink = async (m: string) => {
+        const rel = await workspaceTarget(m);
+        if (!rel) return false;
+        return link(relative(dirname(join(checkout, m)), join(checkout, rel)), join(checkout, m));
+      };
+      /** Элемент `node_modules`: ссылка workspace, каталог области `@scope` или ссылка на кандидата. */
+      const moduleEntry = async (m: string) => {
+        if (await workspaceLink(m)) return;
+        const st = await lstat(join(cwd, m)).catch(() => undefined);
+        if (st?.isDirectory() && basename(m).startsWith('@')) {
+          const entries = await readdir(join(cwd, m)).catch(() => [] as string[]);
+          const linked = await Promise.all(entries.map((e) => workspaceTarget(m + '/' + e)));
+          if (linked.some(Boolean)) {
+            await mkdir(join(checkout, m));
+            for (const e of entries)
+              if (!(await workspaceLink(m + '/' + e)))
+                await link(join(cwd, m, e), join(checkout, m, e));
+            return;
+          }
+        }
+        await link(join(cwd, m), join(checkout, m));
+      };
       const place = async (m: string): Promise<boolean> => {
         if (reportPaths.includes(m)) return false;
         const st = await lstat(join(cwd, m)).catch(() => undefined);
@@ -4464,6 +4520,7 @@ export class Runner {
             }
             if (holds(child) || (!modules && fresh(child))) await place(child);
             else if (underScratch(child)) await scratch(child);
+            else if (modules) await moduleEntry(child);
             else await link(join(cwd, child), join(checkout, child));
           }
           return true;
@@ -4612,7 +4669,7 @@ export class Runner {
         // Срок вызова инструмента покрывает и самый долгий gate (P14a-8).
         runCapMs: probeRunCapMs(limits.commandTimeoutMs, budgetMs, spec.gates),
       } satisfies ProbeServer,
-      prompt: `Run checks with the ${probeTool} tool (argv, no shell; ${probeCwd ? 'checks run in a disposable writable copy of the same commit, discarded after your review — your verdict is about the candidate' : 'sources are read-only'}, temporary files go to TMPDIR). The controller stops each command after ${seconds(limits.commandTimeoutMs)} s and all checks share ${seconds(budgetMs)} s; ${seconds(limits.reserveMs)} s stay reserved for your verdict. A declared gate run is stopped after its own policy time limit instead, within the shared budget. A timeout is an observation about that command on that input, not proof of a defect: name the input and the limit if you report it, and give your verdict with what you have when the budget runs out. When a finding rests on a run, put its runId into reproduction.run.${spec.gates?.length ? ' ' + gateProbePrompt(spec.gates) : ''}`,
+      prompt: `Run checks with the ${probeTool} tool (argv, no shell; ${probeCwd ? 'checks run in a disposable writable copy of the same commit, discarded after your review — your verdict is about the candidate' : 'sources are read-only'}, temporary files go to TMPDIR). The controller stops each command after ${seconds(limits.commandTimeoutMs)} s and all checks share ${seconds(budgetMs)} s; ${seconds(limits.reserveMs)} s stay reserved for your verdict. A declared gate run is stopped after its own policy time limit instead, within the shared budget. A timeout is an observation about that command on that input, not proof of a defect: name the input and the limit if you report it, and give your verdict with what you have when the budget runs out. When a finding rests on a run, put its runId into reproduction.run.${spec.gates?.length ? ' ' + gateProbePrompt(spec.gates, !!probeCwd) : ''}`,
     };
   }
 

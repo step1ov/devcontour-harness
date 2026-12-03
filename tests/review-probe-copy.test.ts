@@ -424,7 +424,10 @@ test('ревью alpha.77 H1: существующий игнорируемый 
   const copy = made(await ctx.runner.probeCopy(ctx.repo.dir, sha, dir, ['reports/junit.xml']));
   const st = lstatSync(join(copy.cwd, 'reports'));
   assert.ok(st.isDirectory() && !st.isSymbolicLink(), 'reports — каталог копии, не ссылка');
-  assert.ok(lstatSync(join(copy.cwd, 'reports/other.txt')).isSymbolicLink(), 'прочее — ссылки');
+  // С alpha.83 (P-ii1-3) каталог пути отчёта — рабочий: прочие файлы — копии, не ссылки.
+  const other = lstatSync(join(copy.cwd, 'reports/other.txt'));
+  assert.ok(other.isFile() && !other.isSymbolicLink(), 'прочее — копии');
+  assert.equal(await readFile(join(copy.cwd, 'reports/other.txt'), 'utf8'), 'keep\n');
   assert.ok(!existsSync(join(copy.cwd, 'reports/junit.xml')), 'прежний отчёт не повторён');
   assert.ok(lstatSync(join(copy.cwd, 'coverage')).isSymbolicLink(), 'не отчётный каталог — ссылка');
   assert.equal(ctx.repo.git('-C', copy.cwd, 'status', '--porcelain', '--untracked-files=all'), '');
