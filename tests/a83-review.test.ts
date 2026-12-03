@@ -124,14 +124,46 @@ test('alpha.83: причина отказа после одобрения — с
 
 test('alpha.83: один дефект двух первых проходов — одна находка с более строгой оценкой', () => {
   const s = 'subject';
-  // Тот же путь и правило.
+  // Тот же путь и правило, строки рядом.
   assert.equal(
     sameDefect(
       s,
-      f({ path: 'src/a.ts', rule: 'Unique', message: 'one' }),
-      f({ path: './src/a.ts', rule: 'unique ', message: 'two' }),
+      f({ path: 'src/a.ts', rule: 'Unique', line: 4, message: 'one' }),
+      f({ path: './src/a.ts', rule: 'unique ', line: 6, message: 'two' }),
     ),
     true,
+  );
+  // Общее правило одного файла само не сливает: строки далеко — разные
+  // дефекты; без строки — нужен и похожий текст (ревью a83).
+  assert.equal(
+    sameDefect(
+      s,
+      f({ path: 'src/a.ts', rule: 'correctness', line: 10, message: 'token logged to console' }),
+      f({ path: 'src/a.ts', rule: 'correctness', line: 80, message: 'cleanup races session' }),
+    ),
+    false,
+  );
+  assert.equal(
+    sameDefect(
+      s,
+      f({ path: 'src/a.ts', rule: 'correctness', message: 'token logged to console' }),
+      f({ path: 'src/a.ts', rule: 'correctness', message: 'cleanup races session' }),
+    ),
+    false,
+  );
+  assert.equal(
+    sameDefect(
+      s,
+      f({ path: 'src/a.ts', rule: 'unique', message: 'user_settings insert conflicts' }),
+      f({
+        path: 'src/a.ts',
+        rule: 'unique',
+        line: 5,
+        message: 'user_settings insert conflicts twice',
+      }),
+    ),
+    true,
+    'без строки — правило и похожий текст',
   );
   // Тот же путь, строки рядом, похожий текст.
   assert.equal(
@@ -170,11 +202,11 @@ test('alpha.83: один дефект двух первых проходов —
   const { all, added } = mergeFirstPassFindings(
     s,
     [
-      f({ severity: 'note', path: 'src/a.ts', rule: 'unique', message: 'note' }),
+      f({ severity: 'note', path: 'src/a.ts', rule: 'unique', line: 3, message: 'note' }),
       f({ message: 'B' }),
     ],
     [
-      f({ path: 'src/a.ts', rule: 'unique', message: 'blocking' }),
+      f({ path: 'src/a.ts', rule: 'unique', line: 5, message: 'blocking' }),
       f({ message: 'B' }),
       f({ message: 'C' }),
     ],
@@ -226,6 +258,11 @@ test('alpha.83: правило ревью сдачи — исправление 
 test('alpha.83: тексты — настройка во все места у исправления, чувствительная метка только у кода auth/security/payments', () => {
   const fix = soloWriterText(true, [], undefined, []);
   assert.ok(fix.includes(RELEASE_FIX_SETTING_TEXT));
+  // Правило — по признаку, отдельно от списка дешёвых gates (ревью a83).
+  assert.ok(!soloWriterText(true, [], undefined, [], false).includes(RELEASE_FIX_SETTING_TEXT));
+  assert.ok(
+    soloWriterText(true, [], undefined, undefined, true).includes(RELEASE_FIX_SETTING_TEXT),
+  );
   assert.match(
     RELEASE_FIX_SETTING_TEXT,
     /environment example.*compose.*config schema.*docs.*tests/,

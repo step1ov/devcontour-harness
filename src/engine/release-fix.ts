@@ -30,3 +30,16 @@ export function currentReleaseRound(
 /** Работа записана исправлением выпуска при первой регистрации. */
 export const releaseFixWork = (view: Pick<ExecutionView, 'local'>, workId: string): boolean =>
   view.local('work-seen', WORKSPACE_OWNER, workId)?.releaseFix !== undefined;
+
+/**
+ * Признак исправления выпуска по записи регистрации: есть запись
+ * `work-seen` — её `releaseFix`; записи нет (работа прежней сборки) —
+ * undefined, решает вызывающий.
+ */
+export const releaseFixMark = (
+  view: Pick<ExecutionView, 'local'>,
+  workId: string,
+): boolean | undefined => {
+  const seen = view.local('work-seen', WORKSPACE_OWNER, workId);
+  return seen ? seen.releaseFix !== undefined : undefined;
+};

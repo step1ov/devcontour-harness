@@ -998,4 +998,8 @@ test('solo (alpha.83): работа, зарегистрированная до �
     a!.evidence.some((e) => e.kind === 'review' && e.passed),
     'основная работа с меткой auth — ревью сдачи',
   );
+  // Правило «настройку — во все места» — по тому же признаку, что ревью:
+  // основная работа его не получает; дешёвые gates раунда — как прежде.
+  assert.doesNotMatch(ctx.prompt(0), /update every place it lives/);
+  assert.match(ctx.prompt(0), /counts as a release fix/);
 });

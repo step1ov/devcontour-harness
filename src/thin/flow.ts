@@ -39,7 +39,7 @@ import {
   soloFlowOn,
 } from '../contracts/index.ts';
 import { gateFeedback } from '../engine/gate-feedback.ts';
-import { releaseFixWork } from '../engine/release-fix.ts';
+import { releaseFixMark, releaseFixWork } from '../engine/release-fix.ts';
 import { countedFailure } from '../projections/lead-recovery.ts';
 import { evaluateInput, normalizeImplementation } from '../engine/input-policy.ts';
 import { attemptSecretsNote, leadDiagnosisNote, prompt } from '../engine/prompt.ts';
@@ -209,6 +209,9 @@ async function writer(
       others.filter((g) => !fix || !cheapGate(g)).map(shown),
       reviewed ? sensitiveLabelOf(kit.policy.review.passes, work.order.labels) : undefined,
       fix ? others.filter(cheapGate).map(shown) : undefined,
+      // «Настройку — во все места» — по записанному признаку (alpha.83), как
+      // решение о ревью; без записи регистрации — по раунду выпуска.
+      kit.engine.read((v) => releaseFixMark(v, work.id)) ?? fix,
     );
   };
   const full = prompt({
