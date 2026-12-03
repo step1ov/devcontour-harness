@@ -7,13 +7,32 @@ import type { ConnectorConfig, TaskMapping } from './config.ts';
  * gate (`evidence: gate`) или названным testcase JUnit (`evidence: test`)
  * gate задачи с JUnit-отчётом. ID testcase — `classname.name` отчёта:
  * node:test пишет `classname="test"`, и тест `orders.api.access` в отчёте —
- * `test.orders.api.access`. Привязка без этой приставки ни одного критерия не
- * закроет: принятый результат доставится, а задача останется открытой.
+ * `test.orders.api.access`. Привязку без этой приставки доставка доказывает
+ * единственным testcase `<classname>.<testId>` (`resolveTestId`, alpha.83);
+ * похожий ID с приставкой из нескольких сегментов — ошибка с верным ID.
  *
  * Известные testcases берутся из evidence фазы интеграции прежних попыток
  * этого каталога состояния (`knownTestcases`). Новый тест, которого ещё не
  * было ни в одном отчёте, не ошибка: его напишет исполнитель.
  */
+
+/**
+ * ID testcase, которым доказывается привязка `testId` среди ID gate
+ * (P-ii1-6, alpha.83). Точное совпадение — первым. Иначе привязка без
+ * приставки classname (`orders.api.access` при отчёте
+ * `test.orders.api.access`) берёт ID `<classname>.<testId>`, а привязка с
+ * лишней приставкой — ID без неё; classname — один сегмент без точек
+ * (node:test пишет `test`). Подходит ровно один ID, иначе `undefined`:
+ * несколько кандидатов критерий догадкой не закрывают.
+ */
+export function resolveTestId(ids: Iterable<string>, testId: string): string | undefined {
+  const all = new Set(ids);
+  if (all.has(testId)) return testId;
+  const prefixed = (outer: string, inner: string) =>
+    outer.endsWith('.' + inner) && /^[^.\s]+$/.test(outer.slice(0, -inner.length - 1));
+  const near = [...all].filter((id) => prefixed(id, testId) || prefixed(testId, id));
+  return near.length === 1 ? near[0] : undefined;
+}
 
 export interface BindingIssue {
   /** `error` — критерий не доказать (отказ запуска); `warning` — вероятная ошибка ID. */
@@ -100,6 +119,9 @@ export function criteriaBindingIssues(
       if (c.evidence !== 'test' || !c.testId) continue;
       const ids = known.get(c.gate);
       if (!ids?.size || ids.has(c.testId)) continue;
+      // Привязка без приставки classname (или с лишней) находит свой testcase
+      // при доставке (`matchTestcase`): ошибки нет.
+      if (resolveTestId(ids, c.testId)) continue;
       const near = [...ids].find(
         (id) => id.endsWith('.' + c.testId) || c.testId!.endsWith('.' + id),
       );
