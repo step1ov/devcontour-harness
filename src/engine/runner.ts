@@ -1,6 +1,10 @@
 import { freshDiagnosis, repeatedDefect } from '../projections/lead-recovery.ts';
 import { silentGateOnSha } from '../verification/gates-at.ts';
-import { controllerTemp } from '../environment/controller-temp.ts';
+import {
+  controllerTemp,
+  controllerTempSweepDisabled,
+  sweepControllerTemp,
+} from '../environment/controller-temp.ts';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
@@ -505,6 +509,9 @@ export async function copyNoFollow(from: string, to: string, seen: Stats): Promi
   }
 }
 
+/** Уборка корней controller уже запущена этим процессом (alpha.83). */
+let controllerTempSwept = false;
+
 /** Каталог выходов проекта, рабочий в копии проверок reviewer (P13b-4). */
 const SCRATCH_DIR = '.artifacts';
 /** Общепринятый каталог отчётов проекта, рабочий в копии проверок (P-ii1-3). */
@@ -770,6 +777,11 @@ export class Runner {
     this.sweep.start();
     // Брошенные копии проверок прежнего controller (ревью A1 L4).
     void this.sweepProbeCopies();
+    // Брошенные корни controller в `/tmp` (alpha.83): один раз на процесс.
+    if (!controllerTempSwept && !controllerTempSweepDisabled()) {
+      controllerTempSwept = true;
+      void sweepControllerTemp().catch(() => undefined);
+    }
     // Группы, оставшиеся замороженными после гибели прежнего controller
     // посреди остановки (ревью alpha.78 M2).
     void reapFrozenGroups().catch(() => undefined);
@@ -3336,12 +3348,27 @@ export class Runner {
    * до удаления. В сомнении дерево остаётся: отказ назван поимённо и не срывает
    * остальные деревья. Один запуск на каталог состояния; `dryRun` ничего не пишет.
    */
-  async cleanupWorktrees({ dryRun = false }: { dryRun?: boolean } = {}) {
+  async cleanupWorktrees({
+    dryRun = false,
+    tempBase,
+  }: {
+    dryRun?: boolean;
+    /** Каталог корней controller для уборки (тесты); нет — системный, если уборка не выключена. */
+    tempBase?: string;
+  } = {}) {
     const unlock = dryRun
       ? undefined
       : await lockCleanup(join(this.options.stateDir, 'worktree-cleanup.lock'));
     try {
-      return await this.sweepWorktrees(dryRun);
+      const data = await this.sweepWorktrees(dryRun);
+      // Брошенные корни controller (alpha.83): та же команда уборки.
+      const temp =
+        tempBase !== undefined || !controllerTempSweepDisabled()
+          ? await sweepControllerTemp({ dryRun, ...(tempBase ? { base: tempBase } : {}) }).catch(
+              () => undefined,
+            )
+          : undefined;
+      return { ...data, ...(temp ? { controllerTemp: temp } : {}) };
     } finally {
       await unlock?.();
     }

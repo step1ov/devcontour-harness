@@ -10,3 +10,8 @@ scopeTestTemp();
 // сразу. Тест паузы задаёт её явно (`HarnessOptions.providerBackoffMs`) или
 // переменной своего процесса.
 process.env.HARNESS_PROVIDER_BACKOFF_MS ??= '0';
+
+// Уборка корней controller в системном `/tmp` (alpha.83) в тестах выключена:
+// процессы тестов не трогают каталоги вне своего TMPDIR. Тест уборки задаёт
+// каталог явно (`sweepControllerTemp({ base })`).
+process.env.HARNESS_TEMP_SWEEP ??= 'off';
