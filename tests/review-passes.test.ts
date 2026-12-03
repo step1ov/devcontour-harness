@@ -224,6 +224,9 @@ test('off: второго прохода нет; always по метке security
                 line: 1,
                 rule: null,
                 evidence: 'console.log(token)',
+                // Исполненная проба (alpha.83): без неё находка против
+                // одобрения — заметка.
+                command: 'grep -n token src/greet.js',
               },
             ],
           },

@@ -15,7 +15,8 @@
 //
 // Поток solo (alpha.79, `thinFlow: solo`): на шаге 5 ревью сдачи нет (и
 // регрессионных gates — их отклоняет validate), кроме чувствительной работы
-// (`handoverReviewOn`, alpha.81): её сдача проходит ревью, как в works. Принятие дерево и сессии не
+// (`handoverReviewOn`, alpha.81): её сдача проходит ревью, как в works; у
+// исправления выпуска (alpha.83) — нет при любых метках. Принятие дерево и сессии не
 // убирает — их продолжает следующая работа репозитория в выпуске (`thread.ts`).
 
 import { randomUUID } from 'node:crypto';
@@ -38,6 +39,7 @@ import {
   soloFlowOn,
 } from '../contracts/index.ts';
 import { gateFeedback } from '../engine/gate-feedback.ts';
+import { releaseFixMark, releaseFixWork } from '../engine/release-fix.ts';
 import { countedFailure } from '../projections/lead-recovery.ts';
 import { evaluateInput, normalizeImplementation } from '../engine/input-policy.ts';
 import { attemptSecretsNote, leadDiagnosisNote, prompt } from '../engine/prompt.ts';
@@ -198,11 +200,21 @@ async function writer(
     const fix = kit.engine.read((v) => releaseFixHandover(v));
     // Дешёвый gate с тем же запуском, что gate поручения, не повторяется (alpha.83).
     const cheap = fix ? releaseFixCandidates(repo.gates, gates).candidates : [];
+    // Ревью сдачи — по тому же правилу, что на шаге 5 (alpha.83): у
+    // исправления выпуска метка его не включает, и текст о нём молчит.
+    const reviewed = handoverReviewOn(
+      kit.policy,
+      work.order.labels,
+      kit.engine.read((v) => releaseFixWork(v, work.id)),
+    );
     return soloWriterText(
       t.thread,
       others.filter((g) => !fix || !cheapGate(g)).map(shown),
-      sensitiveLabelOf(kit.policy.review.passes, work.order.labels),
+      reviewed ? sensitiveLabelOf(kit.policy.review.passes, work.order.labels) : undefined,
       fix ? cheap.map(shown) : undefined,
+      // «Настройку — во все места» — по записанному признаку (alpha.83), как
+      // решение о ревью; без записи регистрации — по раунду выпуска.
+      kit.engine.read((v) => releaseFixMark(v, work.id)) ?? fix,
     );
   };
   const full = prompt({
@@ -641,7 +653,15 @@ async function verify(
       // сдачи. Поток solo (alpha.79) ревью сдачи не делает: независимое ревью
       // — у выпуска, один раз на принятой цели; чувствительная работа
       // (метки `sensitiveLabels`, alpha.81) проходит ревью сдачи и в solo.
-      if (handoverReviewOn(kit.policy, work.order.labels))
+      // Исправление выпуска (alpha.83, `work-seen.releaseFix`) — без ревью
+      // сдачи при любых метках: следом идёт раунд ревью выпуска.
+      if (
+        handoverReviewOn(
+          kit.policy,
+          work.order.labels,
+          kit.engine.read((v) => releaseFixWork(v, work.id)),
+        )
+      )
         await kit.review(at, work, cwd, target, sha, 'integration', artifacts, signal, context);
       // Регрессионные gates (alpha.76, R3) — после одобренного ревью, в том же
       // дереве и окружении, до CAS. Провал — обычный провал gate: writer

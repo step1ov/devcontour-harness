@@ -117,8 +117,17 @@ export type ReleaseOutline = z.infer<typeof releaseOutlineSchema>;
  * `work-seen` у `@workspace` по ID работы — когда её впервые зарегистрировал
  * граф. По ней прогноз называет рост плана («план вырос: +W»). У работ,
  * зарегистрированных раньше alpha.68, записи нет.
+ *
+ * `releaseFix` (alpha.83) — работа впервые зарегистрирована, когда у её
+ * репозитория в нынешнем выпуске уже был раунд ревью выпуска: ID последнего
+ * такого раунда. Это работа-исправление выпуска; признак записан один раз и
+ * от времени проверки не зависит (`handoverReviewOn`).
  */
-export const workSeenSchema = z.strictObject({ at: isoTimeSchema, graphId: idSchema });
+export const workSeenSchema = z.strictObject({
+  at: isoTimeSchema,
+  graphId: idSchema,
+  releaseFix: z.string().min(1).max(200).optional(),
+});
 export type WorkSeen = z.infer<typeof workSeenSchema>;
 
 /** Ответ `lead-outline`. */

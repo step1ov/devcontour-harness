@@ -195,6 +195,13 @@ export interface ReceiverContext {
   order: WorkOrder;
   /** Граф, в котором получатель держит поручение. */
   graphId: string;
+  /**
+   * Поручение — исправление выпуска у получателя (alpha.83: его запись
+   * `work-seen.releaseFix`, `releaseFixWork`). В потоке solo такой работе
+   * запись ревью сдачи не нужна при любых метках — правило `handoverReviewOn`,
+   * то же, что у сдачи и приёмки движка. Нет поля — не исправление.
+   */
+  releaseFix?: boolean;
   /** Договоры поручения по его ссылкам (документы у получателя). */
   contracts: ContractDocument[];
   /** Политика получателя: репозиторий поручения, потребители и их зависимости, роли, ревью. */
@@ -777,8 +784,9 @@ export function resultProblems(result: RunResult, context: ReceiverContext): str
         (named.has(gate) ? undefined : last(['not-applicable'] as const, phase, gate)),
     })),
     // Поток solo (alpha.79): ревью сдачи нет — независимое ревью у выпуска;
-    // у чувствительной работы (alpha.81) ревью сдачи требуется, как в works.
-    ...(!handoverReviewOn(policy, order.labels)
+    // у чувствительной работы (alpha.81) ревью сдачи требуется, как в works,
+    // кроме исправления выпуска (alpha.83, `context.releaseFix`).
+    ...(!handoverReviewOn(policy, order.labels, context.releaseFix === true)
       ? []
       : [
           {

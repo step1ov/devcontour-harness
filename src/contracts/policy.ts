@@ -851,8 +851,11 @@ export const soloFlowOn = (policy: {
  * Независимое ревью сдачи (alpha.81). Вне потока solo — всегда; в solo —
  * только у чувствительной работы (метка из `review.passes.sensitiveLabels`,
  * без поля — `SENSITIVE_WORK_LABELS`): её сдача проходит то же ревью, что в
- * потоке works, второй проход — по режиму `sensitive`. Одно правило для
- * сдачи (`thinFlow.verify`), приёмки движка и проверки у получателя.
+ * потоке works, второй проход — по режиму `sensitive`. Работа-исправление
+ * выпуска (`releaseFix`, alpha.83: запись `work-seen.releaseFix`) в solo
+ * ревью сдачи не проходит при любых метках — сразу за ней идёт раунд ревью
+ * выпуска. Одно правило для сдачи (`thinFlow.verify`), приёмки движка и
+ * проверки у получателя.
  */
 export const handoverReviewOn = (
   policy: {
@@ -861,7 +864,10 @@ export const handoverReviewOn = (
     review?: { passes?: ReviewPassesPolicy | undefined } | undefined;
   },
   labels: readonly string[] | undefined,
-): boolean => !soloFlowOn(policy) || sensitiveLabelOf(policy.review?.passes, labels) !== undefined;
+  releaseFix = false,
+): boolean =>
+  !soloFlowOn(policy) ||
+  (!releaseFix && sensitiveLabelOf(policy.review?.passes, labels) !== undefined);
 
 /** Отказ `thinFlow: solo` вне тонкого режима (validate и doctor). */
 export const SOLO_OUTSIDE_THIN =

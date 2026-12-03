@@ -86,6 +86,7 @@ import {
   writeGuardActive,
   blockingOf,
   mergePasses,
+  rejectSummary,
   needsSecondPass,
   refutePromptText,
   refuteResultSchema,
@@ -4894,8 +4895,15 @@ export class Runner {
       parsed.data,
       choice.mode,
     );
+    // Отказ после одобрившего первого прохода (alpha.83): причина — свои
+    // блокирующие находки, а не сводка одобрения.
     const next = checkCodeReview(
-      { ...first, approved: merged.approved, findings: merged.findings },
+      {
+        ...first,
+        approved: merged.approved,
+        findings: merged.findings,
+        ...(first.approved && !merged.approved ? { summary: rejectSummary(merged.findings) } : {}),
+      },
       input.history,
       { runId: attempt.id, phase: input.phase, sha: input.sha },
       { redact: response.redact },
@@ -4920,6 +4928,7 @@ export class Runner {
           basis: response.redact(r.basis).slice(0, 4000),
         })),
         missed: merged.missed,
+        ...(merged.advisory ? { advisory: merged.advisory } : {}),
         overturned: !first.approved && merged.approved,
         log,
       },
@@ -6176,6 +6185,7 @@ function passesText(passes: ReviewPassesRecord | undefined) {
     ` [второй проход: подтверждено ${passes.confirmed} из ${passes.first}` +
     (passes.refuted.length ? `, снято ${passes.refuted.length}` : '') +
     (passes.missed ? `, пропущено первым ${passes.missed}` : '') +
+    (passes.advisory ? `, без исполненной проверки (заметки) ${passes.advisory}` : '') +
     (passes.overturned ? '; отказ первого прохода снят' : '') +
     ']'
   );
