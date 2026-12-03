@@ -202,6 +202,91 @@ test('P-ii1-3: .reports и каталоги путей отчётов gates — 
   ctx.store.close();
 });
 
+// Ревью alpha.83: ссылки workspace ставятся после всех элементов копии; если
+// под каталогом пакета что-то не перенесено (предел копии выходов сборки), пакет
+// копии неполон — ссылка ведёт в пакет кандидата, как до alpha.83.
+test('ревью alpha.83: пакет workspace с не перенесённым выходом сборки (предел копии) — ссылка на пакет кандидата; полный пакет — в копию', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  const repo = ctx.repo.dir;
+  write(repo, {
+    '.gitignore': 'node_modules/\ndist/\n',
+    'package.json': '{"name":"root","private":true}\n',
+    'packages/big/package.json': '{"name":"@acme/big","main":"dist/0.js"}\n',
+    'packages/small/package.json': '{"name":"@acme/small","main":"dist/index.js"}\n',
+  });
+  ctx.repo.git('add', '-A');
+  ctx.repo.git('commit', '-q', '-m', 'workspace');
+  const many: Record<string, string> = {};
+  for (let i = 0; i < 2001; i++) many[`packages/big/dist/${i}.js`] = 'x';
+  write(repo, { ...many, 'packages/small/dist/index.js': 'module.exports = 1;\n' });
+  mkdirSync(join(repo, 'node_modules/@acme'), { recursive: true });
+  symlinkSync('../../packages/big', join(repo, 'node_modules/@acme/big'));
+  symlinkSync('../../packages/small', join(repo, 'node_modules/@acme/small'));
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-ws-budget-')));
+  const copy = made(await ctx.runner.probeCopy(repo, sha, dir));
+  const root = realpathSync(copy.cwd);
+  assert.ok(
+    copy.dropped?.entries.some((e) => e.path === 'packages/big/dist' && e.reason === 'budget'),
+    JSON.stringify(copy.dropped),
+  );
+  const real = (p: string) => realpathSync(join(copy.cwd, p));
+  assert.equal(real('node_modules/@acme/big'), join(realpathSync(repo), 'packages/big'));
+  assert.equal(real('node_modules/@acme/small'), join(root, 'packages/small'));
+  assert.ok(existsSync(join(copy.cwd, 'packages/small/dist/index.js')));
+  assert.equal(ctx.repo.git('-C', copy.cwd, 'status', '--porcelain', '--untracked-files=all'), '');
+  await copy.dispose();
+  ctx.store.close();
+});
+
+// Ревью alpha.83: каталог пути отчёта gate становится рабочим, только если он не
+// отслеживается git. Отслеживаемый каталог пакета (`packages/web/junit.xml`)
+// рабочим не становится: его выход сборки — копия целиком, а не пустые каталоги.
+test('ревью alpha.83: отслеживаемый каталог пакета с отчётом gate — не рабочий каталог; его dist копируется целиком; неотслеживаемый каталог отчёта и .reports — рабочие', async () => {
+  const ctx = setup({ scenario: { writer: implement(), reviewer: approve() } });
+  const repo = ctx.repo.dir;
+  write(repo, {
+    '.gitignore': 'dist/\njunit.xml\ntest-results/\n.reports/\n',
+    'package.json': '{"name":"root"}\n',
+    'packages/web/package.json': '{"name":"web"}\n',
+  });
+  ctx.repo.git('add', '-A');
+  ctx.repo.git('commit', '-q', '-m', 'web');
+  write(repo, {
+    'packages/web/dist/assets/app.js': 'built\n',
+    'packages/web/dist/index.html': '<html/>\n',
+    'packages/web/junit.xml': '<testsuite/>\n',
+    'test-results/unit/trace.txt': 'old\n',
+    '.reports/services/receipt.json': '{}\n',
+  });
+  const sha = ctx.repo.git('rev-parse', 'HEAD');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'harness-probe-tracked-report-')));
+  const copy = made(
+    await ctx.runner.probeCopy(repo, sha, dir, [
+      'packages/web/junit.xml',
+      'test-results/unit/junit.xml',
+    ]),
+  );
+  assert.equal(
+    readFileSync(join(copy.cwd, 'packages/web/dist/assets/app.js'), 'utf8'),
+    'built\n',
+    'dist пакета — копия целиком, вложенные каталоги не пустые',
+  );
+  assert.ok(!lstatSync(join(copy.cwd, 'packages/web/dist')).isSymbolicLink());
+  assert.ok(!existsSync(join(copy.cwd, 'packages/web/junit.xml')), 'отчёт gate не перенесён');
+  assert.ok(
+    !copy.dropped?.entries.some((e) => e.path.startsWith('packages/web')),
+    JSON.stringify(copy.dropped),
+  );
+  for (const d of ['test-results/unit', '.reports/services']) {
+    const st = lstatSync(join(copy.cwd, d));
+    assert.ok(st.isDirectory() && !st.isSymbolicLink(), d + ' — рабочий каталог');
+  }
+  assert.equal(ctx.repo.git('-C', copy.cwd, 'status', '--porcelain', '--untracked-files=all'), '');
+  await copy.dispose();
+  ctx.store.close();
+});
+
 test('P-ii1-3: запрос reviewer в записываемой копии не называет .reports только для чтения; без копии — прежнее предупреждение о EPERM', () => {
   const gates = [
     {

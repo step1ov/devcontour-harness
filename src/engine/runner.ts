@@ -4366,14 +4366,24 @@ export class Runner {
         .filter((r) => r && !r.startsWith('..') && !isAbsolute(r))
         .map((r) => r.split(sep).join('/'));
       const normal = (r: string) => relative(cwd, resolve(cwd, r)).split(sep).join('/');
+      // Каталог пути отчёта — рабочий, только если он не отслеживается git
+      // (ревью alpha.83): отслеживаемый каталог пакета (`packages/web` для
+      // `packages/web/junit.xml`) рабочим не становится — его `dist` иначе
+      // стал бы пустым каталогом вместо копии выходов сборки.
+      const reportDirs: string[] = [];
+      for (const d of new Set(reportPaths.map((r) => dirname(r)))) {
+        if (!d || d === '.') continue;
+        if (!(await git(checkout, 'ls-tree', '--name-only', 'HEAD', '--', d).catch(() => '')))
+          reportDirs.push(d);
+      }
       const scratchPaths = [
         SCRATCH_DIR,
-        // Каталог отчётов проекта и каталоги путей JUnit gates (P-ii1-3,
-        // alpha.83): репортеры проекта и проверки с настоящими сервисами
-        // пишут туда не только отчёт gate (JUnit своих наборов, квитанции
-        // сервисов) — ссылка на кандидата давала EPERM.
+        // Каталог отчётов проекта и неотслеживаемые каталоги путей JUnit gates
+        // (P-ii1-3, alpha.83): репортеры проекта и проверки с настоящими
+        // сервисами пишут туда не только отчёт gate (JUnit своих наборов,
+        // квитанции сервисов) — ссылка на кандидата давала EPERM.
         REPORTS_DIR,
-        ...reportPaths.map((r) => dirname(r)).filter((d) => d && d !== '.'),
+        ...reportDirs,
         ...outputs.map(normal).filter((r) => r && !r.startsWith('..') && !isAbsolute(r)),
       ];
       // Рабочий каталог выходов (P13b-4): в пилоте 13b 9 из 10 ревью получали
@@ -4405,7 +4415,10 @@ export class Runner {
       // машины мал; не перенесённое записано в probe-copy.json и review.json.
       const budget = { files: 0, bytes: 0 };
       const dropped: ProbeCopyDropped = { count: 0, bytes: 0, entries: [] };
+      /** Все не перенесённые пути (в `dropped.entries` — не больше 50). */
+      const droppedPaths: string[] = [];
       const drop = (path: string, reason: ProbeCopyDropReason, bytes = 0) => {
+        droppedPaths.push(path);
         dropped.count++;
         dropped.bytes += bytes;
         if (dropped.entries.length < 50) dropped.entries.push({ path, reason });
@@ -4474,7 +4487,11 @@ export class Runner {
       // кандидате ведёт в его отслеживаемый каталог вне `node_modules`, в
       // копии ведёт в тот же каталог копии (относительной ссылкой); прочие
       // пакеты — по-прежнему ссылки на кандидата (хранилище `.pnpm`).
+      // Ссылки workspace ставятся после всех элементов (ревью alpha.83): если
+      // что-то под каталогом пакета не перенесено (предел копии выходов,
+      // `dropped`), пакет копии неполон — тогда ссылка на кандидата, как прежде.
       const realCwd = await realpath(cwd);
+      const deferred: string[] = [];
       const workspaceTarget = async (m: string): Promise<string | undefined> => {
         const st = await lstat(join(cwd, m)).catch(() => undefined);
         if (!st?.isSymbolicLink()) return undefined;
@@ -4490,21 +4507,32 @@ export class Runner {
       };
       const workspaceLink = async (m: string) => {
         const rel = await workspaceTarget(m);
-        if (!rel) return false;
-        return link(relative(dirname(join(checkout, m)), join(checkout, rel)), join(checkout, m));
+        const partial =
+          rel &&
+          droppedPaths.some((d) => d === rel || d.startsWith(rel + '/') || rel.startsWith(d + '/'));
+        if (
+          rel &&
+          !partial &&
+          (await link(relative(dirname(join(checkout, m)), join(checkout, rel)), join(checkout, m)))
+        )
+          return;
+        await link(join(cwd, m), join(checkout, m));
       };
-      /** Элемент `node_modules`: ссылка workspace, каталог области `@scope` или ссылка на кандидата. */
+      /** Элемент `node_modules`: ссылка workspace (позже), каталог области `@scope` или ссылка на кандидата. */
       const moduleEntry = async (m: string) => {
-        if (await workspaceLink(m)) return;
+        if (await workspaceTarget(m)) {
+          deferred.push(m);
+          return;
+        }
         const st = await lstat(join(cwd, m)).catch(() => undefined);
         if (st?.isDirectory() && basename(m).startsWith('@')) {
           const entries = await readdir(join(cwd, m)).catch(() => [] as string[]);
           const linked = await Promise.all(entries.map((e) => workspaceTarget(m + '/' + e)));
           if (linked.some(Boolean)) {
             await mkdir(join(checkout, m));
-            for (const e of entries)
-              if (!(await workspaceLink(m + '/' + e)))
-                await link(join(cwd, m, e), join(checkout, m, e));
+            for (const [i, e] of entries.entries())
+              if (linked[i]) deferred.push(m + '/' + e);
+              else await link(join(cwd, m, e), join(checkout, m, e));
             return;
           }
         }
@@ -4569,6 +4597,7 @@ export class Runner {
         await mkdir(dirname(join(checkout, m)), { recursive: true });
         if (await place(m)) linked.push(m);
       }
+      for (const m of deferred) await workspaceLink(m);
       if (linked.length)
         await writeFile(
           join(checkout, '.git', 'info', 'exclude'),
