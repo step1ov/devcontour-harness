@@ -6,19 +6,25 @@ import { workspaceGraphAt } from './workspace-graph.ts';
 /**
  * Покрытие gate другим gate того же профиля (alpha.83): только статический
  * разбор команд и `scripts` package.json на коммите, без исполнения. Gate B
- * покрыт gate A, когда A наверняка исполняет то же, что B:
+ * покрыт gate A, когда разбор показывает, что A исполняет то же, что B:
  *
  * - команда B — `npm|pnpm|yarn run <script>` пакета P (или `pnpm --filter`,
  *   `npm -w`, `yarn workspace`), а A запускает этот script в P — прямо,
  *   рекурсивно по workspace (`pnpm -r run X`, `npm run X --workspaces`,
- *   `yarn workspaces run X`, `turbo run X`) или через script, который его
- *   вызывает;
+ *   `yarn workspaces run X`) или через script, который его вызывает;
  * - или script, который исполняет A, буквально содержит команду B в том же
  *   каталоге.
  *
+ * `turbo run` покрывающим не считается (ревью alpha.83 S4): кэш turbo
+ * воспроизводит прежний вывод без исполнения, а строгий режим env меняет
+ * окружение задачи — это не то же исполнение.
+ *
  * Скрипты разбираются только цепочкой `&&` (провал любого звена роняет A);
- * `;`, `||`, `|`, подстановки, кавычки и перенаправления разбор
- * останавливают. Всё, в чём нет уверенности, — «не покрыт».
+ * `;`, `||`, `|`, `#`, подстановки, кавычки и перенаправления разбор
+ * останавливают, как и звено со встроенной командой оболочки, которая может
+ * завершить или пропустить остаток цепочки (`exit`, `exec`, `false`, `set`,
+ * `eval`, ...), и присваивание переменной. Всё, в чём нет уверенности, — «не
+ * покрыт».
  */
 
 /** Покрытие: gate `gate` исполняется внутри `by`. */
@@ -43,7 +49,7 @@ export interface ScriptTree {
 }
 
 type Gate = Pick<GatePolicy, 'id' | 'command' | 'cwd' | 'kind'> &
-  Partial<Pick<GatePolicy, 'ui' | 'property' | 'artifacts' | 'dependsOn'>>;
+  Partial<Pick<GatePolicy, 'ui' | 'property' | 'artifacts' | 'dependsOn' | 'report'>>;
 
 /** Единица исполнения: script пакета или буквальная команда в каталоге. */
 type Unit =
@@ -82,11 +88,6 @@ const quietFlags = new Set([
   '--color',
   '--no-color',
 ]);
-/** Флаги turbo, которые не сужают и не ослабляют исполнение. */
-const turboFlag = (a: string) =>
-  ['--force', '--no-cache', '--no-daemon', '--continue'].includes(a) ||
-  /^--(?:concurrency|output-logs|log-order|ui|log-prefix)=\S+$/.test(a);
-
 /** Вызов script: в одном пакете или рекурсивно по workspace. */
 type Call =
   | { kind: 'package'; dir: string; script: string }
@@ -112,28 +113,10 @@ export function scriptCalls(
     }
     return /^(@[^/\s]+\/)?[^/\s@*?{}[\]!^]+$/.test(spec) ? byName(spec) : undefined;
   };
-  const scriptOf = (dir: string, name: string) =>
-    tree.packages.find((p) => p.dir === dir)?.scripts[name] !== undefined;
-  // turbo — прямо, через npx, `pnpm exec`, `pnpm turbo` / `yarn turbo` (без script turbo).
-  const turbo =
-    tool === 'turbo'
-      ? args
-      : tool === 'npx' && base(args[0] ?? '') === 'turbo'
-        ? args.slice(1)
-        : (tool === 'pnpm' || tool === 'npm') && args[0] === 'exec' && args[1] === 'turbo'
-          ? args.slice(2)
-          : (tool === 'pnpm' || tool === 'yarn') && args[0] === 'turbo' && !scriptOf(at, 'turbo')
-            ? args.slice(1)
-            : undefined;
-  if (turbo) {
-    // turbo видит весь workspace только из его корня.
-    if (at !== '.') return undefined;
-    const rest = turbo[0] === 'run' ? turbo.slice(1) : turbo;
-    const tasks = rest.filter((a) => !a.startsWith('-'));
-    if (!tasks.length || rest.some((a) => a.startsWith('-') && !turboFlag(a))) return undefined;
-    if (tasks.some((t) => !/^[\w:.-]+$/.test(t) || t.includes('#'))) return undefined;
-    return tasks.map((script) => ({ kind: 'recursive', script, root: false }));
-  }
+  // turbo (прямо, `pnpm turbo`, `yarn turbo`) покрывающим не считается: кэш
+  // и строгий env делают его исполнение не равносильным (ревью alpha.83 S4).
+  if (tool === 'turbo' || ((tool === 'pnpm' || tool === 'yarn') && args[0] === 'turbo'))
+    return undefined;
   if (tool !== 'pnpm' && tool !== 'npm' && tool !== 'yarn') return undefined;
   let dir = at;
   let recursive = false;
@@ -213,11 +196,28 @@ export function scriptCalls(
   return dirs.map((d) => ({ kind: 'package', dir: d, script: script }));
 }
 
+/**
+ * Встроенные команды и слова оболочки, которые могут завершить, заменить или
+ * пропустить остаток цепочки либо поменять окружение следующих звеньев
+ * (ревью alpha.83 B2). Звено с таким argv[0] покрытия не даёт: неизвестное
+ * имя допустимо только как обычная программа.
+ */
+const shellWords = new Set(
+  'exit exec return kill set unset export false trap eval source . : break continue shift wait builtin command enable alias unalias readonly declare typeset local let shopt ulimit umask pushd popd logout suspend fg bg jobs disown times hash getopts read type ! if then else elif fi do done while until for case esac select function time coproc'.split(
+    ' ',
+  ),
+);
+
 /** Звенья цепочки `&&`, или undefined — script не разобрать наверняка. */
 function chain(text: string): string[][] | undefined {
   const segments = text.split('&&').map((s) => s.trim());
-  if (segments.some((s) => !s || /[;|&<>`$()'"\\\n*?{}[\]]/.test(s))) return undefined;
-  return segments.map((s) => s.split(/\s+/));
+  if (segments.some((s) => !s || /[;|&<>`$()'"\\\n*?{}[\]#]/.test(s))) return undefined;
+  const links = segments.map((s) => s.split(/\s+/));
+  // Звено, которое может остановить или пропустить следующие, или
+  // присваивание (`CI=1 cmd`) — разбор останавливается целиком.
+  if (links.some((argv) => shellWords.has(posix.basename(argv[0]!)) || argv[0]!.includes('=')))
+    return undefined;
+  return links;
 }
 
 const LIMIT = 2000;
@@ -295,16 +295,19 @@ function required(gate: Gate, tree: ScriptTree): { literal: Unit; scripts?: Unit
 
 /**
  * Пары покрытия gates одного профиля (`gates` — в порядке профиля): все
- * gate B, которые исполняет gate A. Gate с UI, генеративный, с артефактами
- * или предпосылка другого gate (`dependsOn`) покрытым не считается: его
- * исполнение даёт больше, чем исход команды.
+ * gate B, которые исполняет gate A. Gate с UI, генеративный, с артефактами,
+ * с JUnit `report` или предпосылка другого gate (`dependsOn`) покрытым не
+ * считается: его исполнение даёт больше, чем исход команды.
  */
 export function gateCoverage(gates: readonly Gate[], tree: ScriptTree): GateCoverage[] {
   const runs = new Map(gates.map((g) => [g.id, executed(g, tree)]));
   const depended = new Set(gates.flatMap((g) => g.dependsOn ?? []));
   const out: GateCoverage[] = [];
   for (const b of gates) {
-    if (b.ui || b.property || b.artifacts?.length || depended.has(b.id)) continue;
+    // Gate с JUnit `report` покрытым не бывает (ревью alpha.83 B1): его
+    // прогон читает отчёт и падает на провалах и пропущенных случаях даже при
+    // коде 0 — исход команды внутри другого gate этого не проверяет.
+    if (b.ui || b.property || b.artifacts?.length || b.report || depended.has(b.id)) continue;
     const need = required(b, tree);
     for (const a of gates) {
       if (a.id === b.id) continue;

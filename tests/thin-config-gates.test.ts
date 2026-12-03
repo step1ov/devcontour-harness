@@ -13,8 +13,10 @@ import {
   cheapGate,
   configChangedGates,
   packageScript,
+  releaseFixCandidates,
   releaseFixGates,
   releaseFixHandover,
+  sameGateRun,
 } from '../src/thin/config-gates.ts';
 import { repo, write } from './git-fixture.ts';
 
@@ -345,5 +347,35 @@ test('ревью a82 M1: releaseFixGates — ранний ui-gate и непри�
     releaseFixGates(explicit, [], ['env-check']).map((g) => g.gate),
     ['browser', 'env-check'],
     'явная предпосылка исполняется',
+  );
+});
+
+test('ревью alpha.83 N4/B3: sameGateRun — та же команда, каталог, вид и report; двойник неисполненного gate — кандидат', () => {
+  const cmd = ['node', 'lint.js'];
+  const report = { type: 'junit' as const, path: 'l.xml' };
+  assert.equal(sameGateRun(gate('a', cmd), gate('b', cmd, { cwd: '.' })), true);
+  assert.equal(sameGateRun(gate('a', cmd), gate('b', cmd, { kind: 'test' })), false, 'вид');
+  assert.equal(sameGateRun(gate('a', cmd), gate('b', cmd, { report })), false, 'report у одного');
+  assert.equal(
+    sameGateRun(gate('a', cmd, { report }), gate('b', cmd, { report: { ...report } })),
+    true,
+    'одинаковый report',
+  );
+  assert.equal(
+    sameGateRun(gate('a', cmd, { report }), gate('b', cmd, { report: { ...report, path: 'x' } })),
+    false,
+  );
+  const order = gate('lint', cmd, { when: { paths: ['docs/**'] } });
+  const copy = gate('lint-copy', cmd);
+  const withReport = gate('lint-report', cmd, { report });
+  const repoGates = [order, copy, withReport];
+  assert.deepEqual(releaseFixCandidates(repoGates, [order]), {
+    candidates: [withReport],
+    duplicates: [{ gate: 'lint-copy', of: 'lint' }],
+  });
+  assert.deepEqual(
+    releaseFixCandidates(repoGates, [order], new Set(), []),
+    { candidates: [copy, withReport], duplicates: [] },
+    'gate поручения не исполнен — двойник исполняется; сам он — нет',
   );
 });

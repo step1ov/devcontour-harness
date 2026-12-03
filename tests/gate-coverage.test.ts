@@ -76,10 +76,32 @@ test('alpha.83: корневой pnpm run test с pnpm -r покрывает tes
   );
 });
 
-test('alpha.83: turbo run, npm --workspaces, yarn workspace и буквальная команда в script', () => {
+test('alpha.83: npm --workspaces, yarn workspace и буквальная команда в script; turbo не покрывает', () => {
+  // Ревью alpha.83 S4: turbo (кэш, строгий env) — не то же исполнение.
+  for (const all of [
+    'pnpm turbo run test lint --continue',
+    'turbo run test',
+    'turbo test',
+    'npx turbo run test',
+    'pnpm exec turbo run test',
+    'yarn turbo run test',
+  ])
+    assert.deepEqual(
+      pairs([gate('all', all), gate('m', 'yarn workspace mobile test')], tree({})),
+      [],
+      all,
+    );
   assert.deepEqual(
     pairs(
-      [gate('all', 'pnpm turbo run test lint --continue'), gate('m', 'yarn workspace mobile test')],
+      [gate('r', 'pnpm run test'), gate('m', 'yarn workspace mobile test')],
+      tree({ test: 'turbo run test' }),
+    ),
+    [],
+    'script корня с turbo',
+  );
+  assert.deepEqual(
+    pairs(
+      [gate('all', 'yarn workspaces run test'), gate('m', 'yarn workspace mobile test')],
       tree({}),
     ),
     ['m<all'],
@@ -133,6 +155,62 @@ test('alpha.83: нет уверенности — нет покрытия (;, ||
     engine,
     gate('after', 'node x.js', { dependsOn: ['engine'] }),
   ]);
+});
+
+test('ревью alpha.83 B2: #, exit, exec, false и другие слова оболочки в цепочке — нет покрытия', () => {
+  const unit = (root: Record<string, string>) =>
+    pairs([gate('check', 'npm run check', { kind: 'check' }), gate('unit', 'npm run unit')], {
+      ...tree(root),
+    });
+  const base = { unit: 'node --test' };
+  assert.deepEqual(
+    unit({ ...base, check: 'npm run lint && npm run unit' }),
+    ['unit<check'],
+    'контроль',
+  );
+  for (const check of [
+    'npm run lint # && npm run unit',
+    'exit 0 && npm run unit',
+    'exec eslint . && npm run unit',
+    'false && npm run unit',
+    'set +e && npm run unit',
+    'eval npm && npm run unit',
+    'source env.sh && npm run unit',
+    '. env.sh && npm run unit',
+    ': && npm run unit',
+    'export CI=1 && npm run unit',
+    'CI=1 npm run lint && npm run unit',
+    'trap x EXIT && npm run unit',
+    'kill 1 && npm run unit',
+    '/usr/bin/false && npm run unit',
+    'wait && npm run unit',
+  ])
+    assert.deepEqual(unit({ ...base, check }), [], check);
+});
+
+test('ревью alpha.83 B1: gate с JUnit report не покрыт; check-gate без report — покрыт', () => {
+  const report = { type: 'junit' as const, path: 'j.xml' };
+  assert.deepEqual(
+    pairs(
+      [
+        gate('root-test', 'pnpm run test', { report }),
+        gate('engine', 'pnpm --filter @m/engine run test', { report }),
+      ],
+      tree(),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    pairs(
+      [
+        gate('root-lint', 'pnpm -r run lint', { kind: 'check', report }),
+        gate('engine-lint', 'pnpm --filter @m/engine run lint', { kind: 'check' }),
+      ],
+      tree(),
+    ),
+    ['engine-lint<root-lint'],
+    'покрывающий с report — допустим',
+  );
 });
 
 test('alpha.83: набор пропуска — из одинаковых остаётся ранний; покрывающий позже покрытого check — только без gates между ними', () => {
@@ -193,7 +271,18 @@ test('alpha.83: разбор scripts на коммите из объектов G
       report: { type: 'junit', path: 'j.xml' },
     }));
   });
-  const notes = await coveredGateNotes(policy, '/');
+  // Ревью alpha.83 B1: gates с JUnit report не пропускаются — заметки нет.
+  assert.deepEqual(await coveredGateNotes(policy, '/'), []);
+  // Без report у покрытых (test-gate с отчётом нужен профилю — у root-test).
+  const plain = policyOf((p: Record<string, any>) => {
+    p.repositories[0].path = r.dir;
+    p.repositories[0].gates = gates.map((g) =>
+      g.id === 'root-test'
+        ? { ...g, report: { type: 'junit', path: 'j.xml' } }
+        : { ...g, kind: 'check' },
+    );
+  });
+  const notes = await coveredGateNotes(plain, '/');
   assert.equal(notes.length, 1);
   assert.match(notes[0]!, /^GATE_COVERED app \(engine — в root-test, web — в root-test\)/);
   assert.match(notes[0]!, /skipped-covered/);
@@ -213,7 +302,10 @@ test('alpha.83: полный прогон gates не исполняет покр
       p.isolation = { mode: 'none', domains: [] };
       const unit = p.repositories[0].gates[0];
       unit.command = nodeGate(script);
-      p.repositories[0].gates.push({ ...structuredClone(unit), id: 'unit-again' });
+      // Покрытый — без report (ревью alpha.83 B1: gate с report не пропускается).
+      const again = { ...structuredClone(unit), id: 'unit-again', kind: 'check' };
+      delete again.report;
+      p.repositories[0].gates.push(again);
     });
     const env = engineOf(policy, state);
     const run = (gates?: string[]) =>
@@ -228,7 +320,10 @@ test('alpha.83: полный прогон gates не исполняет покр
       });
     return { r, policy, env, state, run };
   };
-  const ok = setup(junit('<testcase classname="app" name="ok"/>'));
+  // Отчёт пишет только gate с report (у покрытого его нет).
+  const ok = setup(
+    `if (process.env.DEVCONTOUR_REPORT_PATH) ${junit('<testcase classname="app" name="ok"/>')}`,
+  );
   const full = await ok.run();
   assert.equal(full.passed, true);
   assert.deepEqual(

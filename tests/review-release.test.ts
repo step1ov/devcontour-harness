@@ -1386,16 +1386,29 @@ test('alpha.83: второй первый проход — другой запр
   f.scenario({
     reviewer: [
       verdict(true, {
-        findings: [{ ...finding('user_settings: второй INSERT', 'note'), rule: 'unique', line: 4 }],
+        findings: [
+          { ...finding('user_settings: второй INSERT падает', 'note'), rule: 'unique', line: 4 },
+        ],
       }),
       verdict(false, {
-        findings: [{ ...finding('singleton user_settings conflicts'), rule: 'unique', line: 6 }],
+        findings: [
+          {
+            ...finding('singleton user_settings: второй INSERT конфликтует'),
+            rule: 'unique',
+            line: 6,
+          },
+        ],
       }),
     ],
   });
   const r = await f.review();
   assert.equal(r.findings.length, 1, 'один дефект — одна находка');
   assert.equal(r.findings[0]?.severity, 'blocking', 'оценка — более строгая');
+  assert.match(
+    r.findings[0]?.message ?? '',
+    /конфликтует\nAlso reported by the other pass: user_settings: второй INSERT падает$/,
+    'исправляющий видит оба описания',
+  );
   assert.equal(r.approved, false);
   const dir = dirname(r.artifact);
   const first = readFileSync(join(dir, 'prompt.txt'), 'utf8');
@@ -1404,6 +1417,26 @@ test('alpha.83: второй первый проход — другой запр
   assert.match(second, /Your angle in this independent pass: a checklist/);
   assert.match(second, /secure context/);
   assert.equal(second.replace(SECOND_FIRST_PASS_TEXT + '\n\n', ''), first, 'остальное — то же');
+});
+
+// Ревью alpha.83 S2: то же правило в соседних строках, разный текст — два дефекта.
+test('ревью alpha.83 S2: security в строках 10 и 12 с разным текстом — две находки', async () => {
+  const f = fixture((p) => (p.review.passes = { release: 'off' }));
+  ready(f.engine, graphOf({ w: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({
+    reviewer: [
+      verdict(false, {
+        findings: [{ ...finding('токен пишется в журнал'), rule: 'security', line: 10 }],
+      }),
+      verdict(false, {
+        findings: [{ ...finding('форма без проверки CSRF'), rule: 'security', line: 12 }],
+      }),
+    ],
+  });
+  const r = await f.review();
+  assert.equal(r.findings.length, 2, 'два дефекта — две находки');
+  assert.equal(r.independent?.added, 1);
 });
 
 // Ревью a83: общее правило одного файла далеко друг от друга — два дефекта.

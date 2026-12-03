@@ -198,7 +198,10 @@ async function writer(
     });
     const others = repo.gates.filter((g) => !gates.some((x) => x.id === g.id));
     const fix = kit.engine.read((v) => releaseFixHandover(v));
-    // Дешёвый gate с тем же запуском, что gate поручения, не повторяется (alpha.83).
+    // Дешёвый gate с тем же запуском, что gate поручения, не повторяется
+    // (alpha.83). Здесь — со всеми gates поручения: какие из них окажутся
+    // неприменимыми, решит только сдача, а текст — лишь подсказка исполнителю
+    // (сама сдача сверяет с исполненными, ревью alpha.83 B3).
     const cheap = fix ? releaseFixCandidates(repo.gates, gates).candidates : [];
     // Ревью сдачи — по тому же правилу, что на шаге 5 (alpha.83): у
     // исправления выпуска метка его не включает, и текст о нём молчит.
@@ -583,21 +586,30 @@ async function verify(
         );
         const config = new Set(extra.map((g) => g.gate));
         // Дешёвые gates вне поручения: о своих применимость уже решена. Gate
-        // с тем же запуском (команда и каталог), что gate поручения или
-        // выбранный по конфигурации, не повторяется (alpha.83).
+        // с тем же запуском (команда и каталог), что исполненный gate
+        // поручения (`applicable`) или выбранный по конфигурации, не
+        // повторяется (alpha.83). Двойник своего gate, пропущенного как
+        // неприменимый, исполняется: его запуска не было (ревью alpha.83 B3,
+        // как L6 выше).
         const releaseFix = kit.engine.read((v) => releaseFixHandover(v));
         const pool = releaseFix
-          ? releaseFixCandidates(repo.gates, gates, config)
+          ? releaseFixCandidates(repo.gates, gates, config, applicable)
           : { candidates: [], duplicates: [] };
         const cheap = await applicableCheap(repo, pool.candidates, cwd, [
           { from, to: candidate },
           { from, to: sha },
         ]);
+        // Свой gate, признанный неприменимым, неявной предпосылкой (по порядку
+        // профиля) дешёвого не тянется — как неприменимый дешёвый (ревью a82
+        // M1); явный `dependsOn` — тянется.
         const fix = releaseFixGates(
           repo.gates,
           [...ran, ...config, ...pool.duplicates.map((d) => d.gate)],
           cheap.run,
-          cheap.skipped,
+          [
+            ...cheap.skipped,
+            ...gates.filter((g) => !ran.includes(g.id) && !config.has(g.id)).map((g) => g.id),
+          ],
         );
         const dir = join(artifacts, 'integration');
         if (extra.length || releaseFix) await mkdir(dir, { recursive: true });

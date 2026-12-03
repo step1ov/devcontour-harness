@@ -1979,19 +1979,28 @@ view`) в пределе длины сохраняет хвост — остат
   ревью выпуска своего репозитория, записывает признак
   `work-seen.releaseFix` (ID раунда) и ревью сдачи не проходит при любых
   метках. `handoverReviewOn` библиотеки принимает третий аргумент
-  `releaseFix`; получатель результата передаёт признак в
-  `ReceiverContext.releaseFix` (экспорт `releaseFixWork`). Работы,
+  `releaseFix`; получатель результата обязан передать признак в
+  `ReceiverContext.releaseFix` (экспорт `releaseFixWork`) — без него
+  проверка получателя требует у исправления с чувствительной меткой ревью
+  сдачи, которого у него нет. Работы,
   зарегистрированные до обновления, признака не имеют и ведут себя как
   прежде.
 - **Ответ опровержения.** Пропущенная находка (`missed[]`) несёт поле
   `command` (исполненная команда или `null`); evidence ревью — необязательное
-  `reviewPasses.advisory`.
+  `reviewPasses.advisory`. Статическая находка (`command: null`) против
+  одобрения — заметка в ревью выпуска и в ревью кода без чувствительной
+  метки; в ревью кода работы с чувствительной меткой она блокирующая.
+  `mergePasses` и `refutePromptText` принимают `{ strict }`
+  (`strictMissedOf(choice)`).
 - **Gates.** Полный прогон (`harness gates` без `--gate`, `review-release`)
-  отмечает gate, покрытый другим gate прогона, статусом `skipped-covered` с
-  `coveredBy`; запись `gates-runs` — необязательное `coveredBy`. `doctor`
-  называет такие gates заметкой `GATE_COVERED`. Список
+  отмечает gate, который по статическому разбору исполняет другой gate
+  прогона, статусом `skipped-covered` с `coveredBy`; запись `gates-runs` —
+  необязательное `coveredBy`. Gate с JUnit `report` так не пропускается
+  никогда, `turbo run` покрывающим не считается. `doctor` называет такие
+  gates заметкой `GATE_COVERED`. Список
   `integration/release-fix-gates.json` пишется на каждой сдаче исправления
-  (пустой — с `empty`), повторы gates поручения — в `sameRunAsOrder`.
+  (пустой — с `empty`); повторы исполненных gates поручения (та же команда,
+  каталог, вид и `report`) — в `sameRunAsOrder`.
 - **Копия проверок reviewer.** Ссылки рабочего пространства в
   `node_modules` ведут в копию; каталоги отчётов (`.reports/`, каталоги
   JUnit gates) — свои каталоги копии.

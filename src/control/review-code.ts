@@ -704,6 +704,8 @@ export async function reviewBranch(
                 t.status === 'open' &&
                 lastFindings.find((f) => f.id === t.id)?.severity === 'blocking',
             );
+            // Ревью выпуска не строгое (ревью alpha.83 S3): статическая
+            // пропущенная находка против одобрения — заметка.
             const merged = mergePasses(
               { approved: first.data.approved, findings: first.data.findings, reopened },
               parsed2.data,
@@ -967,13 +969,28 @@ const norm = (x: string | null | undefined) =>
   x?.trim().replace(/^\.\//, '').toLowerCase() || undefined;
 /** Порог похожести сообщений (Жаккар по словам) при близких строках. */
 export const SAME_DEFECT_SIMILARITY = 0.5;
+/** Порог похожести при близких строках и том же правиле (ревью alpha.83 S2). */
+export const SAME_DEFECT_RULE_SIMILARITY = 0.3;
 /** Близкие строки одного файла: разница не больше. */
 export const SAME_DEFECT_LINES = 3;
+/** Похожесть, ниже которой текст поглощённой находки дописывается к оставленной. */
+const SAME_TEXT = 0.8;
+
+/** Похожесть двух сообщений: Жаккар по словам. */
+function similarity(a: string, b: string): number {
+  const x = words(a);
+  const y = words(b);
+  const common = [...x].filter((w) => y.has(w)).length;
+  const union = x.size + y.size - common;
+  return union > 0 ? common / union : a.trim() === b.trim() ? 1 : 0;
+}
 
 /**
  * Один дефект в двух первых проходах (alpha.83): тот же ID находки; или тот
- * же путь, строки не дальше `SAME_DEFECT_LINES` и (то же правило или похожий
- * текст); без строки у одной из находок — тот же путь, правило и похожий текст.
+ * же путь, строки не дальше `SAME_DEFECT_LINES` и похожий текст (при том же
+ * правиле — от `SAME_DEFECT_RULE_SIMILARITY`, иначе — от
+ * `SAME_DEFECT_SIMILARITY`); без строки у одной из находок — тот же путь,
+ * правило и похожий текст.
  */
 export function sameDefect(
   subject: string,
@@ -985,22 +1002,37 @@ export function sameDefect(
   if (!path || path !== norm(b.path)) return false;
   const rule = norm(a.rule);
   const sameRule = rule !== undefined && rule === norm(b.rule);
-  const x = words(a.message);
-  const y = words(b.message);
-  const common = [...x].filter((w) => y.has(w)).length;
-  const union = x.size + y.size - common;
-  const similar = union > 0 && common / union >= SAME_DEFECT_SIMILARITY;
-  // Общее правило одного файла само не сливает (ревью a83): строки рядом и
-  // (то же правило или похожий текст); без строки — и правило, и текст.
+  const score = similarity(a.message, b.message);
+  // Общее правило одного файла само не сливает (ревью a83): и рядом, и с
+  // тем же правилом нужен похожий текст (ревью alpha.83 S2: две разные
+  // находки `security` в строках 10 и 12 — два дефекта).
   if (a.line != null && b.line != null)
-    return Math.abs(a.line - b.line) <= SAME_DEFECT_LINES && (sameRule || similar);
-  return sameRule && similar;
+    return (
+      Math.abs(a.line - b.line) <= SAME_DEFECT_LINES &&
+      score >= (sameRule ? SAME_DEFECT_RULE_SIMILARITY : SAME_DEFECT_SIMILARITY)
+    );
+  return sameRule && score >= SAME_DEFECT_SIMILARITY;
+}
+
+/** Оставленная находка с текстом поглощённой, если тот заметно другой. */
+function absorb(
+  kept: ReviewResult['findings'][number],
+  other: ReviewResult['findings'][number],
+): ReviewResult['findings'][number] {
+  if (
+    kept.message.includes(other.message.trim()) ||
+    similarity(kept.message, other.message) >= SAME_TEXT
+  )
+    return kept;
+  return { ...kept, message: `${kept.message}\nAlso reported by the other pass: ${other.message}` };
 }
 
 /**
  * Находки двух первых проходов (alpha.82/83): дефект, названный обоими
  * (`sameDefect`), — один раз, с более строгой оценкой: блокирующая второго
- * прохода не теряется за заметкой первого. `added` — новые находки второго.
+ * прохода не теряется за заметкой первого. Заметно другой текст поглощённой
+ * находки дописывается к оставленной (ревью alpha.83 S2): исправляющий видит
+ * оба описания. `added` — новые находки второго.
  */
 export function mergeFirstPassFindings(
   subject: string,
@@ -1008,11 +1040,16 @@ export function mergeFirstPassFindings(
   second: ReviewResult['findings'],
 ): { all: ReviewResult['findings']; added: number } {
   const merged = first.map((f) => ({ ...f }));
+  // Сравнение — с находкой без дописанных текстов.
+  const basis = first.map((f) => ({ ...f }));
   const extra: ReviewResult['findings'] = [];
   for (const f of second) {
-    const i = merged.findIndex((m) => sameDefect(subject, m, f));
+    const i = basis.findIndex((m) => sameDefect(subject, m, f));
     if (i < 0) extra.push(f);
-    else if (f.severity === 'blocking' && merged[i]!.severity !== 'blocking') merged[i] = { ...f };
+    else if (f.severity === 'blocking' && basis[i]!.severity !== 'blocking') {
+      merged[i] = absorb({ ...f }, merged[i]!);
+      basis[i] = { ...f };
+    } else merged[i] = absorb(merged[i]!, f);
   }
   return { all: [...merged, ...extra], added: extra.length };
 }
