@@ -368,8 +368,10 @@ export const refuteOutputSchema = {
           line: { type: ['integer', 'null'], minimum: 1 },
           rule: { type: ['string', 'null'] },
           evidence: { type: ['string', 'null'] },
+          // Исполненная команда (alpha.83); null — находка статическая.
+          command: { type: ['string', 'null'] },
         },
-        required: ['message', 'path', 'line', 'rule', 'evidence'],
+        required: ['message', 'path', 'line', 'rule', 'evidence', 'command'],
       },
     },
   },
