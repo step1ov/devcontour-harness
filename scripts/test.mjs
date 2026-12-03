@@ -7,6 +7,11 @@ import { spec } from 'node:test/reporters';
 import { createScratch, removeScratch } from './test-scratch.mjs';
 import { findLeftovers, leftoverReport } from './test-temp.mjs';
 
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
+
 // Три уровня проверки (README, «Разработка»):
 //   npm test                — весь suite; npm run check добавляет --release;
 //   npm run test:fast       — весь suite без медленного яруса (slowTests);

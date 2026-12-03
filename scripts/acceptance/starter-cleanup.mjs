@@ -14,6 +14,11 @@ import { parseArgs } from 'node:util';
 import { executionPolicySchema } from '../../src/contracts/index.ts';
 import { Harness } from '../../src/control/harness.ts';
 
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
+
 const { values } = parseArgs({ options: { state: { type: 'string' }, run: { type: 'string' } } });
 if (!values.state || !values.run) {
   console.error('usage: starter-cleanup.mjs --state <dir> --run <runId>');

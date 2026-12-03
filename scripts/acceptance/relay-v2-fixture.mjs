@@ -34,6 +34,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
+
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const RELAY_V2_COMMIT = 'a3ee80461e0ca0e250f6272fc884041f5c2081f1';
 export const RELAY_V2_BUILD_DIR = join(ROOT, '.private/integration-upgrade/tools/relay-2-build');

@@ -15,6 +15,11 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildInfo, isBuilt, relayV1Paths } from './relay-v1-server.mjs';
 
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
+
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const outIdx = process.argv.indexOf('--out');
 const out = resolve(ROOT, outIdx > 0 ? process.argv[outIdx + 1] : '.private/integration-upgrade');

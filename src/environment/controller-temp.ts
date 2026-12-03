@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
-import { chmod, lstat, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmod, lstat, readdir, readFile, realpath, rename, rm } from 'node:fs/promises';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 
@@ -20,6 +20,8 @@ import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
  * `.hx-controller-temp.json` (каталог состояния, время создания) и метка
  * процесса `.hx-pid-<pid>`. По ним уборка (`sweepControllerTemp`) отличает
  * корни harness от чужих каталогов и не трогает корень живого процесса.
+ * Свою метку процесса процесс убирает при выходе, метки умерших процессов —
+ * при выборе корня (ревью alpha.83).
  */
 let root: string | undefined;
 /** Каталог состояния корня (для метки при его повторном создании). */
@@ -41,6 +43,41 @@ export function controllerTempRoot(stateDir: string) {
   return join(controllerTempBase(), `hx-${hash}-${userInfo().uid}`);
 }
 
+/** Метки процесса, записанные этим процессом: убираются при выходе. */
+const ownMarks = new Set<string>();
+let exitHooked = false;
+
+/** Убрать свои метки процесса (синхронно, на `exit`; отказ не мешает выходу). */
+function dropOwnMarks() {
+  for (const file of ownMarks) {
+    try {
+      unlinkSync(file);
+    } catch {
+      /* Корень уже убран или недоступен. */
+    }
+  }
+  ownMarks.clear();
+}
+
+/** Метки процесса умерших процессов в корне не защищают его: убираются. */
+function pruneDeadMarks(dir: string) {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const pid = Number(PID_MARK.exec(name)?.[1]);
+    if (!pid || pid === process.pid || pidAlive(pid)) continue;
+    try {
+      unlinkSync(join(dir, name));
+    } catch {
+      /* Чужая гонка или нет прав: метка останется до следующего раза. */
+    }
+  }
+}
+
 /** Метки владения и процесса; отказ записи метки корень не отменяет. */
 function mark(dir: string, stateDir: string | undefined) {
   try {
@@ -57,8 +94,15 @@ function mark(dir: string, stateDir: string | undefined) {
   } catch {
     /* Метка уже есть (или не записалась): корень остаётся рабочим. */
   }
+  pruneDeadMarks(dir);
+  const pidFile = join(dir, `.hx-pid-${process.pid}`);
   try {
-    writeFileSync(join(dir, `.hx-pid-${process.pid}`), '', { flag: 'a', mode: 0o600 });
+    writeFileSync(pidFile, '', { flag: 'a', mode: 0o600 });
+    ownMarks.add(pidFile);
+    if (!exitHooked) {
+      exitHooked = true;
+      process.once('exit', dropOwnMarks);
+    }
   } catch {
     /* Без метки процесса корень всё равно защищён сроком. */
   }
@@ -122,6 +166,8 @@ export interface ControllerTempSweepEntry {
     | 'not-owned'
     | 'not-directory'
     | 'outside-base'
+    | 'unmarked'
+    | 'tombstone'
     | 'remove-failed';
   /** Возраст по самому свежему элементу верхнего уровня, мс. */
   ageMs?: number;
@@ -138,8 +184,12 @@ export interface ControllerTempSweep {
   entries: ControllerTempSweepEntry[];
 }
 
-/** Безопасный возраст корня без метки (и корня с меткой, чей каталог состояния ещё есть). */
+/** Безопасный возраст корня с меткой, чей каталог состояния ещё есть. */
 export const CONTROLLER_TEMP_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+/** Возраст корня без метки (прежние версии) для явной уборки (`worktree-cleanup`). */
+export const CONTROLLER_TEMP_LEGACY_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** Надгробие: корень, переименованный перед удалением (`.hx-sweep-<12 hex>`). */
+const TOMBSTONE = /^\.hx-sweep-[0-9a-f]{12}$/;
 
 /** Уборка выключена (тесты: процессы тестов не трогают системный `/tmp`). */
 export const controllerTempSweepDisabled = (env: NodeJS.ProcessEnv = process.env) =>
@@ -155,12 +205,20 @@ export const controllerTempSweepDisabled = (env: NodeJS.ProcessEnv = process.env
  *   внутри реального `base` (ссылки не разыменовываются, `base` — не корень ФС
  *   и сам не убирается);
  * - не корень этого процесса и без метки живого процесса (`.hx-pid-<pid>`);
- * - с меткой владения: каталог состояния из метки исчез или самый свежий
- *   элемент верхнего уровня старше `minAgeMs`; без метки (прежние версии) —
- *   только старше `minAgeMs`.
+ * - с меткой владения: каталог состояния из метки исчез (`ENOENT` при
+ *   существующем родителе; нет прав или нет родителя — недоступный или
+ *   отмонтированный диск, корень остаётся) или самый свежий элемент верхнего
+ *   уровня старше `minAgeMs`;
+ * - без метки (прежние версии) — только при явной уборке (`legacy`,
+ *   `worktree-cleanup`) и старше `legacyMinAgeMs` (7 сут); автоматическая
+ *   уборка при старте их не трогает (`unmarked`).
  *
- * `rm` не идёт по ссылкам внутри: удаляются сами ссылки. `dryRun` — только
- * список (`removable`).
+ * Удаление — через надгробие: корень атомарно переименовывается в
+ * `.hx-sweep-<rand>` в том же `base`, метки живых процессов проверяются ещё
+ * раз (есть — имя возвращается), потом надгробие удаляется. Надгробие,
+ * оставшееся от сорванного удаления, убирается следующей уборкой. `rm` не
+ * идёт по ссылкам внутри: удаляются сами ссылки. `dryRun` — только список
+ * (`removable`). На Windows уборка не выполняется (нет uid и `/tmp`).
  */
 export async function sweepControllerTemp(
   options: {
@@ -168,6 +226,9 @@ export async function sweepControllerTemp(
     now?: number;
     minAgeMs?: number;
     dryRun?: boolean;
+    /** Явная уборка: убирать и корни без метки (старше `legacyMinAgeMs`). */
+    legacy?: boolean;
+    legacyMinAgeMs?: number;
     uid?: number;
     alive?: (pid: number) => boolean;
   } = {},
@@ -175,6 +236,10 @@ export async function sweepControllerTemp(
   const base = options.base ?? controllerTempBase();
   const now = options.now ?? Date.now();
   const minAgeMs = Math.max(60 * 60 * 1000, options.minAgeMs ?? CONTROLLER_TEMP_MIN_AGE_MS);
+  const legacyMinAgeMs = Math.max(
+    CONTROLLER_TEMP_MIN_AGE_MS,
+    options.legacyMinAgeMs ?? CONTROLLER_TEMP_LEGACY_MIN_AGE_MS,
+  );
   const dryRun = options.dryRun ?? false;
   const uid = options.uid ?? userInfo().uid;
   const alive = options.alive ?? pidAlive;
@@ -194,38 +259,56 @@ export async function sweepControllerTemp(
     else out.kept++;
     if (out.entries.length < 50) out.entries.push(entry);
   };
-  if (!isAbsolute(base)) return out;
+  // Windows: корни лежат в личном временном каталоге, uid нет — уборка не нужна.
+  if (process.platform === 'win32' || !isAbsolute(base)) return out;
   const realBase = await realpath(base).catch(() => undefined);
   // Корень ФС и несуществующий каталог не обходятся.
   if (!realBase || parse(realBase).root === realBase) return out;
   const pattern = new RegExp(`^hx-[0-9a-f]{12}-${uid}$`);
   const current = root ? await realpath(root).catch(() => root) : undefined;
+  const liveMark = (entries: string[]) =>
+    entries.some((e) => PID_MARK.test(e) && alive(Number(PID_MARK.exec(e)![1])));
+  /** Настоящий каталог этого пользователя прямо в `base`; иначе — причина оставить. */
+  const own = async (path: string) => {
+    const st = await lstat(path).catch(() => undefined);
+    if (!st) return undefined;
+    if (!st.isDirectory() || st.isSymbolicLink()) return 'not-directory' as const;
+    if (st.uid !== uid) return 'not-owned' as const;
+    const real = await realpath(path).catch(() => undefined);
+    if (!real || dirname(real) !== realBase) return 'outside-base' as const;
+    return { st, real };
+  };
   const names = await readdir(base).catch(() => [] as string[]);
   for (const name of names) {
-    if (!pattern.test(name)) continue;
+    const tombstone = TOMBSTONE.test(name);
+    if (!tombstone && !pattern.test(name)) continue;
     const path = join(base, name);
-    const st = await lstat(path).catch(() => undefined);
-    if (!st) continue;
-    if (!st.isDirectory() || st.isSymbolicLink()) {
-      note({ path, action: 'kept', reason: 'not-directory' });
+    const checked = await own(path);
+    if (!checked) continue;
+    if (typeof checked === 'string') {
+      // Чужое надгробие (или ссылка с его именем) — не наше дело, без записи.
+      if (!tombstone) note({ path, action: 'kept', reason: checked });
       continue;
     }
-    if (st.uid !== uid) {
-      note({ path, action: 'kept', reason: 'not-owned' });
-      continue;
-    }
-    const real = await realpath(path).catch(() => undefined);
-    if (!real || dirname(real) !== realBase) {
-      note({ path, action: 'kept', reason: 'outside-base' });
-      continue;
-    }
+    const { st, real } = checked;
     if (current && real === current) {
       note({ path, action: 'kept', reason: 'current' });
       continue;
     }
     const entries = await readdir(path).catch(() => [] as string[]);
-    if (entries.some((e) => PID_MARK.test(e) && alive(Number(PID_MARK.exec(e)![1])))) {
+    if (liveMark(entries)) {
       note({ path, action: 'kept', reason: 'live-owner' });
+      continue;
+    }
+    if (tombstone) {
+      // Остаток сорванного удаления: корень уже отделён от своего имени.
+      if (dryRun) note({ path, action: 'removable', reason: 'tombstone' });
+      else
+        note(
+          (await removeTree(path))
+            ? { path, action: 'removed', reason: 'tombstone' }
+            : { path, action: 'failed', reason: 'remove-failed' },
+        );
       continue;
     }
     let newest = st.mtimeMs;
@@ -235,13 +318,17 @@ export async function sweepControllerTemp(
     }
     const ageMs = Math.max(0, Math.round(now - newest));
     const marker = await ownerMarker(join(path, CONTROLLER_TEMP_MARKER));
+    if (!marker && !options.legacy) {
+      note({ path, action: 'kept', reason: 'unmarked', ageMs });
+      continue;
+    }
     const reason: ControllerTempSweepEntry['reason'] | undefined = marker
-      ? marker.stateDir && isAbsolute(marker.stateDir) && !existsSync(marker.stateDir)
+      ? marker.stateDir && (await stateGone(marker.stateDir))
         ? 'state-gone'
         : ageMs >= minAgeMs
           ? 'stale'
           : undefined
-      : ageMs >= minAgeMs
+      : ageMs >= legacyMinAgeMs
         ? 'legacy-stale'
         : undefined;
     if (!reason) {
@@ -252,13 +339,51 @@ export async function sweepControllerTemp(
       note({ path, action: 'removable', reason, ageMs });
       continue;
     }
+    // Надгробие: имя корня освобождается атомарно; процесс, выбравший корень
+    // между проверкой и переименованием, оставил метку — корень возвращается.
+    const grave = join(base, `.hx-sweep-${randomBytes(6).toString('hex')}`);
+    if (
+      !(await rename(path, grave).then(
+        () => true,
+        () => false,
+      ))
+    ) {
+      note({ path, action: 'failed', reason: 'remove-failed', ageMs });
+      continue;
+    }
+    const moved = await own(grave);
+    const movedEntries =
+      typeof moved === 'object' ? await readdir(grave).catch(() => [] as string[]) : [];
+    if (typeof moved !== 'object' || moved.st.ino !== st.ino || liveMark(movedEntries)) {
+      // Подменён между проверкой и переименованием или ожил: имя возвращается.
+      await rename(grave, path).catch(() => undefined);
+      note({ path, action: 'kept', reason: 'live-owner', ageMs });
+      continue;
+    }
     note(
-      (await removeTree(path))
+      (await removeTree(grave))
         ? { path, action: 'removed', reason, ageMs }
         : { path, action: 'failed', reason: 'remove-failed', ageMs },
     );
   }
   return out;
+}
+
+/**
+ * Каталог состояния исчез: `ENOENT` при существующем родителе. Нет прав,
+ * нет родителя (отмонтированный диск) или другой отказ — не исчез.
+ */
+async function stateGone(stateDir: string): Promise<boolean> {
+  if (!isAbsolute(stateDir)) return false;
+  const code = await lstat(stateDir).then(
+    () => undefined,
+    (error: NodeJS.ErrnoException) => error.code,
+  );
+  if (code !== 'ENOENT') return false;
+  return lstat(dirname(stateDir)).then(
+    (st) => st.isDirectory(),
+    () => false,
+  );
 }
 
 /** Метка владения harness: обычный файл с `owner: devcontour-harness`. */
@@ -285,7 +410,11 @@ async function removeTree(path: string): Promise<boolean> {
       () => false,
     );
   if (await attempt()) return true;
+  const uid = userInfo().uid;
   const open = async (dir: string): Promise<void> => {
+    // `chmod` идёт по ссылке: открывается только настоящий каталог этого пользователя.
+    const st = await lstat(dir).catch(() => undefined);
+    if (!st?.isDirectory() || st.isSymbolicLink() || st.uid !== uid) return;
     await chmod(dir, 0o700).catch(() => undefined);
     for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => []))
       if (entry.isDirectory() && !entry.isSymbolicLink()) await open(join(dir, entry.name));

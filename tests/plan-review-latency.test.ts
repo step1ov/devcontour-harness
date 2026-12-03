@@ -4,7 +4,7 @@
 import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -39,9 +39,12 @@ const ok = (): RuntimeResponse => ({
 /**
  * Reviewer, у которого первые `stalls` вызовов висят, пока runtime не
  * остановит их по `timeoutMs` (как CLI с пределом вызова), — задержка
- * провайдера, а не ответ.
+ * провайдера, а не ответ. Предел не меньше 10 с (схема), поэтому остановка
+ * имитируется сразу (через 20 мс): проверяется поведение, а не часы.
+ * `firstWrites` — что остановленный вызов успел записать в `result.json`
+ * своего каталога (codex пишет последний ответ туда).
  */
-function stalling(stalls: number) {
+function stalling(stalls: number, firstWrites?: string) {
   const requests: RuntimeRequest[] = [];
   const adapter = (runtime: RuntimeName): RuntimeAdapter => ({
     runtime,
@@ -49,12 +52,14 @@ function stalling(stalls: number) {
     invoke: (request, signal) => {
       requests.push(request);
       if (requests.length > stalls) return Promise.resolve(ok());
+      if (firstWrites !== undefined && request.artifactDir)
+        writeFileSync(join(request.artifactDir, 'result.json'), firstWrites);
       return new Promise((resolve) => {
         const stop = (status: 'timeout' | 'cancelled') => {
           clearTimeout(timer);
           resolve({ ...ok(), status, output: null, diagnostics: { exitCode: null } });
         };
-        const timer = setTimeout(() => stop('timeout'), request.timeoutMs);
+        const timer = setTimeout(() => stop('timeout'), Math.min(request.timeoutMs, 20));
         signal.addEventListener('abort', () => stop('cancelled'), { once: true });
       });
     },
@@ -62,12 +67,12 @@ function stalling(stalls: number) {
   return { requests, adapters: { codex: adapter('codex'), claude: adapter('claude') } };
 }
 
-const open = (latency: number, stalls: number, runTimeoutMs = 600_000) => {
+const open = (latency: number, stalls: number, runTimeoutMs = 600_000, firstWrites?: string) => {
   const policy = policyOf((p: any) => {
     p.runTimeoutMs = runTimeoutMs;
     p.planReviewLatencyMs = latency;
   });
-  const { requests, adapters } = stalling(stalls);
+  const { requests, adapters } = stalling(stalls, firstWrites);
   const stateDir = mkdtempSync(join(tmpdir(), 'harness-plan-latency-'));
   return {
     requests,
@@ -87,11 +92,11 @@ test('P-ii1-8: предел задержки ревью плана — 2 мин 
 });
 
 test('P-ii1-8: вызов reviewer плана дольше предела остановлен и один раз повторён новой сессией с полным сроком; раунд один и засчитан один раз; повтор записан', async () => {
-  const { h, requests } = open(300, 1);
+  const { h, requests } = open(10_000, 1);
   try {
     const record = await h.review({ kind: 'plan', graph: graphOf({ a: [] }), author: 'claude' });
     assert.equal(requests.length, 2, 'один повтор');
-    assert.equal(requests[0]!.timeoutMs, 300);
+    assert.equal(requests[0]!.timeoutMs, 10_000);
     assert.equal(requests[1]!.timeoutMs, 600_000, 'повтор — с прежним сроком вызова');
     for (const r of requests) assert.deepEqual(r.session, { kind: 'fresh' });
     assert.notEqual(requests[0]!.callId, requests[1]!.callId);
@@ -103,11 +108,14 @@ test('P-ii1-8: вызов reviewer плана дольше предела ост
     const retry = JSON.parse(readFileSync(join(dir, 'latency-retry.json'), 'utf8')) as {
       timeoutMs: number;
     };
-    assert.equal(retry.timeoutMs, 300);
+    assert.equal(retry.timeoutMs, 10_000);
     const artifact = JSON.parse(readFileSync(record.artifact, 'utf8')) as {
       latencyRetry: { timeoutMs: number };
     };
-    assert.equal(artifact.latencyRetry.timeoutMs, 300);
+    assert.equal(artifact.latencyRetry.timeoutMs, 10_000);
+    // Повтор пишет в свой подкаталог (ревью alpha.83).
+    assert.equal(requests[0]!.artifactDir, dir);
+    assert.equal(requests[1]!.artifactDir, join(dir, 'latency-retry'));
   } finally {
     h.close();
   }
@@ -115,7 +123,7 @@ test('P-ii1-8: вызов reviewer плана дольше предела ост
 
 test('P-ii1-8: повтор тоже не ответил — отказ RUNTIME_UNAVAILABLE без раунда; без задержки — один вызов без записи повтора', async () => {
   {
-    const { h, requests } = open(200, 2, 1000);
+    const { h, requests } = open(10_000, 2, 20_000);
     try {
       await assert.rejects(
         h.review({ kind: 'plan', graph: graphOf({ a: [] }), author: 'claude' }),
@@ -127,7 +135,7 @@ test('P-ii1-8: повтор тоже не ответил — отказ RUNTIME_
       assert.equal(requests.length, 2, 'не больше одного повтора');
       assert.deepEqual(
         requests.map((r) => r.timeoutMs),
-        [200, 1000],
+        [10_000, 20_000],
       );
       assert.equal(h.engine.reviews('plan', graphOf({ a: [] }).id).length, 0, 'раунда нет');
     } finally {
@@ -145,4 +153,63 @@ test('P-ii1-8: повтор тоже не ответил — отказ RUNTIME_
       h.close();
     }
   }
+});
+
+// Ревью alpha.83: остановленный вызов, успевший записать целый валидный ответ,
+// не повторяется — ответ берётся; неполный ответ первого вызова не читается
+// как ответ повтора (повтор — в своём подкаталоге, устаревший файл убран).
+test('ревью alpha.83: целый валидный result.json остановленного вызова берётся без повтора; неполный — убран, повтор в своём подкаталоге', async () => {
+  const answer = JSON.stringify({
+    approved: false,
+    summary: 'first answer',
+    findings: [],
+    previous: [],
+  });
+  {
+    const { h, requests } = open(10_000, 1, 600_000, answer);
+    try {
+      const record = await h.review({ kind: 'plan', graph: graphOf({ a: [] }), author: 'claude' });
+      assert.equal(requests.length, 1, 'без повтора');
+      assert.equal(record.approved, false);
+      assert.match(record.summary, /first answer/);
+      const retry = JSON.parse(
+        readFileSync(join(dirname(record.artifact), 'latency-retry.json'), 'utf8'),
+      ) as { firstResult?: boolean };
+      assert.equal(retry.firstResult, true);
+    } finally {
+      h.close();
+    }
+  }
+  {
+    const { h, requests } = open(10_000, 1, 600_000, answer.slice(0, 40));
+    try {
+      const record = await h.review({ kind: 'plan', graph: graphOf({ a: [] }), author: 'claude' });
+      assert.equal(requests.length, 2, 'неполный ответ — повтор');
+      assert.equal(record.approved, true, 'ответ повтора, не первого вызова');
+      const dir = dirname(record.artifact);
+      assert.ok(!existsSync(join(dir, 'result.json')), 'неполный ответ первого вызова убран');
+      assert.equal(requests[1]!.artifactDir, join(dir, 'latency-retry'));
+    } finally {
+      h.close();
+    }
+  }
+});
+
+test('ревью alpha.83: planReviewLatencyMs — 0 (без предела) или не меньше 10 с; короче — отказ схемы политики', () => {
+  for (const value of [1, 300, 9_999])
+    assert.throws(
+      () =>
+        policyOf((p: any) => {
+          p.planReviewLatencyMs = value;
+        }),
+      /10000/,
+      String(value),
+    );
+  for (const value of [0, 10_000, 120_000])
+    assert.equal(
+      policyOf((p: any) => {
+        p.planReviewLatencyMs = value;
+      }).planReviewLatencyMs,
+      value,
+    );
 });

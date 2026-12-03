@@ -47,6 +47,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { TEST_TEMP_PREFIX, keepTestTemp, removeTestTemp } from './test-temp.mjs';
 
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
+
 const { values: options } = parseArgs({
   options: { archive: { type: 'string' }, offline: { type: 'boolean', default: false } },
 });

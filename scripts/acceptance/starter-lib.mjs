@@ -18,6 +18,11 @@ import {
 import { delimiter, dirname, join, relative } from 'node:path';
 import { ROOT } from './starter-fixture.mjs';
 
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
+
 export const CLI = join(ROOT, 'src', 'cli.ts');
 export const FAKE = {
   claude: join(ROOT, 'tests', 'fixtures', 'bin', 'fake-claude'),

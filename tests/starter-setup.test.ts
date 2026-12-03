@@ -260,6 +260,26 @@ test('P-ii1-7: оверлей v3 не противоречит плану — з
   for (const rule of ['worktree:create', 'Relay', 'harness', 'pnpm rest-api-sdk:generate'])
     assert.ok(v3.includes(rule), rule);
   assert.doesNotMatch(v3, COMMIT_MUST);
+  // Ревью alpha.83: защищённые пути политики сильнее разрешения поручения;
+  // делегированные controller операции — не умолчания, которые поручение меняет.
+  assert.match(flat, /A protected path wins over a work order permission/);
+  assert.match(
+    flat,
+    /needs a path the policy protects .*`completed=false` with an `inputRequest` whose `impact` is `technical`/,
+  );
+  assert.match(
+    flat,
+    /delegated to the controller .* The worker never does them, even when a work order/,
+  );
+  // Пример Turbo Starter согласован: его политика защищает манифест и lockfile.
+  const starterPolicy = readFileSync(
+    fileURLToPath(new URL('../examples/turbo-starter/policy.json', import.meta.url)),
+    'utf8',
+  );
+  for (const path of ['package.json', 'pnpm-lock.yaml']) {
+    assert.ok(starterPolicy.includes(`"${path}"`), path);
+    assert.ok(v3.includes('`' + path + '`'), path);
+  }
   // Закреплённые пакеты прежних версий не меняются молча.
   assert.match(read('AGENTS.controller.v2.md'), /Do not change lockfiles, dependencies/);
   assert.match(read('AGENTS.controller.md'), /overlay v1/);

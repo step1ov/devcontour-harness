@@ -2833,9 +2833,17 @@
       "maximum": 600000
     },
     "planReviewLatencyMs": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 86400000
+      "anyOf": [
+        {
+          "type": "number",
+          "const": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 10000,
+          "maximum": 86400000
+        }
+      ]
     },
     "stallSweep": {
       "type": "object",
