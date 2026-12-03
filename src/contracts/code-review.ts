@@ -26,7 +26,7 @@ export const codeReviewGatesSchema = z.strictObject({
     .array(
       z.strictObject({
         gate: z.string().min(1).max(200),
-        status: z.enum(['passed', 'failed', 'cancelled', 'not-run', 'skipped']),
+        status: z.enum(['passed', 'failed', 'cancelled', 'not-run', 'skipped', 'skipped-covered']),
       }),
     )
     .max(200),

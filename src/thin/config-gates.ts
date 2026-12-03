@@ -16,6 +16,7 @@
 // работы исполняет ещё и все дешёвые gates репозитория (`check` без `ui`),
 // которые она не исполнила, — с учётом применимости.
 
+import { posix } from 'node:path';
 import { WORKSPACE_OWNER, type ExecutionView, type GatePolicy } from '../contracts/index.ts';
 import { git } from '../environment/process.ts';
 import { gateConfigPaths } from '../planning/check.ts';
@@ -264,6 +265,38 @@ export function releaseFixHandover(view: Pick<ExecutionView, 'local' | 'locals'>
   return view
     .locals('code-reviews', WORKSPACE_OWNER)
     .some((r) => r.value.kind === 'release' && !(done && r.value.at <= done));
+}
+
+/** Тот же запуск: та же команда в том же каталоге (alpha.83). */
+export const sameGateRun = (
+  a: Pick<GatePolicy, 'command' | 'cwd'>,
+  b: Pick<GatePolicy, 'command' | 'cwd'>,
+) =>
+  a.command.length === b.command.length &&
+  a.command.every((x, i) => x === b.command[i]) &&
+  posix.normalize(a.cwd ?? '.') === posix.normalize(b.cwd ?? '.');
+
+/**
+ * Дешёвые gates репозитория вне поручения для сдачи исправления выпуска
+ * (alpha.83): без gates поручения и `exclude` (выбранных по изменённой
+ * конфигурации) — по ID и по тому же запуску (`sameGateRun`). Повтор того же
+ * запуска под другим ID — в `duplicates` (артефакт сдачи).
+ */
+export function releaseFixCandidates(
+  repoGates: readonly GatePolicy[],
+  order: readonly Pick<GatePolicy, 'id' | 'command' | 'cwd'>[],
+  exclude: ReadonlySet<string> = new Set(),
+): { candidates: GatePolicy[]; duplicates: { gate: string; of: string }[] } {
+  const ran = [...order, ...repoGates.filter((g) => exclude.has(g.id))];
+  const candidates: GatePolicy[] = [];
+  const duplicates: { gate: string; of: string }[] = [];
+  for (const g of repoGates) {
+    if (!cheapGate(g) || ran.some((x) => x.id === g.id)) continue;
+    const same = ran.find((x) => sameGateRun(x, g));
+    if (same) duplicates.push({ gate: g.id, of: same.id });
+    else candidates.push(g);
+  }
+  return { candidates, duplicates };
 }
 
 /** Gate сдачи исправления выпуска и почему. */

@@ -918,3 +918,71 @@ test('поток works (alpha.82): раунд ревью выпуска не д�
     JSON.stringify(stages(first!)),
   );
 });
+
+// alpha.83: дешёвый gate с тем же запуском (команда и каталог), что gate
+// поручения, на сдаче исправления не повторяется; шаг пишет список и пустым
+// — с причиной; gate сдачи вне поручения — одна запись замеров.
+test('solo (alpha.83): дешёвый gate с той же командой, что gate поручения, не повторяется; пустой список — артефакт с причиной', async () => {
+  const lint = [process.execPath, '-e', "console.log('lint ok')"];
+  const ctx = solo({
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates.push(
+        { id: 'lint', kind: 'check', command: lint },
+        { id: 'lint-copy', kind: 'check', command: lint },
+      );
+    },
+    graph: (g: Record<string, any>) => {
+      for (const o of g.orders) o.gates = ['unit', 'lint'];
+    },
+    scenario: {
+      writer: [rec(implement()), rec(implement({ 'src/bye.js': bye }))],
+      reviewer: approve(),
+    },
+  });
+  releaseRound(ctx);
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.deepEqual(ranGate(a!, 'lint-copy'), [], 'тот же запуск — не повторяется');
+  assert.equal(ranGate(a!, 'lint').length, 1);
+  assert.doesNotMatch(ctx.prompt(0), /lint-copy/, 'исполнителю не назван');
+  const record = JSON.parse(
+    readFileSync(
+      join(
+        dirname(dirname(a!.worktree!)),
+        'artifacts',
+        a!.id,
+        'integration',
+        'release-fix-gates.json',
+      ),
+      'utf8',
+    ),
+  );
+  assert.deepEqual(record, {
+    reason: 'release fix: cheap gates of the repository',
+    gates: [],
+    empty: 'every cheap gate of the repository is already in the order',
+    sameRunAsOrder: [{ gate: 'lint-copy', of: 'lint' }],
+  });
+});
+
+test('solo (alpha.83): gate сдачи исправления — одна запись замеров под своей стадией', async () => {
+  const ctx = releaseFixCtx();
+  releaseRound(ctx);
+  await ctx.run();
+  const [first, second] = ctx.attempts('add-greeting');
+  for (const x of [first!, second!]) {
+    const s = stages(x);
+    assert.equal(
+      s.filter((t) => t === 'integration-gate-release-fix:env-check').length,
+      1,
+      JSON.stringify(s),
+    );
+    assert.equal(s.includes('integration-test:env-check'), false, JSON.stringify(s));
+    assert.equal(
+      s.filter((t) => t === 'integration-test:unit').length,
+      1,
+      'свой gate — как прежде',
+    );
+  }
+});

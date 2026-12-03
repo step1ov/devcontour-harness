@@ -76,6 +76,7 @@ import {
   cheapGate,
   configChangedGates,
   configGateStage,
+  releaseFixCandidates,
   releaseFixGates,
   releaseFixHandover,
   releaseFixStage,
@@ -195,11 +196,13 @@ async function writer(
     });
     const others = repo.gates.filter((g) => !gates.some((x) => x.id === g.id));
     const fix = kit.engine.read((v) => releaseFixHandover(v));
+    // Дешёвый gate с тем же запуском, что gate поручения, не повторяется (alpha.83).
+    const cheap = fix ? releaseFixCandidates(repo.gates, gates).candidates : [];
     return soloWriterText(
       t.thread,
       others.filter((g) => !fix || !cheapGate(g)).map(shown),
       sensitiveLabelOf(kit.policy.review.passes, work.order.labels),
-      fix ? others.filter(cheapGate).map(shown) : undefined,
+      fix ? cheap.map(shown) : undefined,
     );
   };
   const full = prompt({
@@ -516,8 +519,17 @@ async function verify(
               .filter(Boolean),
           )
         : [];
-      const run = (gate: Gates[number]) =>
-        thinGate(kit, { attempt: at, cwd, sha, gate, artifacts, signal, execution });
+      const run = (gate: Gates[number], stage?: string) =>
+        thinGate(kit, {
+          attempt: at,
+          cwd,
+          sha,
+          gate,
+          artifacts,
+          signal,
+          execution,
+          ...(stage ? { stage } : {}),
+        });
       // Порядок профиля сохраняется (P13b-5): регрессионный gate, который
       // профиль ставит раньше своего, исполняется до ревью на своём месте.
       // Иначе он шёл после своих и мог отменить их результат (генерация SDK
@@ -558,37 +570,48 @@ async function verify(
           { cwd, from, to: candidate },
         );
         const config = new Set(extra.map((g) => g.gate));
-        // Дешёвые gates вне поручения: о своих применимость уже решена.
-        const cheap = await applicableCheap(
-          repo,
-          kit.engine.read((v) => releaseFixHandover(v))
-            ? repo.gates.filter(
-                (g) => cheapGate(g) && !gates.some((x) => x.id === g.id) && !config.has(g.id),
-              )
-            : [],
-          cwd,
-          [
-            { from, to: candidate },
-            { from, to: sha },
-          ],
+        // Дешёвые gates вне поручения: о своих применимость уже решена. Gate
+        // с тем же запуском (команда и каталог), что gate поручения или
+        // выбранный по конфигурации, не повторяется (alpha.83).
+        const releaseFix = kit.engine.read((v) => releaseFixHandover(v));
+        const pool = releaseFix
+          ? releaseFixCandidates(repo.gates, gates, config)
+          : { candidates: [], duplicates: [] };
+        const cheap = await applicableCheap(repo, pool.candidates, cwd, [
+          { from, to: candidate },
+          { from, to: sha },
+        ]);
+        const fix = releaseFixGates(
+          repo.gates,
+          [...ran, ...config, ...pool.duplicates.map((d) => d.gate)],
+          cheap.run,
+          cheap.skipped,
         );
-        const fix = releaseFixGates(repo.gates, [...ran, ...config], cheap.run, cheap.skipped);
         const dir = join(artifacts, 'integration');
-        const listed = fix.length > 0 || cheap.skipped.length > 0;
-        if (extra.length || listed) await mkdir(dir, { recursive: true });
+        if (extra.length || releaseFix) await mkdir(dir, { recursive: true });
         if (extra.length)
           await writeFile(
             join(dir, 'config-gates.json'),
             JSON.stringify({ reason: 'gate config changed', gates: extra }, null, 2),
           );
-        if (listed)
+        // Сдача исправления выпуска пишет список всегда (alpha.83), и пустой —
+        // с причиной: по артефакту видно, что шаг был.
+        if (releaseFix)
           await writeFile(
             join(dir, 'release-fix-gates.json'),
             JSON.stringify(
               {
                 reason: 'release fix: cheap gates of the repository',
                 gates: fix,
+                ...(fix.length
+                  ? {}
+                  : {
+                      empty: pool.candidates.length
+                        ? 'no cheap gate beyond the order applies to this change'
+                        : 'every cheap gate of the repository is already in the order',
+                    }),
                 ...(cheap.skipped.length ? { notApplicable: cheap.skipped } : {}),
+                ...(pool.duplicates.length ? { sameRunAsOrder: pool.duplicates } : {}),
               },
               null,
               2,
@@ -603,8 +626,12 @@ async function verify(
         for (const gate of order) {
           // Срок фазы — на каждый gate, как у своих (ревью alpha.80 L4).
           h.rearm();
-          const stage = config.has(gate.id) ? configGateStage(gate.id) : releaseFixStage(gate.id);
-          await kit.timed(at, stage, () => run(gate));
+          // Одна запись замеров на gate (alpha.83): стадия gate — своя, без
+          // обёртки поверх `integration-test:<gate>`.
+          await run(
+            gate,
+            config.has(gate.id) ? configGateStage(gate.id) : releaseFixStage(gate.id),
+          );
         }
       }
       await kit.consumers(at, cwd, sha, artifacts, signal);

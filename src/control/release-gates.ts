@@ -86,6 +86,7 @@ export function recordGatesRun(engine: Engine, policy: ExecutionPolicy, data: Ga
               gate: g.gate,
               status: g.status,
               basis: basis.get(g.gate)!,
+              ...(g.coveredBy ? { coveredBy: g.coveredBy } : {}),
               ...(environmentOf(g) ? { environment: environmentOf(g)! } : {}),
             },
           ]
@@ -116,7 +117,17 @@ export function fullGatesProblem(
     .sort((a, b) => a.at.localeCompare(b.at))
     .at(-1);
   if (!run) return `нет полного прогона gates ${repo.id} на цели выпуска ${short}: ${next}`;
-  const failed = run.gates.filter((g) => g.status !== 'passed');
+  // Покрытый gate (alpha.83, `skipped-covered`) — исход покрывающего gate
+  // этого же прогона: прошёл он — засчитан, не прошёл — назван он сам.
+  const failed = run.gates.filter(
+    (g) =>
+      g.status !== 'passed' &&
+      !(
+        g.status === 'skipped-covered' &&
+        g.coveredBy &&
+        run.gates.some((x) => x.gate === g.coveredBy)
+      ),
+  );
   if (failed.length || !run.passed)
     return failedRunLine(
       repo.id,

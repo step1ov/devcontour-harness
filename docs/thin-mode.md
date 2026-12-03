@@ -282,6 +282,12 @@ UI gate (`ui.artifacts`, у `browser` без них — `test-results/` и
   профиля с gates изменённой конфигурации (gate из обоих списков — один
   раз); стадия `integration-gate-release-fix:<gate>`, список — в
   `integration/release-fix-gates.json`; исполнителю они названы с командами.
+  С 0.1.0-alpha.83 gate с тем же запуском (команда и `cwd`), что gate
+  поручения или gate изменённой конфигурации, не повторяется (в артефакте —
+  `sameRunAsOrder`); артефакт пишется на каждой сдаче исправления, и пустой
+  (`gates: []` с причиной в `empty`); gate вне поручения — одна запись
+  замеров под своей стадией (`integration-gate-release-fix:<gate>` или
+  `integration-gate-config-changed:<gate>`), без `integration-test:<gate>`.
 - **Одна нить на репозиторий за выпуск.** Дерево (`worktrees/solo.<repo>`)
   и сессии CLI (`sessions/solo.<repo>/<runtime>`) общие у работ репозитория
   и после приёмки не убираются. Следующая работа того же репозитория
