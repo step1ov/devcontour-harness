@@ -1,6 +1,6 @@
 import { RU, ruCount } from '../contracts/plural.ts';
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   HarnessError,
@@ -44,6 +44,7 @@ import {
 } from '../contracts/index.ts';
 import { technicalReviewOutputSchema } from '../agents/schemas.ts';
 import { redactInspection } from '../agents/inspect.ts';
+import { readBounded } from '../environment/bounded-read.ts';
 import { executionEnvironment } from '../environment/lifecycle.ts';
 import { redactDeep, redactThenClip } from '../environment/redaction.ts';
 import type { CallMeta } from '../engine/budget.ts';
@@ -348,7 +349,7 @@ export async function technicalReview(
   // Сохранённый запрос маскируется: находки прежнего хоста приходят без маски.
   await writeFile(join(dir, 'prompt.txt'), execution.redact(prompt));
   // Вызов под учётом: бюджет проверяется до вызова, расход закрепляется за предметом.
-  const invoke = (timeoutMs: number) => {
+  const invoke = (timeoutMs: number, artifactDir = dir) => {
     const limit = AbortSignal.timeout(timeoutMs + 5000);
     return measuredInvoke(
       engine,
@@ -372,7 +373,7 @@ export async function technicalReview(
         env: Object.fromEntries(
           Object.entries(execution.env).filter((e): e is [string, string] => e[1] !== undefined),
         ),
-        artifactDir: dir,
+        artifactDir,
         secrets: [...(execution.redact.secrets ?? [])],
       },
       input.signal ? AbortSignal.any([input.signal, limit]) : limit,
@@ -387,11 +388,15 @@ export async function technicalReview(
   // отвечает за десятки секунд, а один вызов провайдера висел 6 минут.
   // Первый вызов дольше предела останавливается и один раз повторяется новой
   // сессией с полным `runTimeoutMs` — как оборванный провайдером ответ, это
-  // отказ окружения: раунд не записан и не засчитан.
+  // отказ окружения: раунд не записан и не засчитан. Если остановленный
+  // вызов успел записать целый валидный ответ (`result.json`), берётся он, а
+  // не повтор; повтор пишет в свой подкаталог `latency-retry/` — устаревший
+  // ответ первого вызова не читается как ответ повтора (ревью alpha.83).
   const latency = reviewLatencyMs(policy, Buffer.byteLength(prompt));
   const startedAt = Date.now();
   let response = await invoke(latency ?? policy.runTimeoutMs);
-  let latencyRetry: { timeoutMs: number; elapsedMs: number; status: string } | undefined;
+  let latencyRetry:
+    { timeoutMs: number; elapsedMs: number; status: string; firstResult?: true } | undefined;
   if (
     latency !== undefined &&
     (response.status === 'timeout' || response.status === 'cancelled') &&
@@ -402,8 +407,22 @@ export async function technicalReview(
       elapsedMs: Date.now() - startedAt,
       status: response.status,
     };
-    await writeFile(join(dir, 'latency-retry.json'), JSON.stringify(latencyRetry, null, 2));
-    response = await invoke(policy.runTimeoutMs);
+    const first = await completeResult(join(dir, 'result.json'));
+    if (first !== undefined) {
+      latencyRetry.firstResult = true;
+      await writeFile(join(dir, 'result.json'), execution.redact(first.text)).catch(
+        () => undefined,
+      );
+      response = { ...response, status: 'ok', output: first.output };
+      await writeFile(join(dir, 'latency-retry.json'), JSON.stringify(latencyRetry, null, 2));
+    } else {
+      await writeFile(join(dir, 'latency-retry.json'), JSON.stringify(latencyRetry, null, 2));
+      // Неполный ответ первого вызова не остаётся рядом с ответом повтора.
+      await rm(join(dir, 'result.json'), { force: true }).catch(() => undefined);
+      const retryDir = join(dir, 'latency-retry');
+      await mkdir(retryDir, { recursive: true });
+      response = await invoke(policy.runTimeoutMs, retryDir);
+    }
   }
   if (response.status !== 'ok')
     throw new HarnessError(
@@ -511,6 +530,23 @@ export async function technicalReview(
     input.contract,
     prior?.rounds ?? 0,
   );
+}
+
+/**
+ * Целый валидный ответ ревью, который остановленный по пределу задержки
+ * вызов успел записать (`result.json` codex): обычный файл без ссылки, не
+ * больше 1 МБ, JSON по схеме ответа ревью. Иначе `undefined`.
+ */
+async function completeResult(
+  path: string,
+): Promise<{ text: string; output: unknown } | undefined> {
+  try {
+    const text = await readBounded(path, 1024 * 1024);
+    const output: unknown = JSON.parse(text);
+    return reviewResultSchema.safeParse(output).success ? { text, output } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
