@@ -966,6 +966,61 @@ test('solo (alpha.83): дешёвый gate с той же командой, чт
   });
 });
 
+// Ревью alpha.83 B3: двойник gate поручения, пропущенного как неприменимый
+// (`when.paths` не задет), на сдаче исправления исполняется — его запуска не было.
+test('solo (ревью alpha.83 B3): дешёвый двойник неприменимого gate поручения исполняется на сдаче исправления', async () => {
+  const lint = [process.execPath, '-e', "console.log('lint ok')"];
+  const ctx = solo({
+    policy: (p: Record<string, any>) => {
+      p.repositories[0].gates.push(
+        { id: 'lint', kind: 'check', command: lint, when: { paths: ['docs/**'] } },
+        { id: 'lint-copy', kind: 'check', command: lint },
+      );
+    },
+    graph: (g: Record<string, any>) => {
+      for (const o of g.orders) o.gates = ['unit', 'lint'];
+    },
+    scenario: {
+      writer: [rec(implement()), rec(implement({ 'src/bye.js': bye }))],
+      reviewer: approve(),
+    },
+  });
+  releaseRound(ctx);
+  await ctx.run();
+  // Первая работа: зелёного SHA у lint нет — он исполняется, двойник — нет.
+  const [a] = ctx.attempts('add-greeting');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.equal(ranGate(a!, 'lint').length, 1);
+  assert.deepEqual(ranGate(a!, 'lint-copy'), [], 'тот же запуск исполнен — не повторяется');
+  // Вторая: docs/ не задеты, lint прошёл — свой lint неприменим, двойник исполняется.
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(b!.status, 'succeeded', b!.error);
+  assert.deepEqual(
+    ranGate(b!, 'lint'),
+    [],
+    'docs/ не задеты — свой lint неприменим и неявной предпосылкой не исполняется',
+  );
+  assert.equal(ranGate(b!, 'lint-copy').at(-1)?.passed, true, 'двойник исполнен');
+  assert.ok(
+    stages(b!).includes('integration-gate-release-fix:lint-copy'),
+    JSON.stringify(stages(b!)),
+  );
+  const record = JSON.parse(
+    readFileSync(
+      join(
+        dirname(dirname(b!.worktree!)),
+        'artifacts',
+        b!.id,
+        'integration',
+        'release-fix-gates.json',
+      ),
+      'utf8',
+    ),
+  );
+  assert.deepEqual(record.gates, [{ gate: 'lint-copy' }]);
+  assert.equal(record.sameRunAsOrder, undefined);
+});
+
 test('solo (alpha.83): gate сдачи исправления — одна запись замеров под своей стадией', async () => {
   const ctx = releaseFixCtx();
   releaseRound(ctx);

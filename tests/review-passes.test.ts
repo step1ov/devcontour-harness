@@ -18,6 +18,7 @@ import {
   refuteResultSchema,
   refutePromptText,
   reviewPassModeOf,
+  strictMissedOf,
 } from '../src/contracts/index.ts';
 import { refuteOutputSchema } from '../src/agents/schemas.ts';
 import { implement, runAll, setup } from './runner-fixture.ts';
@@ -328,7 +329,45 @@ test('ревью 3: запрос второго прохода называет 
   );
   assert.match(text, /clean checkout of the same commit/);
   assert.match(text, /no installed dependencies, build output or running services/);
-  assert.match(text, /do not rely on running the project commands/);
+  assert.match(text, /do not rely on builds, installs or services here/);
+  // Ревью alpha.83 S3: чтение и тест, показывающие дефект, — исполненная команда.
+  assert.match(
+    text,
+    /read-only command whose output shows a defect[^.]*grep, cat or running a test[^.]*counts as an executed `command`/,
+  );
+});
+
+test('ревью alpha.83 S3: работа с чувствительной меткой — статическая пропущенная находка остаётся блокирующей; ревью выпуска и обычное — заметка', () => {
+  const refute = refuteResultSchema.parse({
+    summary: 's',
+    verdicts: [],
+    missed: [{ message: 'Токен пишется в журнал', path: 'src/a.js', line: 1, command: null }],
+  });
+  const first = { approved: true, findings: [], reopened: false };
+  const strict = mergePasses(first, refute, 'always', { strict: true });
+  assert.equal(strict.approved, false);
+  assert.deepEqual(
+    strict.findings.map((f) => [f.severity, f.message]),
+    [['blocking', 'Токен пишется в журнал']],
+  );
+  assert.equal(strict.missed, 1);
+  assert.equal(strict.advisory, 0);
+  const plain = mergePasses(first, refute, 'always');
+  assert.equal(plain.approved, true);
+  assert.equal(plain.advisory, 1);
+  assert.equal(plain.findings[0]?.severity, 'note');
+  assert.equal(
+    strictMissedOf(reviewPassModeOf(undefined, { kind: 'code', labels: ['auth'] })),
+    true,
+  );
+  assert.equal(strictMissedOf(reviewPassModeOf({ code: 'always' }, { kind: 'code' })), false);
+  assert.equal(strictMissedOf(reviewPassModeOf(undefined, { kind: 'release' })), false);
+  assert.match(
+    refutePromptText([], 'always', { strict: true }),
+    /This work is sensitive: every missed defect is blocking/,
+  );
+  assert.doesNotMatch(refutePromptText([], 'always', { strict: true }), /recorded as advisory/);
+  assert.match(refutePromptText([], 'always'), /recorded as advisory, not blocking/);
 });
 
 test('alpha.72: в режиме always второй проход ищет все пропущенные находки, а не только опровергает', () => {

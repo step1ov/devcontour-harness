@@ -120,19 +120,49 @@ test('alpha.83: причина отказа после одобрения — с
   ]);
   assert.match(text, /блокирующих находок 1: web\/id\.ts:3: crypto\.randomUUID по HTTP/);
   assert.doesNotMatch(text, /стиль/);
+  // Ревью alpha.83 N1: отказ держат прежние снова открытые находки.
+  const reopened = rejectSummary([f({ severity: 'note', message: 'стиль' })]);
+  assert.match(reopened, /новых блокирующих находок нет, отказ держат прежние/);
+  assert.doesNotMatch(reopened, /блокирующих находок 0/);
 });
 
 test('alpha.83: один дефект двух первых проходов — одна находка с более строгой оценкой', () => {
   const s = 'subject';
-  // Тот же путь и правило, строки рядом.
+  // Тот же путь и правило, строки рядом, текст похож (от 0.3).
   assert.equal(
     sameDefect(
       s,
-      f({ path: 'src/a.ts', rule: 'Unique', line: 4, message: 'one' }),
-      f({ path: './src/a.ts', rule: 'unique ', line: 6, message: 'two' }),
+      f({
+        path: 'src/a.ts',
+        rule: 'Unique',
+        line: 4,
+        message: 'user_settings second insert fails',
+      }),
+      f({
+        path: './src/a.ts',
+        rule: 'unique ',
+        line: 6,
+        message: 'singleton user_settings insert conflicts',
+      }),
     ),
     true,
   );
+  // Ревью alpha.83 S2: то же правило рядом, но другой текст — два дефекта.
+  assert.equal(
+    sameDefect(
+      s,
+      f({ path: 'src/a.ts', rule: 'security', line: 10, message: 'token logged to console' }),
+      f({ path: 'src/a.ts', rule: 'security', line: 12, message: 'CSRF check missing on form' }),
+    ),
+    false,
+  );
+  const security = mergeFirstPassFindings(
+    s,
+    [f({ path: 'src/a.ts', rule: 'security', line: 10, message: 'token logged to console' })],
+    [f({ path: 'src/a.ts', rule: 'security', line: 12, message: 'CSRF check missing on form' })],
+  );
+  assert.equal(security.all.length, 2, 'security в строках 10 и 12 — две находки');
+  assert.equal(security.added, 1);
   // Общее правило одного файла само не сливает: строки далеко — разные
   // дефекты; без строки — нужен и похожий текст (ревью a83).
   assert.equal(
@@ -202,20 +232,34 @@ test('alpha.83: один дефект двух первых проходов —
   const { all, added } = mergeFirstPassFindings(
     s,
     [
-      f({ severity: 'note', path: 'src/a.ts', rule: 'unique', line: 3, message: 'note' }),
+      f({
+        severity: 'note',
+        path: 'src/a.ts',
+        rule: 'unique',
+        line: 3,
+        message: 'user_settings second insert',
+      }),
       f({ message: 'B' }),
+      f({ path: 'src/c.ts', line: 7, message: 'session cleanup races with active session' }),
     ],
     [
-      f({ path: 'src/a.ts', rule: 'unique', line: 5, message: 'blocking' }),
+      f({ path: 'src/a.ts', rule: 'unique', line: 5, message: 'user_settings insert conflicts' }),
       f({ message: 'B' }),
       f({ message: 'C' }),
+      f({ path: 'src/c.ts', line: 8, message: 'session cleanup races with an active session' }),
     ],
   );
+  // Поглощённый текст заметно другой — дописан к оставленной (ревью alpha.83
+  // S2); тот же или почти тот же — нет.
   assert.deepEqual(
     all.map((x) => [x.severity, x.message]),
     [
-      ['blocking', 'blocking'],
+      [
+        'blocking',
+        'user_settings insert conflicts\nAlso reported by the other pass: user_settings second insert',
+      ],
       ['blocking', 'B'],
+      ['blocking', 'session cleanup races with active session'],
       ['blocking', 'C'],
     ],
   );
@@ -280,8 +324,9 @@ test('alpha.83: тексты — настройка во все места у и
 });
 
 // Ревью попытки: одобрение первого прохода и пропущенная находка второго
-// (метка security — второй проход always).
-async function refuted(command: string | null) {
+// (второй проход always: `code: 'always'` без чувствительной метки; с меткой
+// security — строгий режим, ревью alpha.83 S3).
+async function refuted(command: string | null, labels?: string[]) {
   const ctx = setup({
     scenario: {
       writer: [implement()],
@@ -312,9 +357,10 @@ async function refuted(command: string | null) {
     } as never,
     policy: (p) => {
       p.maxAttempts = 1;
+      (p as { review: { passes?: unknown } }).review.passes = { code: 'always' };
     },
     graph: (g) => {
-      (g as { orders: { labels?: string[] }[] }).orders[0]!.labels = ['security'];
+      if (labels) (g as { orders: { labels?: string[] }[] }).orders[0]!.labels = labels;
     },
   });
   await runAll(ctx);
@@ -334,4 +380,13 @@ test('alpha.83: ревью попытки — статическая пропу�
   assert.equal(bad.failureKind, 'review', bad.error);
   assert.doesNotMatch(bad.error ?? '', /No blocking findings/, 'причина — не сводка одобрения');
   assert.match(bad.error ?? '', /src\/greet\.js:1: Токен пишется в журнал/);
+
+  // Ревью alpha.83 S3: работа с меткой security — статическая находка блокирует.
+  const strict = await refuted(null, ['security']);
+  assert.equal(strict.failureKind, 'review', strict.error);
+  const s3 = strict.evidence.find((e) => e.kind === 'review')!;
+  assert.equal(s3.reviewPasses?.sensitive, 'security');
+  assert.equal(s3.reviewPasses?.missed, 1);
+  assert.equal(s3.reviewPasses?.advisory, undefined);
+  assert.match(strict.error ?? '', /src\/greet\.js:1: Токен пишется в журнал/);
 });

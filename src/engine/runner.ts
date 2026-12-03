@@ -91,6 +91,7 @@ import {
   blockingOf,
   mergePasses,
   rejectSummary,
+  strictMissedOf,
   needsSecondPass,
   refutePromptText,
   refuteResultSchema,
@@ -4924,7 +4925,7 @@ export class Runner {
               notes: this.notes(attempt, true, input.sha),
             }) +
             '\n\n' +
-            refutePromptText(blocking, choice.mode),
+            refutePromptText(blocking, choice.mode, { strict: strictMissedOf(choice) }),
           outputSchema: refuteOutputSchema,
           timeoutMs: input.remaining,
         },
@@ -4974,10 +4975,13 @@ export class Runner {
         t.to === 'open' &&
         input.history.findings.find((f) => f.id === t.id)?.severity === 'blocking',
     );
+    // Работа с чувствительной меткой (ревью alpha.83 S3): пропущенная
+    // находка без исполненной команды остаётся блокирующей.
     const merged = mergePasses(
       { approved: first.approved, findings: first.findings, reopened },
       parsed.data,
       choice.mode,
+      { strict: strictMissedOf(choice) },
     );
     // Отказ после одобрившего первого прохода (alpha.83): причина — свои
     // блокирующие находки, а не сводка одобрения.
