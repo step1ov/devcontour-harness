@@ -189,6 +189,7 @@ import {
 } from './input-requests.ts';
 import { pinnedCorpus, propertyProofProblem } from '../verification/acceptance.ts';
 import { reusedEvidenceProblem } from '../verification/integration-reuse.ts';
+import { currentReleaseRound, releaseFixWork } from './release-fix.ts';
 import {
   jointImpact,
   jointPolicyDigest,
@@ -734,8 +735,16 @@ export class Engine {
         }
         // Первое появление работы в выпуске (alpha.68): по нему прогноз
         // называет рост плана. Новая редакция прежнюю запись не трогает.
-        if (!prior && !tx.local('work-seen', WORKSPACE_OWNER, order.id))
-          tx.putLocal('work-seen', WORKSPACE_OWNER, order.id, { at, graphId: graph.id });
+        // Работа после раунда ревью выпуска её репозитория — исправление
+        // выпуска (alpha.83): признак записан здесь один раз.
+        if (!prior && !tx.local('work-seen', WORKSPACE_OWNER, order.id)) {
+          const round = currentReleaseRound(tx, order.repositoryId);
+          tx.putLocal('work-seen', WORKSPACE_OWNER, order.id, {
+            at,
+            graphId: graph.id,
+            ...(round ? { releaseFix: round } : {}),
+          });
+        }
       }
       for (const prior of existing ? tx.works(graph.id) : [])
         if (!graph.orders.some((o) => o.id === prior.id) && prior.status !== 'done') {
@@ -3149,7 +3158,8 @@ export class Engine {
       // Поток solo тонкого режима (alpha.79): ревью сдачи нет — независимое
       // ревью делает выпуск (`review-release`) один раз на принятой цели.
       // Чувствительная работа (alpha.81) — ревью сдачи, как в потоке works.
-      if (handoverReviewOn(this.policy, w.order.labels))
+      // Исправление выпуска (alpha.83) — без ревью сдачи при любых метках.
+      if (handoverReviewOn(this.policy, w.order.labels, releaseFixWork(tx, w.id)))
         for (const phase of acceptancePhases(this.policy))
           if (
             !last(

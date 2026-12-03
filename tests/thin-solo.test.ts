@@ -918,3 +918,84 @@ test('поток works (alpha.82): раунд ревью выпуска не д�
     JSON.stringify(stages(first!)),
   );
 });
+
+// alpha.83: исправление выпуска (работа, впервые зарегистрированная после
+// раунда ревью выпуска её репозитория) в solo ревью сдачи не проходит при
+// любых метках — сразу за ней идёт раунд выпуска. Признак записан при
+// регистрации (`work-seen.releaseFix`); сдача, приёмка движка и проверка
+// получателя читают его одинаково.
+test('solo (alpha.83): исправление выпуска с меткой auth — без ревью сдачи; признак записан при регистрации; получатель согласован', async () => {
+  const ctx = solo({
+    graph: (g: Record<string, any>) => {
+      for (const o of g.orders) o.labels = ['auth'];
+    },
+    scenario: {
+      writer: [rec(implement()), rec(implement({ 'src/bye.js': bye }))],
+      reviewer: approve(),
+    },
+  });
+  releaseRound(ctx);
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  const [b] = ctx.attempts('add-farewell');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.equal(b!.status, 'succeeded', b!.error);
+  for (const x of [a!, b!])
+    assert.equal(
+      x.evidence.some((e) => e.kind === 'review'),
+      false,
+      'исправление выпуска: ревью сдачи нет',
+    );
+  assert.equal(ctx.calls('codex', 'reviewer'), 1, 'reviewer — только ревью плана');
+  const seen = ctx
+    .h()
+    .engine.read((v) => v.local('work-seen', WORKSPACE_OWNER, 'add-greeting')?.releaseFix);
+  assert.equal(seen, 'release-round-1', 'признак — ID раунда при регистрации');
+  // Текст писателю: о ревью сдачи молчит; настройка — во все места.
+  assert.doesNotMatch(ctx.prompt(0), /sensitive works are reviewed at every handover/);
+  assert.match(ctx.prompt(0), /update every place it lives in the same handover/);
+  const { result, order } = ctx.h().engine.read((v) => ({
+    result: runResult(v.attempts('add-greeting')[0]!, '0.1.0-test'),
+    order: v.work('add-greeting')!.order,
+  }));
+  const context = (releaseFix?: boolean) => ({
+    order,
+    graphId: ctx.graph.id,
+    contracts: [],
+    policy: ctx.policy,
+    contextDigest: null,
+    ...(releaseFix !== undefined ? { releaseFix } : {}),
+  });
+  const review = (p: string[]) => p.filter((x) => /independent-review/.test(x));
+  assert.deepEqual(review(resultProblems(result, context(true))), [], 'получатель знает признак');
+  assert.ok(
+    review(resultProblems(result, context())).length > 0,
+    'без признака у получателя чувствительная работа требует ревью',
+  );
+});
+
+test('solo (alpha.83): работа, зарегистрированная до раунда ревью выпуска, исправлением не становится — ревью сдачи по метке', async () => {
+  const ctx = solo({
+    graph: (g: Record<string, any>) => {
+      g.orders[0].labels = ['auth'];
+      g.orders.pop();
+    },
+    scenario: { writer: [rec(implement())], reviewer: approve() },
+  });
+  // Регистрация графа без исполнения: раунд выпуска появляется позже.
+  const h = ctx.open();
+  h.engine.register(ctx.graph, { trusted: () => false, reachable: () => true });
+  h.close();
+  releaseRound(ctx);
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  assert.equal(
+    ctx.h().engine.read((v) => v.local('work-seen', WORKSPACE_OWNER, 'add-greeting')?.releaseFix),
+    undefined,
+  );
+  assert.ok(
+    a!.evidence.some((e) => e.kind === 'review' && e.passed),
+    'основная работа с меткой auth — ревью сдачи',
+  );
+});
