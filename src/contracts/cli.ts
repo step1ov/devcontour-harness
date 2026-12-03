@@ -711,7 +711,7 @@ export const cliCommands = {
   },
   'worktree-cleanup': {
     description:
-      'Убрать рабочие деревья закончившихся попыток: ветки и достижимые коммиты остаются, неподтверждённые правки сохраняются проверенным патчем в артефактах попытки, игнорируемые файлы не сохраняются и перечисляются в ответе; индекс, который патч не сохранит, — отказ; в сомнении дерево остаётся, а отказ назван; модель не вызывается',
+      'Убрать рабочие деревья закончившихся попыток: ветки и достижимые коммиты остаются, неподтверждённые правки сохраняются проверенным патчем в артефактах попытки, игнорируемые файлы не сохраняются и перечисляются в ответе; индекс, который патч не сохранит, — отказ; в сомнении дерево остаётся, а отказ назван; модель не вызывается. С 0.1.0-alpha.83 — и брошенные корни controller /tmp/hx-<hash>-<uid> (data.controllerTemp): только этого пользователя, не ссылки, без живого процесса-владельца; с меткой владения — исчез каталог состояния или старше 24 ч, без метки — старше 24 ч',
     writes: true,
     idempotency: 'Повтор не находит уже убранных деревьев и ничего не меняет',
     args: [
@@ -3752,6 +3752,35 @@ export const cleanupDataSchema = z.discriminatedUnion('status', [
   }),
 ]);
 
+/** Уборка брошенных корней controller (`hx-<hash>-<uid>`, alpha.83) в `worktree-cleanup`. */
+export const controllerTempSweepSchema = z.strictObject({
+  base: z.string(),
+  dryRun: z.boolean(),
+  removed: z.number().int(),
+  removable: z.number().int(),
+  kept: z.number().int(),
+  failed: z.number().int(),
+  entries: z.array(
+    z.strictObject({
+      path: z.string(),
+      action: z.enum(['removed', 'removable', 'kept', 'failed']),
+      reason: z.enum([
+        'state-gone',
+        'stale',
+        'legacy-stale',
+        'live-owner',
+        'recent',
+        'current',
+        'not-owned',
+        'not-directory',
+        'outside-base',
+        'remove-failed',
+      ]),
+      ageMs: z.number().int().optional(),
+    }),
+  ),
+});
+
 export const worktreeCleanupDataSchema = z.strictObject({
   dryRun: z.boolean(),
   removed: z.number().int(),
@@ -3803,6 +3832,8 @@ export const worktreeCleanupDataSchema = z.strictObject({
       patch: z.string().optional(),
     }),
   ),
+  /** Уборка брошенных корней controller (alpha.83); нет — уборка выключена (`HARNESS_TEMP_SWEEP=off`). */
+  controllerTemp: controllerTempSweepSchema.optional(),
 });
 
 /** `init`: план или результат подготовки проекта. */

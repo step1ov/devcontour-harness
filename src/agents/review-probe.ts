@@ -1097,13 +1097,22 @@ export function probeGates(
  * Часть запроса reviewer о запуске объявленных gates: готовый вызов по ID,
  * без самостоятельного env-wrapper. Пусто, если запускать нечего.
  */
-export function gateProbePrompt(gates: ProbeGate[]) {
+export function gateProbePrompt(
+  gates: ProbeGate[],
+  /**
+   * Проверки идут в одноразовой записываемой копии (P-ii1-3, alpha.83):
+   * дерево и `.reports` в ней открыты на запись — текст о EPERM ложен.
+   */
+  writable = false,
+) {
   const runnable = gates.filter((g) => !g.property);
   if (!runnable.length) return '';
   return [
     `To run a declared gate, call ${probeTool} with exactly ${runnable.map((g) => JSON.stringify({ gate: g.id })).join(', ')} (one gate per call).`,
     'The controller takes the gate argv, cwd and environment from policy and sends its JUnit report (HARNESS_REPORT_PATH/DEVCONTOUR_REPORT_PATH) to its own scratch directory outside the sources; the result gives the gate, argv, cwd, phase, SHA, report status and counts.',
-    'Do not run gate commands through argv and do not wrap them with env: sources and .reports are read-only, and a report written into the tree fails with EPERM.',
+    writable
+      ? 'Prefer these gate calls to running gate commands through argv: the copy and its .reports are writable, but the controller reads only the report of a gate call.'
+      : 'Do not run gate commands through argv and do not wrap them with env: sources and .reports are read-only, and a report written into the tree fails with EPERM.',
     'A result with failure "environment" or "report" is a setup or report problem, not a defect in the code: do not turn it into a code finding.',
     'A gate run is your observation only: the harness still runs and judges the mandatory gates itself.',
   ].join(' ');

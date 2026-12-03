@@ -29,6 +29,7 @@ import {
   approve,
   changeFiles,
   controllerContext,
+  OVERLAY,
   git,
   implement,
   prepareStarterFixture,
@@ -413,8 +414,8 @@ async function main() {
       r.text('writer-prompt.txt', writerPrompt);
       reviewerPrompts.forEach((f, i) => r.copy(f, `reviewer-prompt-${i}.txt`));
       r.check(
-        'S05: writer видит оверлей controller-mode v1',
-        writerPrompt.includes('# Controller mode (devcontour-harness overlay v1)'),
+        `S05: writer видит оверлей controller-mode v${OVERLAY.version}`,
+        writerPrompt.includes(`# Controller mode (devcontour-harness overlay v${OVERLAY.version})`),
         'overlay',
       );
       r.check(
@@ -438,7 +439,9 @@ async function main() {
         'S05: reviewer видит тот же оверлей',
         reviewerPrompts.length > 0 &&
           reviewerPrompts.every((f) =>
-            readFileSync(f, 'utf8').includes('# Controller mode (devcontour-harness overlay v1)'),
+            readFileSync(f, 'utf8').includes(
+              `# Controller mode (devcontour-harness overlay v${OVERLAY.version})`,
+            ),
           ),
         reviewerPrompts,
       );
