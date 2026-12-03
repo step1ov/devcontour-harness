@@ -3528,6 +3528,11 @@ export class Runner {
     recheck?: string,
     /** Каталог лога повтора: у запуска после падения исполнителя — свой. */
     recheckDir = 'recheck',
+    /**
+     * Стадия замеров вместо `<фаза>-test:<gate>` (alpha.83): gate сдачи
+     * вне поручения записывается один раз под своей стадией.
+     */
+    label?: string,
   ) {
     // Время проверок потребителя — отдельная стадия: в метриках области оно
     // не смешивается с собственными gates поручения. Повтор — тоже своя
@@ -3536,7 +3541,7 @@ export class Runner {
       ? `${phase}-consumer:${consumer.repositoryId}:${gate.id}`
       : recheck
         ? `${phase}-recheck:${gate.id}`
-        : `${phase}-test:${gate.id}`;
+        : (label ?? `${phase}-test:${gate.id}`);
     await this.timed(attempt, stage, () =>
       this.runOneGate(
         attempt,
