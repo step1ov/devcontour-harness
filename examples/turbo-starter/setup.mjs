@@ -41,8 +41,8 @@ import { parseArgs } from 'node:util';
 /** Каталог примера (этот файл лежит в нём) и шаблон controller mode пакета. */
 export const EXAMPLE = dirname(fileURLToPath(import.meta.url));
 export const CONTROLLER_TEMPLATE = resolve(EXAMPLE, '..', '..', 'templates', 'controller-mode');
-/** Действующая версия оверлея: v2 — «сначала код, потом вопрос» при закрытом окружением шаге. */
-export const OVERLAY = { file: 'AGENTS.controller.v2.md', version: 2 };
+/** Действующая версия оверлея: v3 — зависимости и проверки по поручению и плану (v2 — «сначала код, потом вопрос»). */
+export const OVERLAY = { file: 'AGENTS.controller.v3.md', version: 3 };
 export const STARTER = Object.freeze({
   url: 'https://github.com/oim-dev/turbo-starter',
   commit: '78f1e76b80f76ae9d4289e0b0994df8a6f2b89cc',

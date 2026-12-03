@@ -21,6 +21,7 @@ const setup = await import(
 export const {
   EXAMPLE,
   CONTROLLER_TEMPLATE,
+  OVERLAY,
   STARTER,
   SETUP_VERSION,
   git,
