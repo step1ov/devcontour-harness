@@ -195,3 +195,34 @@ test('Every test file imports the temp scope before anything else', () => {
   });
   assert.deepEqual(missing, [], 'first import must be the temp scope');
 });
+
+test('Check scripts switch the controller temp sweep off for everything they spawn', () => {
+  // npm run check (tests, package smoke, acceptance) never sweeps the real /tmp.
+  assert.equal(process.env.HARNESS_TEMP_SWEEP, 'off');
+  assert.match(
+    readFileSync(join(testsDir, 'temp-scope.ts'), 'utf8'),
+    /^process\.env\.HARNESS_TEMP_SWEEP = 'off';$/m,
+    'temp-scope forces the value instead of ??=',
+  );
+  const scripts = join(testsDir, '..', 'scripts');
+  const files = [
+    join(scripts, 'test.mjs'),
+    join(scripts, 'smoke-package.mjs'),
+    ...readdirSync(join(scripts, 'acceptance'))
+      .filter((name) => name.endsWith('.mjs'))
+      .map((name) => join(scripts, 'acceptance', name)),
+  ];
+  const missing = files.filter(
+    (file) => !/^process\.env\.HARNESS_TEMP_SWEEP = 'off';$/m.test(readFileSync(file, 'utf8')),
+  );
+  assert.deepEqual(
+    missing.map((file) => relative(scripts, file)),
+    [],
+    'scripts without HARNESS_TEMP_SWEEP=off',
+  );
+  // A minimal environment built from scratch carries it explicitly.
+  assert.match(
+    readFileSync(join(scripts, 'acceptance', 'core-minimal-env.mjs'), 'utf8'),
+    /HARNESS_TEMP_SWEEP: 'off'/,
+  );
+});

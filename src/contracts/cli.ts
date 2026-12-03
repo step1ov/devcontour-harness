@@ -3774,6 +3774,8 @@ export const controllerTempSweepSchema = z.strictObject({
         'not-owned',
         'not-directory',
         'outside-base',
+        'unmarked',
+        'tombstone',
         'remove-failed',
       ]),
       ageMs: z.number().int().optional(),

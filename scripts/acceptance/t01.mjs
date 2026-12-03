@@ -38,6 +38,11 @@ import { SqliteExecutionStore } from '../../src/storage/sqlite.ts';
 import { junitSummary } from '../../src/verification/gates.ts';
 import { requirementProof } from '../../src/verification/proof.ts';
 
+// Уборка корней controller в системном `/tmp` (alpha.83) выключена для всех
+// процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
+// своего временного каталога (tests/test-temp.test.ts сверяет).
+process.env.HARNESS_TEMP_SWEEP = 'off';
+
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const examples = join(root, 'examples/toolchains');
 const cli = join(root, 'src/cli.ts');

@@ -3365,9 +3365,11 @@ export class Runner {
       // Брошенные корни controller (alpha.83): та же команда уборки.
       const temp =
         tempBase !== undefined || !controllerTempSweepDisabled()
-          ? await sweepControllerTemp({ dryRun, ...(tempBase ? { base: tempBase } : {}) }).catch(
-              () => undefined,
-            )
+          ? await sweepControllerTemp({
+              dryRun,
+              legacy: true,
+              ...(tempBase ? { base: tempBase } : {}),
+            }).catch(() => undefined)
           : undefined;
       return { ...data, ...(temp ? { controllerTemp: temp } : {}) };
     } finally {
