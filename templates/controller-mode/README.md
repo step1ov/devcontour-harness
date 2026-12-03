@@ -15,7 +15,9 @@ not a file committed to the target repository. Some projects forbid new
    `context/controller-mode/` and copy the current overlay
    `AGENTS.controller.v3.md` into it unchanged as `AGENTS.controller.md`.
    v3 defers to the work order and the approved plan: dependencies and
-   lockfiles change when they allow it, and the checks the work order asks
+   lockfiles change when they allow it (a path the policy protects still
+   wins: the worker then asks with a technical `inputRequest`; the operations
+   delegated to the controller are never the worker's), and the checks the work order asks
    of the worker (including real-service runs) are the worker's; the
    controller re-runs the declared gates. v2 added «implement first, then
    ask» for steps the environment blocks (in light mode only writes outside

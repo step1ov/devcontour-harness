@@ -10,6 +10,16 @@ approved plan (with the owner's decisions recorded in it) decide what this
 task may change; where they allow something this overlay calls a default,
 follow the work order.
 
+Two things are not such defaults, and a work order or plan cannot override
+them:
+
+- The paths the harness policy protects. A protected path wins over a work
+  order permission: the harness rejects the write whatever the work order
+  says.
+- The operations delegated to the controller below (worktrees, branches and
+  commits, Relay and tracker history, running `harness`). The worker never
+  does them, even when a work order or a product rule asks for it.
+
 ## Who owns what
 
 | Operation                                                                                      | Owner in this attempt            |
@@ -56,7 +66,11 @@ this mode the controller does them instead, so the worker does not:
 - Dependencies and lockfiles: by default do not change them. When the work
   order or the approved plan allows a dependency change for this task, make
   it with the project's package manager so the manifests and the lockfile
-  agree, and change nothing beyond what was allowed.
+  agree, and change nothing beyond what was allowed. If that change needs a
+  path the policy protects (in Turbo Starter the root `package.json` and
+  `pnpm-lock.yaml` are protected), do not edit it: return `completed=false`
+  with an `inputRequest` whose `impact` is `technical`, naming the protected
+  path and the dependency change it needs.
 - Do not change harness files. Change generator configuration only when the
   work order lists it. The harness rejects writes to the paths the policy
   protects.
