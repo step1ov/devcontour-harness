@@ -103,6 +103,8 @@ const laterCommands: readonly string[] = [
   'run-detach',
   // Ревью выпуска отдельным процессом (0.1.0-alpha.77).
   'review-release-detach',
+  // Поток agent: одна сессия агента пишет, harness ревьюирует (0.1.0-alpha.85).
+  'agent-drive',
 ];
 /** Команды CLI кандидата H2 (`5077625`) в порядке объявления. */
 const h2Commands = [
@@ -568,6 +570,8 @@ test('H3-01: прежние команды и схемы их данных не 
       const o = { ...(v as Record<string, unknown>) };
       const before = Object.keys(o).length;
       if ('works' in o && 'control' in o) delete o.setupProgress;
+      // Цикл потока agent у status (0.1.0-alpha.85).
+      if ('works' in o && 'control' in o) delete o.agent;
       if ('state' in o && 'restartBy' in o && 'planReviews' in o) {
         delete o.ready;
         delete o.heldByQuestion;

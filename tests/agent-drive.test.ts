@@ -1,0 +1,774 @@
+/* eslint-disable @typescript-eslint/no-explicit-any --
+ * Тест правит JSON политики примера как есть; форму проверяет схема политики.
+ */
+/**
+ * 0.1.0-alpha.85, поток agent (`harness agent drive`): одна сессия агента
+ * пишет весь выпуск в своей ветке, harness только ревьюирует. Агент —
+ * fixture (tests/fixtures/agent-drive/fake-agent.mjs, протокол CLI claude
+ * или codex), reviewer — fake-codex, ревью выпуска и полный прогон gates —
+ * настоящие, на настоящем git-репозитории. Проверяется: один одобренный
+ * раунд — выпуск готов сам (цель продвинута, дерево убрано); находки — та же
+ * сессия продолжена; предел раундов и --continue-round; «новых больше, чем
+ * закрытых»; вопрос владельцу и ответ; коммит остатка; отказы NOT_READY;
+ * граница уборки compose; review-release по постановке без работ.
+ */
+import './temp-scope.ts';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  HarnessError,
+  WORKSPACE_OWNER,
+  agentDriveDataSchema,
+  agentLoopSchema,
+  codeReviewRecordSchema,
+  operatorViewSchema,
+  sha256,
+  statusDataSchema,
+} from '../src/contracts/index.ts';
+import { cliAdapter } from '../src/agents/cli-adapter.ts';
+import { reviewRelease } from '../src/control/review-release.ts';
+import {
+  AGENT_DRIVE_EXIT_CODES,
+  agentDrive,
+  harnessReviewPort,
+  readInputFile,
+  type AgentDriveInput,
+} from '../src/control/agent-drive.ts';
+import {
+  AGENT_FRAME_RULES,
+  agentRoundDecision,
+  agentTurnArgv,
+  briefFrame,
+  loopFile,
+  parseQuestion,
+  readLoop,
+  teardownCompose,
+  type DockerRun,
+} from '../src/control/agent.ts';
+import { harnessView } from '../src/control/operator-view.ts';
+import { statusText } from '../src/control/status.ts';
+import { engineOf, policyOf } from './engine-fixture.ts';
+import { bin } from './runner-fixture.ts';
+import { junit } from './git-fixture.ts';
+import { finding, fixtureCalls, verdict } from './review-fixture.ts';
+
+const fakeAgent = fileURLToPath(new URL('./fixtures/agent-drive/fake-agent.mjs', import.meta.url));
+
+const BRIEF = `# Tea photos
+
+Add photos to tea cards.
+
+## Ограничения
+- Do not change the billing section.
+
+## Готово, когда
+- pnpm test passes.
+`;
+
+interface Step {
+  files?: Record<string, string>;
+  commit?: boolean;
+  message?: string;
+  exit?: number;
+  stderr?: string;
+}
+
+function fixture(patch: (p: Record<string, any>) => void = () => {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'harness-agent-drive-')));
+  const app = join(root, 'app');
+  mkdirSync(app);
+  const git = (...args: string[]) =>
+    execFileSync('git', args, {
+      cwd: app,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 't',
+        GIT_AUTHOR_EMAIL: 't@t',
+        GIT_COMMITTER_NAME: 't',
+        GIT_COMMITTER_EMAIL: 't@t',
+      },
+    }).trim();
+  git('init', '-q', '-b', 'main');
+  writeFileSync(join(app, 'README.md'), 'app\n');
+  git('add', '-A');
+  git('commit', '-qm', 'init');
+  const base = git('rev-parse', 'HEAD');
+  const scenarioPath = join(root, 'review-scenario.json');
+  const scenario = (s: unknown) => writeFileSync(scenarioPath, JSON.stringify(s));
+  scenario({ reviewer: verdict(true) });
+  const agentScenario = join(root, 'agent-scenario.json');
+  const steps = (s: Step[]) => writeFileSync(agentScenario, JSON.stringify({ steps: s }));
+  steps([{ files: { 'src/photos.js': 'export const photos = [];\n' } }]);
+  const policy = policyOf((p: Record<string, any>) => {
+    p.repositories[0].path = app;
+    p.isolation = { mode: 'none', domains: [] };
+    p.environment = { values: { FIXTURE_SCENARIO: scenarioPath } };
+    p.release = { review: 'required' };
+    p.review.passes = { release: 'off' };
+    p.repositories[0].gates[0].command = [
+      process.execPath,
+      '-e',
+      junit('<testcase classname="app" name="ok"/>'),
+    ];
+    patch(p);
+  });
+  const targetRef = policy.repositories[0]!.targetRef;
+  git('update-ref', targetRef, base);
+  const state = join(root, 'state');
+  mkdirSync(state);
+  const env = engineOf(policy, state);
+  env.clock.now = Date.now();
+  const ctx = {
+    engine: env.engine,
+    policy,
+    adapters: {
+      codex: cliAdapter('codex', {
+        executable: bin('fake-codex'),
+        toolProfiles: policy.toolProfiles,
+      }),
+      claude: cliAdapter('claude', {
+        executable: bin('fake-claude'),
+        toolProfiles: policy.toolProfiles,
+      }),
+    },
+    stateDir: state,
+    repoPath: (path: string) => path,
+  };
+  const port = harnessReviewPort(() => ({
+    engine: env.engine,
+    reviewRelease: (input) => reviewRelease(ctx, input),
+    close() {},
+  }));
+  const briefPath = join(root, 'brief.md');
+  writeFileSync(briefPath, BRIEF);
+  const policyPath = join(root, 'policy.json');
+  writeFileSync(policyPath, JSON.stringify(policy, null, 2));
+  const dockerCalls: string[][] = [];
+  const docker: DockerRun = (args) => {
+    dockerCalls.push(args);
+    return { code: 0, stdout: '' };
+  };
+  const logs: string[] = [];
+  /**
+   * Сценарий reviewer на раунд: ставится перед ревью раунда, когда ID
+   * открытых находок прежнего раунда уже известны (их вычисляет controller).
+   */
+  const rounds: { reviewer?: (round: number, open: string[]) => unknown } = {};
+  const openIds = () => {
+    const last = env.engine.read((v) =>
+      v
+        .locals('code-reviews', WORKSPACE_OWNER)
+        .map((r) => r.value)
+        .filter((r) => r.kind === 'release')
+        .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.round - b.round))
+        .at(-1),
+    );
+    return (last?.findings ?? [])
+      .filter((x) => x.status === 'open' && x.severity === 'blocking' && !x.rule)
+      .map((x) => x.id);
+  };
+  const onLog = (l: string) => {
+    logs.push(l);
+    const m = /^ревью выпуска раунда (\d+)/.exec(l);
+    if (m && rounds.reviewer) scenario(rounds.reviewer(Number(m[1]), openIds()));
+  };
+  const drive = (extra: Partial<AgentDriveInput> = {}) =>
+    agentDrive({
+      stateDir: state,
+      policy,
+      policyPath,
+      baseDir: root,
+      brief: readInputFile(briefPath, '--brief'),
+      harness: ['false'],
+      review: port,
+      doctor: async () => ({ ok: true, detail: 'ok' }),
+      agent: [process.execPath, fakeAgent],
+      env: { ...process.env, AGENT_SCENARIO: agentScenario, HARNESS_SECRET_HINT: 'x' },
+      docker,
+      onLog,
+      ...extra,
+    });
+  const call = (n: number) =>
+    JSON.parse(readFileSync(`${agentScenario}.call.${n}.json`, 'utf8')) as {
+      argv: string[];
+      resumed: string | null;
+      session: string;
+      prompt: string;
+      cwd: string;
+      harnessEnv: string[];
+    };
+  const agentCalls = () =>
+    existsSync(`${agentScenario}.count`)
+      ? Number(readFileSync(`${agentScenario}.count`, 'utf8'))
+      : 0;
+  return {
+    root,
+    app,
+    git,
+    base,
+    state,
+    policy,
+    policyPath,
+    briefPath,
+    targetRef,
+    scenario,
+    scenarioPath,
+    steps,
+    drive,
+    call,
+    agentCalls,
+    dockerCalls,
+    logs,
+    rounds,
+    onLog,
+    engine: env.engine,
+    ctx,
+  };
+}
+
+/** Закрыть открытые находки прежнего раунда (их ID — из записи раунда). */
+const closing = (open: string[], extra: { findings?: unknown[] } = {}) =>
+  verdict(extra.findings?.length ? false : true, {
+    previous: open.map((id) => ({ id, status: 'closed', basis: 'исправлено' })),
+    ...extra,
+  });
+
+const loopOf = (f: ReturnType<typeof fixture>) => {
+  const id = sha256(f.policy.repositories[0]!.id + '\0' + BRIEF).slice(0, 12);
+  return readLoop(f.state, id)!;
+};
+
+test('alpha.85 Z: один одобренный раунд — выпуск готов сам: цель продвинута на HEAD ветки агента, дерево убрано, запись цикла и замеры', async () => {
+  const f = fixture();
+  const data = await f.drive();
+  assert.equal(data.outcome, 'release-done', data.message);
+  assert.equal(AGENT_DRIVE_EXIT_CODES[data.outcome], 0);
+  assert.equal(agentDriveDataSchema.safeParse(data).success, true, 'данные по схеме');
+  const loop = loopOf(f);
+  assert.equal(agentLoopSchema.safeParse(loop).success, true);
+  assert.equal(loop.phase, 'done');
+  assert.equal(loop.branch, `harness/agent-${loop.id}`);
+  const head = f.git('rev-parse', loop.branch);
+  assert.equal(f.git('rev-parse', f.targetRef), head, 'цель продвинута на HEAD ветки агента');
+  assert.notEqual(head, f.base);
+  assert.equal(loop.done?.from, f.base);
+  assert.equal(existsSync(loop.worktree), false, 'дерево агента убрано, ветка осталась');
+  // Первый запрос: постановка, рамки, gates с командами, правило вопроса.
+  const c0 = f.call(0);
+  assert.match(c0.prompt, /# Tea photos/);
+  for (const rule of AGENT_FRAME_RULES) assert.ok(c0.prompt.includes(rule), rule);
+  assert.match(c0.prompt, /From the brief:\n## Ограничения\n- Do not change the billing section\./);
+  assert.match(c0.prompt, /- unit \(test\): .*node/);
+  assert.match(c0.prompt, /```harness-question/);
+  assert.ok(c0.argv.includes('--session-id'), 'claude: новая сессия со своим ID');
+  assert.deepEqual(c0.harnessEnv, [], 'агенту — без переменных HARNESS_*');
+  assert.equal(c0.cwd, loop.worktree);
+  // Раунд ревью: договор из файла постановки, sha256 в записи.
+  assert.equal(loop.rounds.length, 1);
+  assert.equal(loop.rounds[0]!.decision, 'done');
+  const record = f.engine.read((v) =>
+    v
+      .locals('code-reviews', WORKSPACE_OWNER)
+      .map((r) => r.value)
+      .find((r) => r.id === loop.rounds[0]!.recordId),
+  );
+  assert.ok(record, 'запись раунда в состоянии');
+  assert.equal(codeReviewRecordSchema.safeParse(record).success, true);
+  assert.deepEqual(record!.inputs, [
+    { kind: 'brief', path: f.briefPath, sha256: sha256(BRIEF), bytes: Buffer.byteLength(BRIEF) },
+  ]);
+  assert.equal(record!.head, head);
+  assert.equal(record!.base, f.base);
+  // Замеры (Z8): ход агента, раунд, токены агента.
+  assert.equal(data.timings.turns.length, 1);
+  assert.equal(data.timings.rounds.length, 1);
+  assert.equal(data.timings.tokens.agent.calls, 1);
+  assert.equal(data.timings.tokens.agent.inputTokens, 1400);
+  assert.equal(data.timings.tokens.agent.outputTokens, 200);
+  assert.equal(data.timings.tokens.agent.usd, 0.05);
+  // Повтор — тот же итог без вызовов.
+  const again = await f.drive();
+  assert.equal(again.outcome, 'release-done');
+  assert.equal(f.agentCalls(), 1, 'агент не вызывался снова');
+});
+
+test('alpha.85 Z: находки раунда уходят той же сессии агента одним сообщением с рамками; следующий раунд одобряет', async () => {
+  const f = fixture();
+  f.rounds.reviewer = (round, open) =>
+    round === 1
+      ? {
+          reviewer: [verdict(false, { findings: [finding('Фото без alt-текста')] }), verdict(true)],
+        }
+      : { reviewer: closing(open) };
+  f.steps([
+    { files: { 'src/photos.js': 'export const photos = [];\n' } },
+    { files: { 'src/photos.js': 'export const photos = [{ alt: "tea" }];\n' } },
+  ]);
+  const data = await f.drive();
+  assert.equal(data.outcome, 'release-done', data.message);
+  assert.equal(f.agentCalls(), 2);
+  const first = f.call(0);
+  const second = f.call(1);
+  assert.equal(second.resumed, first.session, 'та же сессия агента продолжена');
+  assert.ok(second.argv.includes('--resume'));
+  assert.match(second.prompt, /Release review round 1 .* found 1 blocking defect/);
+  assert.match(second.prompt, /Фото без alt-текста/);
+  assert.ok(second.prompt.includes(AGENT_FRAME_RULES[0]!), 'рамки повторены');
+  assert.ok(
+    !second.prompt.includes('# Tea photos\n\nAdd photos'),
+    'постановка не повторяется целиком',
+  );
+  const loop = loopOf(f);
+  assert.deepEqual(
+    loop.rounds.map((r) => [r.round, r.decision, r.blocking]),
+    [
+      [1, 'fix', 1],
+      [2, 'done', 0],
+    ],
+  );
+  assert.deepEqual(
+    loop.turns.map((t) => [t.kind, t.resumed]),
+    [
+      ['start', false],
+      ['fix', true],
+    ],
+  );
+  assert.ok(fixtureCalls(f.scenarioPath, 'codex', 'reviewer') >= 3);
+});
+
+test('alpha.85 Z: предел 3 раунда — выход owner (20); --continue-round — ещё один ход исправлений, раунд 4 одобряет', async () => {
+  const f = fixture();
+  const reject = verdict(false, { findings: [finding('Фото без alt-текста')] });
+  f.scenario({ reviewer: reject });
+  f.steps(
+    [0, 1, 2, 3].map((i) => ({ files: { [`src/step${i}.js`]: `export const n = ${i};\n` } })),
+  );
+  const data = await f.drive();
+  assert.equal(data.outcome, 'owner', data.message);
+  assert.equal(AGENT_DRIVE_EXIT_CODES[data.outcome], 20);
+  assert.match(data.message, /предел раундов ревью выпуска исчерпан: раунд 3 из 3/);
+  assert.equal(data.loop.state, 'owner');
+  assert.equal(data.loop.round, 3);
+  assert.equal(data.loop.maxRounds, 3);
+  assert.equal(data.findings?.length, 1, 'находки раунда в ответе');
+  assert.equal(f.agentCalls(), 3);
+  // Повтор без решения — снова владельцу, без вызовов.
+  const again = await f.drive();
+  assert.equal(again.outcome, 'owner');
+  assert.equal(f.agentCalls(), 3);
+  // Решение владельца: ещё один раунд.
+  f.rounds.reviewer = (_round, open) => ({ reviewer: closing(open) });
+  const cont = await f.drive({ continueRound: true });
+  assert.equal(cont.outcome, 'release-done', cont.message);
+  assert.equal(f.agentCalls(), 4);
+  assert.match(f.call(3).prompt, /The owner decided to continue the release after review round 3/);
+  const loop = loopOf(f);
+  assert.equal(loop.continued.length, 1);
+  assert.equal(loop.rounds.at(-1)!.round, 4);
+  assert.equal(loop.waits.length, 1);
+  assert.ok(loop.waits[0]!.to, 'ожидание владельца закрыто');
+});
+
+test('alpha.85 Z: раунд, принёсший больше новых блокирующих находок, чем закрыл, — владельцу', async () => {
+  const f = fixture();
+  f.rounds.reviewer = (round, open) =>
+    round === 1
+      ? {
+          reviewer: [verdict(false, { findings: [finding('Фото без alt-текста')] }), verdict(true)],
+        }
+      : {
+          reviewer: closing(open, {
+            findings: [
+              { ...finding('Загрузка без проверки типа'), path: 'src/upload.js' },
+              { ...finding('Размер фото не ограничен'), path: 'src/size.js' },
+            ],
+          }),
+        };
+  f.steps([{ files: { 'src/photos.js': 'a\n' } }, { files: { 'src/photos.js': 'b\n' } }]);
+  const data = await f.drive();
+  assert.equal(data.outcome, 'owner', data.message);
+  assert.match(data.message, /принёс больше новых блокирующих находок \(2\), чем закрыл \(1\)/);
+  assert.equal(loopOf(f).stop?.kind, 'not-converging');
+});
+
+test('alpha.85 Z: вопрос агента — выход owner; без ответа повтор ждёт; --answer продолжает ту же сессию; второй вопрос — ответ правкой файла ответов', async () => {
+  const f = fixture();
+  const ask = (q: string) =>
+    'I need a product decision.\n```harness-question\n' +
+    JSON.stringify({
+      question: q,
+      options: [
+        { id: 'a', label: 'Grid' },
+        { id: 'b', label: 'Carousel' },
+      ],
+      recommended: 'a',
+    }) +
+    '\n```\n';
+  f.steps([
+    { message: ask('Grid or carousel?') },
+    { files: { 'src/photos.js': 'grid\n' }, message: ask('Square crop?') },
+    { files: { 'src/photos.js': 'grid square\n' } },
+  ]);
+  const answersPath = join(f.root, 'answers.md');
+  writeFileSync(answersPath, '# Answers\n');
+  const answers = () => readInputFile(answersPath, '--owner-answers');
+  const q1 = await f.drive({ answers: answers() });
+  assert.equal(q1.outcome, 'owner', q1.message);
+  assert.equal(q1.question?.question, 'Grid or carousel?');
+  assert.deepEqual(
+    q1.question?.options?.map((o) => o.id),
+    ['a', 'b'],
+  );
+  assert.equal(q1.question?.recommended, 'a');
+  assert.equal(q1.loop.state, 'owner');
+  assert.equal(q1.loop.question?.id, q1.question?.id);
+  assert.match(q1.message, /--answer/);
+  // Вид для status и панели: ждёт владельца с вопросом.
+  const view = harnessView({ stateDir: f.state, policyPath: f.policyPath });
+  assert.equal(operatorViewSchema.safeParse(view).success, true, 'представление по схеме');
+  assert.equal((view as any).agent?.state, 'owner');
+  assert.equal((view as any).agent?.question?.text, 'Grid or carousel?');
+  // Без ответа — снова ждёт.
+  const wait = await f.drive({ answers: answers() });
+  assert.equal(wait.outcome, 'owner');
+  assert.equal(f.agentCalls(), 1);
+  // Ответ флагом — та же сессия, с ответом.
+  const q2 = await f.drive({ answers: answers(), answer: 'Grid, please' });
+  assert.equal(q2.outcome, 'owner', q2.message);
+  assert.equal(q2.question?.question, 'Square crop?');
+  assert.equal(f.call(1).resumed, f.call(0).session);
+  assert.match(f.call(1).prompt, /Question: Grid or carousel\?\nAnswer: Grid, please/);
+  // Ответ правкой файла ответов.
+  writeFileSync(answersPath, '# Answers\nSquare crop: yes.\n');
+  const done = await f.drive({ answers: answers() });
+  assert.equal(done.outcome, 'release-done', done.message);
+  assert.equal(f.call(2).resumed, f.call(0).session);
+  assert.match(f.call(2).prompt, /Square crop: yes\./);
+  const loop = loopOf(f);
+  assert.deepEqual(
+    loop.questions.map((q) => q.answer?.via),
+    ['answer-flag', 'owner-answers-file'],
+  );
+  assert.equal(loop.waits.length, 2);
+  assert.ok(loop.waits.every((w) => w.to));
+});
+
+test('alpha.85 Z: незакоммиченные правки агента harness коммитит до ревью; ход без коммитов — no-progress', async () => {
+  const f = fixture();
+  f.steps([{ files: { 'src/photos.js': 'dirty\n' }, commit: false }]);
+  const done = await f.drive();
+  assert.equal(done.outcome, 'release-done', done.message);
+  const loop = loopOf(f);
+  assert.ok(loop.turns[0]!.autoCommit, 'коммит harness записан');
+  assert.equal(
+    f.git('log', '-1', '--format=%s', loop.branch),
+    "harness: commit the agent's uncommitted changes (turn 1)",
+  );
+
+  const g = fixture();
+  g.steps([{ message: 'nothing to do' }]);
+  const idle = await g.drive();
+  assert.equal(idle.outcome, 'no-progress', idle.message);
+  assert.equal(AGENT_DRIVE_EXIT_CODES[idle.outcome], 21);
+  assert.match(idle.message, /без коммитов/);
+});
+
+test('alpha.85 Z: агент упал — agent-error (23), повтор повторяет ход; утраченная сессия — новая со сводкой', async () => {
+  const f = fixture();
+  f.steps([{ exit: 3, stderr: 'usage limit reached' }]);
+  const failed = await f.drive();
+  assert.equal(failed.outcome, 'agent-error', failed.message);
+  assert.equal(AGENT_DRIVE_EXIT_CODES[failed.outcome], 23);
+  assert.match(failed.message, /агент вышел с кодом 3/);
+  assert.match(failed.message, /usage limit reached/);
+  f.steps([{ exit: 3 }, { files: { 'src/photos.js': 'ok\n' } }]);
+  const ok = await f.drive();
+  assert.equal(ok.outcome, 'release-done', ok.message);
+
+  // Сессия утрачена (CLI её не знает): одна новая сессия со сводкой.
+  const h = fixture();
+  h.rounds.reviewer = (round, open) =>
+    round === 1
+      ? {
+          reviewer: [verdict(false, { findings: [finding('Фото без alt-текста')] }), verdict(true)],
+        }
+      : { reviewer: closing(open) };
+  h.steps([{ files: { 'a.js': '1\n' } }, { files: { 'a.js': '2\n' } }]);
+  // Сессии fixture стираются после первого хода: продолжение не найдёт её.
+  const first = await h.drive({
+    onLog: (l) => {
+      h.onLog(l);
+      if (/^ход 2 /.test(l)) {
+        const sessions = `${join(h.root, 'agent-scenario.json')}.sessions`;
+        // Граница удаления: только каталог сессий fixture во временном корне теста.
+        assert.ok(sessions.startsWith(h.root + '/') && sessions.endsWith('.sessions'));
+        rmSync(sessions, { recursive: true, force: true });
+        mkdirSync(sessions);
+      }
+    },
+  });
+  assert.equal(first.outcome, 'release-done', first.message);
+  const loop = loopOf(h);
+  assert.deepEqual(
+    loop.turns.map((t) => t.kind),
+    ['start', 'fix', 'restart'],
+  );
+  assert.equal(h.call(1).resumed, null, 'новая сессия');
+  assert.match(h.call(1).prompt, /An earlier session of this release was lost/);
+  assert.match(h.call(1).prompt, /Фото без alt-текста/, 'находки — в новой сессии');
+});
+
+test('alpha.85 Z: NOT_READY — doctor, несколько репозиториев, нет test gate, нет состояния; --continue-round без цикла', async () => {
+  const notReady = async (p: Promise<unknown>, re: RegExp) =>
+    assert.rejects(p, (e: unknown) => {
+      assert.ok(e instanceof HarnessError, String(e));
+      assert.equal(e.code, 'NOT_READY');
+      assert.match(e.message, re);
+      return true;
+    });
+  const f = fixture();
+  await notReady(
+    f.drive({ doctor: async () => ({ ok: false, detail: 'gate unit: missing tool' }) }),
+    /doctor не прошёл.*gate unit: missing tool/,
+  );
+  assert.equal(f.agentCalls(), 0);
+  const two = fixture((p) => {
+    p.repositories.push({ ...p.repositories[0], id: 'web' });
+  });
+  await notReady(two.drive(), /репозиториев 2/);
+  const noTest = fixture((p) => {
+    p.repositories[0].gates = [{ id: 'lint', kind: 'check', command: ['true'] }];
+  });
+  await notReady(noTest.drive(), /нет test gate/);
+  const g = fixture();
+  await notReady(
+    g.drive({ stateDir: join(g.root, 'nowhere') }),
+    /не настроен \(нет state\.sqlite\)/,
+  );
+  await notReady(g.drive({ continueRound: true }), /цикла этой постановки ещё нет/);
+});
+
+test('alpha.85 Z: уборка compose — только проекты, чей рабочий каталог внутри дерева агента; чужие и соседние не трогаются', async () => {
+  const f = fixture();
+  const tree = join(f.state, 'agent', 'abcdefabcdef', 'worktree');
+  mkdirSync(join(tree, 'deploy'), { recursive: true });
+  mkdirSync(`${tree}-other`, { recursive: true });
+  const calls: string[][] = [];
+  const docker: DockerRun = (args) => {
+    calls.push(args);
+    if (args[0] === 'ps')
+      return {
+        code: 0,
+        stdout: [
+          `mine\t${tree}`,
+          `mine-deploy\t${join(tree, 'deploy')}`,
+          `neighbour\t${tree}-other`,
+          `foreign\t${f.app}`,
+          `relative\tdeploy`,
+          '',
+        ].join('\n'),
+      };
+    return { code: 0, stdout: '' };
+  };
+  const r = teardownCompose({ stateDir: f.state, worktree: tree, docker });
+  assert.deepEqual(r.projects.sort(), ['mine', 'mine-deploy']);
+  const downs = calls.filter((c) => c[0] === 'compose').map((c) => c[2]);
+  assert.deepEqual(downs.sort(), ['mine', 'mine-deploy'], 'down — только своих проектов');
+  // Дерево вне каталога циклов — ничего не снимается, docker не спрашивают.
+  const outside = teardownCompose({ stateDir: f.state, worktree: f.app, docker });
+  assert.deepEqual(outside.projects, []);
+  assert.match(outside.note ?? '', /вне каталога циклов/);
+  assert.equal(calls.filter((c) => c[0] === 'ps').length, 1);
+  // Нет docker — заметка, не отказ.
+  const missing = teardownCompose({
+    stateDir: f.state,
+    worktree: tree,
+    docker: () => ({ code: null, stdout: '', missing: true }),
+  });
+  assert.deepEqual(missing.projects, []);
+  // Драйвер снимает при выходе: ps вызван.
+  await f.drive();
+  assert.ok(
+    f.dockerCalls.some((c) => c[0] === 'ps'),
+    'уборка при выходе драйвера',
+  );
+});
+
+test('alpha.85 Z6: review-release по постановке и ответам без работ — договор из файлов, sha256 в записи; без --base — отказ', async () => {
+  const f = fixture();
+  const head = (() => {
+    writeFileSync(join(f.app, 'photos.js'), 'x\n');
+    f.git('add', '-A');
+    f.git('commit', '-qm', 'photos');
+    return f.git('rev-parse', 'HEAD');
+  })();
+  const answers = { path: join(f.root, 'answers.md'), text: 'Grid layout.\n' };
+  f.scenario({ reviewer: { ...verdict(true), recordPrompt: true } });
+  const record = await reviewRelease(f.ctx, {
+    base: f.base,
+    head,
+    inputs: { brief: { path: f.briefPath, text: BRIEF }, answers },
+  });
+  assert.equal(record.kind, 'release');
+  assert.equal(record.approved, true, record.summary);
+  assert.deepEqual(
+    record.inputs?.map((i) => [i.kind, i.sha256]),
+    [
+      ['brief', sha256(BRIEF)],
+      ['owner-answers', sha256(answers.text)],
+    ],
+  );
+  const prompt = readFileSync(`${f.scenarioPath}.reviewer.0.prompt`, 'utf8');
+  assert.match(prompt, /single-brief release written by one agent session/);
+  assert.match(prompt, /# Tea photos/);
+  assert.match(prompt, /Grid layout\./);
+  assert.ok(record.gatesRun, 'полный прогон gates — в раунде');
+  await assert.rejects(
+    reviewRelease(f.ctx, { head, inputs: { brief: { path: f.briefPath, text: BRIEF } } }),
+    (e: unknown) =>
+      e instanceof HarnessError && e.code === 'INVALID_INPUT' && /--base/.test(e.message),
+  );
+  // Свой ключ предмета — свои раунды от той же базы.
+  const other = await reviewRelease(f.ctx, {
+    base: f.base,
+    head,
+    inputs: { brief: { path: f.briefPath, text: BRIEF } },
+    subject: 'loop-b',
+  });
+  assert.notEqual(other.subject, record.subject);
+  assert.equal(other.round, 1);
+});
+
+test('alpha.85 Z7: status называет цикл agent строкой и полем по схеме', async () => {
+  const f = fixture();
+  f.steps([
+    {
+      message: '```harness-question\n{"question": "Grid?"}\n```',
+    },
+  ]);
+  await f.drive();
+  const { latestLoopView } = await import('../src/control/agent.ts');
+  const view = latestLoopView(f.state, f.policy)!;
+  assert.equal(view.state, 'owner');
+  assert.equal(view.running, false);
+  assert.match(view.line, /Ждёт владельца: вопрос агента AQ-/);
+  const status = statusDataSchema.shape.agent.parse(view);
+  const text = statusText({
+    stateVersion: 1,
+    control: { paused: false },
+    graphs: [],
+    works: [],
+    agent: status,
+  } as any);
+  assert.match(text, /Цикл agent [a-f0-9]{12} \(harness\/agent-/);
+  assert.ok(existsSync(loopFile(f.state, view.id)));
+});
+
+test('alpha.85 Z: разбор вопроса, команда продолжения, рамки постановки, решение раунда', () => {
+  assert.deepEqual(parseQuestion('no block'), undefined);
+  assert.deepEqual(
+    parseQuestion(
+      'x\n```harness-question\n{"question":"Q?","options":[{"id":"a","label":"A"},{"bad":1}],"recommended":"a"}\n```',
+    ),
+    {
+      question: 'Q?',
+      options: [{ id: 'a', label: 'A' }],
+      recommended: 'a',
+    },
+  );
+  assert.deepEqual(parseQuestion('```harness-question\nPlain text question?\n```'), {
+    question: 'Plain text question?',
+  });
+  assert.equal(parseQuestion('```harness-question\n\n```'), undefined);
+  // Последний блок — вопрос.
+  assert.equal(
+    parseQuestion(
+      '```harness-question\n{"question":"one"}\n```\n```harness-question\n{"question":"two"}\n```',
+    )?.question,
+    'two',
+  );
+  // codex: exec resume <id>, --sandbox — настройкой.
+  assert.deepEqual(
+    agentTurnArgv('codex', ['codex', 'exec', '--json', '--sandbox', 'danger-full-access', '-'], {
+      resume: 'T1',
+    }),
+    ['codex', 'exec', 'resume', 'T1', '--json', '-c', 'sandbox_mode="danger-full-access"', '-'],
+  );
+  assert.deepEqual(agentTurnArgv('codex', ['codex', 'exec', '-'], {}), ['codex', 'exec', '-']);
+  assert.deepEqual(agentTurnArgv('claude', ['claude', '--print'], { fresh: 'S' }), [
+    'claude',
+    '--print',
+    '--session-id',
+    'S',
+  ]);
+  assert.deepEqual(agentTurnArgv('claude', ['claude'], { resume: 'S' }), [
+    'claude',
+    '--resume',
+    'S',
+  ]);
+  // Рамки: разделы ограничений и «Готово, когда», без остального.
+  const frame = briefFrame(BRIEF);
+  assert.match(frame, /## Ограничения/);
+  assert.match(frame, /## Готово, когда/);
+  assert.ok(!frame.includes('Add photos'));
+  assert.equal(briefFrame('# Title\n\nJust text.'), '');
+  // Решение раунда.
+  const rec = (round: number, approved: boolean, open: number) =>
+    ({
+      round,
+      approved,
+      head: 'a'.repeat(40),
+      subject: 's'.repeat(64),
+      summary: 'x',
+      findings: Array.from({ length: open }, (_, i) => ({
+        id: `f${round}-${i}`,
+        severity: 'blocking',
+        status: 'open',
+        message: 'm',
+        openedIn: round,
+        changedIn: round,
+      })),
+    }) as any;
+  assert.deepEqual(agentRoundDecision(rec(1, true, 0), undefined, 3, false), { kind: 'done' });
+  assert.equal(agentRoundDecision(rec(1, false, 1), undefined, 3, false).kind, 'fix');
+  assert.equal(agentRoundDecision(rec(3, false, 1), rec(2, false, 1), 3, false).kind, 'owner');
+  assert.deepEqual(agentRoundDecision(rec(3, false, 1), rec(2, false, 1), 3, true), {
+    kind: 'fix',
+    continued: true,
+  });
+  assert.equal(
+    (agentRoundDecision(rec(2, false, 2), rec(1, false, 1), 3, false) as any).stop,
+    'not-converging',
+  );
+});
+
+test('alpha.85 Z: дерево агента — под каталогом состояния; ветка от --base', async () => {
+  const f = fixture();
+  writeFileSync(join(f.app, 'extra.txt'), 'x\n');
+  f.git('add', '-A');
+  f.git('commit', '-qm', 'extra');
+  const main = f.git('rev-parse', 'HEAD');
+  f.steps([{ message: '```harness-question\n{"question":"Q?"}\n```' }]);
+  const r = await f.drive({ base: 'main' });
+  assert.equal(r.outcome, 'owner');
+  const loop = loopOf(f);
+  assert.equal(loop.base, main);
+  assert.equal(loop.baseRef, 'main');
+  assert.ok(loop.worktree.startsWith(join(f.state, 'agent')));
+  assert.ok(existsSync(join(loop.worktree, 'extra.txt')));
+  assert.equal(dirname(loopFile(f.state, loop.id)), dirname(loop.worktree));
+});
