@@ -147,6 +147,35 @@ export interface ReleaseContract {
    * тоже другой договор).
    */
   contract(at: { path: string; head: string }): Promise<{ prompt: string; digest: string }>;
+  /**
+   * Полный прогон gates на head, начатый вместе с проходами (alpha.84, A4):
+   * обзор ждёт его после проходов; провалившийся gate — блокирующая находка
+   * этого же раунда, а не отказ до ревью. Отказ обещания (прогон прерван) —
+   * отказ раунда.
+   */
+  gates?: Promise<ReleaseGatesOutcome>;
+}
+
+/** Правило находки провалившегося gate раунда выпуска: `controller-gate:<id>`. */
+export const GATE_RULE_PREFIX = 'controller-gate:';
+
+/** ID находок controller: по gate и по переменной с местом, не по тексту. */
+const gateFindingId = (subject: string, gate: string) =>
+  digestOf({ subject, controller: 'gate', gate });
+
+/** Находка controller без вызова модели (провал gate, пропуск настройки). */
+export const controllerRule = (rule: string | null | undefined) =>
+  !!rule && rule.startsWith(GATE_RULE_PREFIX);
+
+/** Итог полного прогона gates, исполненного параллельно с проходами ревью выпуска. */
+export interface ReleaseGatesOutcome {
+  /** Итог прогона в виде evidence раунда (`gates-at/<id>/result.json`). */
+  evidence?: CodeReviewGates;
+  /** Блокирующие находки провалившихся gates (`GATE_RULE_PREFIX`). */
+  findings: { gate: string; message: string }[];
+  run: { id: string; passed: boolean; durationMs: number };
+  /** Начало прогона (мс эпохи): от него считается стена раунда. */
+  startedAt: number;
 }
 
 /** Роли, применимые к репозиторию: общие и свои роли репозитория. */
@@ -229,6 +258,7 @@ export async function reviewBranch(
   input: CodeReviewInput,
   release?: ReleaseContract,
 ): Promise<CodeReviewRecord> {
+  const reviewStarted = Date.now();
   const { engine, policy } = ctx;
   const label = release ? 'review-release' : 'review-code';
   const repo = reviewRepository(policy, input.repositoryId);
@@ -320,7 +350,10 @@ export async function reviewBranch(
   // Итог gates на head — часть основания раунда: новый итог (в том числе
   // провал после прежнего PASS) — новый раунд, а не прежнее одобрение.
   const gates = await gatesEvidenceFor(ctx.stateDir, repo.id, head);
+  // Прежний одобренный раунд не возвращается, пока идёт новый полный прогон
+  // gates (alpha.84): его итог — часть основания раунда.
   if (
+    !release?.gates &&
     last &&
     last.approved &&
     last.head === head &&
@@ -345,7 +378,9 @@ export async function reviewBranch(
       'Runtime не подключён: ' + choice.reviewer.runtime,
     );
   const lastFindings = last?.findings ?? [];
-  const open = lastFindings.filter((f) => f.status === 'open');
+  // Находки controller (alpha.84: провал gate, пропуск настройки) закрывает и
+  // держит сам controller — reviewer их переходов не называет.
+  const open = lastFindings.filter((f) => f.status === 'open' && !controllerRule(f.rule));
   if (new Set(open.map((f) => f.id)).size > REVIEW_ITEMS_LIMIT)
     throw new HarnessError(
       'REVIEW_PROTOCOL_INVALID',
@@ -405,10 +440,12 @@ export async function reviewBranch(
         : 'You independently review an already written branch: code written outside the harness. Do not edit files. This is a technical review, not acceptance. Reject missing tests, weakened tests or checks, policy changes and unsafe changes. Report concrete findings with path, line, rule, consequence and evidence.',
       `Role: ${role}. Repository: ${repo.id}. Author: ${author}. Review subject round ${round}.`,
       `Base ${input.base} (${base}); merge base ${mergeBase}; head ${input.head} (${head}); ${commits} commits, ${names.length} files. The working directory is a detached checkout of head.`,
-      gates
-        ? `Gates run by the controller on head (harness gates ${gates.id}, ${gates.at}): ` +
-          JSON.stringify({ passed: gates.passed, gates: gates.gates })
-        : 'No controller gate results are recorded for head; gates were not run by the harness for this review.',
+      release?.gates
+        ? 'The controller runs the full gates of this repository on head in parallel with this review (harness gates); a failing gate is added to this round by the controller as a blocking finding. Do not report gate results yourself.'
+        : gates
+          ? `Gates run by the controller on head (harness gates ${gates.id}, ${gates.at}): ` +
+            JSON.stringify({ passed: gates.passed, gates: gates.gates })
+          : 'No controller gate results are recorded for head; gates were not run by the harness for this review.',
       open.length
         ? 'Previous open findings. For each, report its state in `previous` (closed, open or withdrawn) with a concrete basis' +
           (release ? RELEASE_PREVIOUS_TEXT : '') +
@@ -753,6 +790,21 @@ export async function reviewBranch(
       'RUNTIME_UNAVAILABLE',
       `Обзор кода: ${response.status}${response.diagnostics.reason ? ': ' + response.diagnostics.reason : ''}`,
     );
+  const reviewMs = Date.now() - reviewStarted;
+  // Полный прогон gates, шедший параллельно с проходами (alpha.84, A4).
+  const gatesRun = release?.gates ? await release.gates : undefined;
+  // Находки controller этого раунда: явный ID (провал gate — по gate, пропуск
+  // настройки — по переменной и месту), не по тексту: тот же провал с другим
+  // выводом — та же находка.
+  const controllerNow = new Map<string, { message: string; rule: string; path: string }>([
+    ...(gatesRun?.findings ?? []).map(
+      (g) =>
+        [
+          gateFindingId(subject, g.gate),
+          { message: g.message, rule: GATE_RULE_PREFIX + g.gate, path: 'gate:' + g.gate },
+        ] as const,
+    ),
+  ]);
   const parsed = reviewResultSchema.safeParse(response.output);
   const issue = parsed.error?.issues[0];
   const issues = [
@@ -770,8 +822,23 @@ export async function reviewBranch(
   const applied = parsed.success && !issues.length ? parsed.data : undefined;
   const transitions = new Map((applied?.previous ?? []).map((t) => [t.id, t]));
   const reported = (applied?.findings ?? []).map((f) => ({ ...f, id: findingId(subject, f) }));
+  const clipped = (x: { message: string; rule: string; path: string }) => ({
+    message: execution.redact(x.message).slice(0, 12000),
+    rule: execution.redact(x.rule).slice(0, 200),
+    path: execution.redact(x.path).slice(0, 500),
+  });
   const findings: CodeReviewRecord['findings'] = [
     ...lastFindings.map((f) => {
+      // Находки controller (alpha.84) — по его же проверке этого раунда, при
+      // любом ответе reviewer: снова найдена — открыта с новым текстом; провал
+      // gate без находки — gate прошёл; пропуск настройки — по пересверке.
+      if (release && controllerRule(f.rule)) {
+        const now = controllerNow.get(f.id);
+        if (now) return { ...f, ...clipped(now), status: 'open' as const, changedIn: round };
+        if (f.status !== 'open') return f;
+        const basis = `controller: gate passed in the full gates run on ${head.slice(0, 12)}`;
+        return basis ? { ...f, status: 'closed' as const, changedIn: round, basis } : f;
+      }
       const t = transitions.get(f.id);
       if (f.status === 'open' && t)
         return {
@@ -793,6 +860,17 @@ export async function reviewBranch(
         ...(f.rule ? { rule: execution.redact(f.rule).slice(0, 200) } : {}),
         path: f.path ? execution.redact(f.path).slice(0, 500) : null,
         line: f.line ?? null,
+        status: 'open' as const,
+        openedIn: round,
+        changedIn: round,
+      })),
+    ...[...controllerNow]
+      .filter(([cid]) => !lastFindings.some((p) => p.id === cid))
+      .map(([cid, x]) => ({
+        id: cid,
+        severity: 'blocking' as const,
+        ...clipped(x),
+        line: null,
         status: 'open' as const,
         openedIn: round,
         changedIn: round,
@@ -830,7 +908,10 @@ export async function reviewBranch(
       !findings.some((f) => f.status === 'open' && f.severity === 'blocking'),
     summary: redactThenClip(
       (parsed.success ? parsed.data.summary : 'Ответ ревью вне схемы') +
-        (issues.length ? ' / ' + issues.join('; ') : ''),
+        (issues.length ? ' / ' + issues.join('; ') : '') +
+        (controllerNow.size
+          ? ` / controller: ${[...controllerNow.values()].map((x) => x.rule).join(', ')}`
+          : ''),
       12000,
       execution.redact,
     ),
@@ -839,7 +920,18 @@ export async function reviewBranch(
     ...(response.model ? { reviewerModel: response.model } : {}),
     sameVendor: choice.sameVendor,
     reviewerBinding,
-    ...(gates ? { gates } : {}),
+    ...(gatesRun?.evidence ? { gates: gatesRun.evidence } : gates ? { gates } : {}),
+    ...(gatesRun
+      ? {
+          gatesRun: {
+            id: gatesRun.run.id,
+            passed: gatesRun.run.passed,
+            durationMs: gatesRun.run.durationMs,
+            reviewMs,
+            wallMs: Date.now() - Math.min(gatesRun.startedAt, reviewStarted),
+          },
+        }
+      : {}),
     ...(passes ? { passes } : {}),
     ...(independent ? { independent } : {}),
     ...(delta ? { delta: { from: delta.from, files: delta.files, digest: delta.digest } } : {}),

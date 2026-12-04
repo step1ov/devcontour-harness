@@ -994,19 +994,33 @@ test('ревью 3: отмена во время второго прохода �
   assert.equal(trees.length, 1, trees.join('\n'));
 });
 
-test('ревью B, страховка выпуска: review-release исполняет полный прогон сам и отказывает при провале; годен только прогон из состояния под нынешним основанием; release done без него — отказ', async () => {
-  // Gate unit падает на цели: review-release исполняет все gates и отказывает.
+test('ревью B, страховка выпуска: review-release исполняет полный прогон сам, провал — находка раунда; годен только прогон из состояния под нынешним основанием; release done без него — отказ', async () => {
+  // Gate unit падает на цели: review-release исполняет все gates; с alpha.84
+  // провал — блокирующая находка раунда, а не отказ до ревью.
   const failing = fixture(
     (p) => (p.repositories[0].gates[0].command = [process.execPath, '-e', 'process.exit(1)']),
   );
   ready(failing.engine, graphOf({ a: [] }));
   accept(failing.engine, failing.base, failing.head);
-  await assert.rejects(
-    () => failing.reviewBare(),
-    (e: unknown) =>
-      e instanceof HarnessError &&
-      e.code === 'NOT_READY' &&
-      /полный прогон gates app .* не прошёл: unit/.test(e.message),
+  const red = await failing.reviewBare();
+  assert.equal(red.approved, false);
+  assert.deepEqual(
+    red.findings.map((x) => [x.rule, x.status, x.severity]),
+    [['controller-gate:unit', 'open', 'blocking']],
+  );
+  assert.match(
+    failing.engine.read((v) =>
+      fullGatesProblem(
+        v,
+        failing.state,
+        failing.policy,
+        failing.policy.repositories[0]!,
+        failing.head,
+        failing.engine.version,
+      ),
+    ) ?? '',
+    /полный прогон gates app .* не прошёл: unit/,
+    'release done по-прежнему держит красный прогон',
   );
   const f = fixture();
   ready(f.engine, graphOf({ a: [] }));
@@ -1211,7 +1225,7 @@ test('ревью A1 M2, L2: большая постановка обрезает
   assert.notEqual(two.digest, one.digest);
 });
 
-test('ревью final M3: отказ review-release по виду провала — код (работой, when.always), инструмент (среда), отмена (повторить, без записи)', async () => {
+test('ревью final M3 (alpha.84): провал gate в review-release по виду — находка раунда: код (исправить код), инструмент (среда); отмена — отказ (повторить, без записи)', async () => {
   const refusal = async (
     patch: (p: Record<string, any>) => void,
     input: (f: ReturnType<typeof fixture>) => ReleaseReviewInput = () => ({}),
@@ -1220,27 +1234,38 @@ test('ревью final M3: отказ review-release по виду провал�
     ready(f.engine, graphOf({ a: [] }));
     accept(f.engine, f.base, f.head);
     let message = '';
-    await f.reviewBare(input(f)).catch((e: unknown) => {
+    const record = await f.reviewBare(input(f)).catch((e: unknown) => {
       assert.ok(e instanceof HarnessError && e.code === 'NOT_READY', String(e));
       message = e.message;
+      return undefined;
     });
     const runs = f.engine.read(
       (v) => v.local('gates-runs', WORKSPACE_OWNER, `app@${f.head}`)?.runs,
     );
-    return { message, runs };
+    const gate = record?.findings.find((x) => x.rule === 'controller-gate:unit');
+    return { message, runs, record, gate };
   };
   const code = await refusal(
     (p) => (p.repositories[0].gates[0].command = [process.execPath, '-e', 'process.exit(1)']),
   );
-  assert.match(code.message, /провал кода \(unit\) исправьте обычной работой/);
-  assert.match(code.message, /"when": \{"always": true\}/);
-  assert.doesNotMatch(code.message, /исправьте окружение/);
+  assert.equal(code.record?.approved, false);
+  assert.equal(code.gate?.path, 'gate:unit');
+  assert.match(
+    code.gate?.message ?? '',
+    /^Gate unit failed in the full gates run \S+ on the release head [0-9a-f]{12} \(exit 1\)/,
+  );
+  assert.match(code.gate?.message ?? '', /Fix the code so that the gate passes/);
+  assert.doesNotMatch(code.gate?.message ?? '', /environment or tool failure/);
   const tool = await refusal(
     (p) => (p.repositories[0].gates[0].command = ['sh', '-c', 'harness-no-such-tool-xyz --run']),
   );
-  assert.match(tool.message, /\[среда: [a-z-]+\]/, tool.message);
-  assert.match(tool.message, /исправьте окружение или определение gate и повторите harness gates/);
-  assert.doesNotMatch(tool.message, /провал кода/);
+  assert.match(
+    tool.gate?.message ?? '',
+    /environment or tool failure \([a-z-]+\)/,
+    tool.gate?.message,
+  );
+  assert.match(tool.gate?.message ?? '', /fix the environment or the gate definition/);
+  assert.doesNotMatch(tool.gate?.message ?? '', /Fix the code/);
   const abort = new AbortController();
   setTimeout(() => abort.abort(new Error('отменено')), 400);
   const cancelled = await refusal(
@@ -1503,6 +1528,136 @@ test('alpha.83: refute — статическая пропущенная нах�
   assert.equal(rejected.passes?.missed, 1);
   assert.doesNotMatch(rejected.summary, /No blocking findings/, 'не сводка одобрения');
   assert.match(rejected.summary, /web\/id\.ts:3: crypto\.randomUUID по HTTP/);
+});
+
+// alpha.84 (A4, D2): полный прогон gates и первые проходы — одновременно на
+// одном коммите. Gate ждёт начала прохода reviewer, reviewer — начала gate:
+// последовательный порядок не дождался бы ни одного из них.
+test('alpha.84: полный прогон gates идёт одновременно с проходами reviewer; стена раунда — не сумма', async () => {
+  const g = fixture((p) => (p.review.passes = { release: 'off' }));
+  const held = g.scenarioPath + '.gate-started';
+  const reviewerStarted = g.scenarioPath + '.reviewer.0.started';
+  // Gate пишет свою метку и ждёт начала reviewer (не дождался — провал);
+  // политика fixture — тот же объект, что у review-release.
+  g.policy.repositories[0]!.gates[0]!.command[2] = `
+const fs = require('fs');
+fs.writeFileSync(${JSON.stringify(held)}, '');
+const end = Date.now() + 30000;
+const tick = () => {
+  if (fs.existsSync(${JSON.stringify(reviewerStarted)})) {
+    ${junit('<testcase classname="app" name="ok"/>')};
+    process.exit(0);
+  }
+  if (Date.now() > end) process.exit(1);
+  setTimeout(tick, 20);
+};
+tick();`;
+  ready(g.engine, graphOf({ a: [] }));
+  accept(g.engine, g.base, g.head);
+  // Шаг reviewer держится, пока gate не начался (`holdUntil`).
+  g.scenario({ reviewer: { ...verdict(true), holdUntil: held, recordPrompt: true } });
+  const r = await g.review();
+  assert.equal(r.approved, true, r.summary);
+  assert.ok(r.gatesRun, 'прогон этого раунда записан');
+  assert.equal(r.gatesRun.passed, true);
+  assert.equal(r.gates?.id, r.gatesRun.id, 'evidence раунда — этот прогон');
+  assert.ok(
+    r.gatesRun.wallMs < r.gatesRun.durationMs + r.gatesRun.reviewMs,
+    `стена ${r.gatesRun.wallMs} < gates ${r.gatesRun.durationMs} + ревью ${r.gatesRun.reviewMs}`,
+  );
+  assert.match(
+    recordedPrompt(g.scenarioPath, 'reviewer', 0),
+    /runs the full gates of this repository on head in parallel with this review/,
+  );
+  // Годный прогон уже есть — второй вызов на том же head его не повторяет.
+  const again = await g.review();
+  assert.equal(again.id, r.id, 'прежний одобренный раунд');
+});
+
+// alpha.84 (D2): красный gate — находка того же раунда рядом с находками
+// reviewer; следующий раунд с зелёным gate закрывает её сам controller.
+test('alpha.84: красный gate — блокирующая находка раунда; зелёный в следующем раунде — закрыта controller, reviewer её не называет', async () => {
+  const f = fixture((p) => {
+    p.review.passes = { release: 'off' };
+    p.repositories[0].gates[0].command = [
+      process.execPath,
+      '-e',
+      `if (!require('fs').existsSync('FIXED')) { console.error('expected FIXED'); process.exit(1); } ${junit('<testcase classname="app" name="ok"/>')}`,
+    ];
+  });
+  ready(f.engine, graphOf({ a: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({
+    reviewer: [verdict(false, { findings: [finding('Медиа не через Caddy')] }), verdict(true)],
+  });
+  const r1 = await f.review();
+  assert.equal(fixtureCalls(f.scenarioPath, 'codex', 'reviewer'), 2, 'ревью шло, не отказ до него');
+  assert.equal(r1.approved, false);
+  assert.deepEqual(r1.findings.map((x) => x.rule ?? null).sort(), ['controller-gate:unit', null]);
+  assert.equal(r1.gatesRun?.passed, false);
+  assert.match(r1.summary, /controller: controller-gate:unit/);
+  const gateFinding = r1.findings.find((x) => x.rule === 'controller-gate:unit')!;
+  const reviewerFinding = r1.findings.find((x) => !x.rule)!;
+
+  const fixed = f.commit({ FIXED: '1\n' }, 'fix');
+  f.git('update-ref', f.targetRef, fixed);
+  f.scenario({
+    reviewer: {
+      ...verdict(true, {
+        previous: [{ id: reviewerFinding.id, status: 'closed', basis: 'маршрут в Caddyfile' }],
+      }),
+      recordPrompt: true,
+    },
+  });
+  const r2 = await f.review();
+  assert.equal(r2.approved, true, r2.summary);
+  const closed = r2.findings.find((x) => x.id === gateFinding.id)!;
+  assert.equal(closed.status, 'closed');
+  assert.match(closed.basis ?? '', /^controller: gate passed/);
+  const prompt = recordedPrompt(f.scenarioPath, 'reviewer', 2);
+  assert.ok(!prompt.includes(gateFinding.id), 'находку controller reviewer не видит в прежних');
+  assert.ok(prompt.includes(reviewerFinding.id));
+});
+
+// alpha.84 (A4): прерванный прогон останавливает и проходы — раунд не
+// записан, деревья убраны.
+test('alpha.84: прерванный прогон gates останавливает проходы reviewer; раунда нет, деревьев нет', async () => {
+  const f = fixture((p) => {
+    p.review.passes = { release: 'off' };
+    p.repositories[0].gates[0].command = [process.execPath, '-e', 'setTimeout(() => {}, 60000)'];
+  });
+  ready(f.engine, graphOf({ a: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({ reviewer: { ...verdict(true), holdUntil: f.scenarioPath + '.never' } });
+  const abort = new AbortController();
+  const started = `${f.scenarioPath}.reviewer.0.started`;
+  const poll = setInterval(() => {
+    if (existsSync(started)) {
+      clearInterval(poll);
+      abort.abort(new Error('отменено'));
+    }
+  }, 50);
+  try {
+    await assert.rejects(
+      f.review({ signal: abort.signal }),
+      (e: unknown) =>
+        e instanceof HarnessError &&
+        e.code === 'NOT_READY' &&
+        /прерван .* это не провал кода/.test(e.message),
+    );
+  } finally {
+    clearInterval(poll);
+  }
+  assert.equal(
+    f.engine.read((v) => v.locals('code-reviews', WORKSPACE_OWNER).length),
+    0,
+    'раунд не записан',
+  );
+  const trees = f
+    .git('worktree', 'list', '--porcelain')
+    .split('\n')
+    .filter((l) => l.startsWith('worktree '));
+  assert.equal(trees.length, 1, trees.join('\n'));
 });
 
 test('alpha.84: классы дефектов ревью сдачи — в запросе каждого прохода ревью выпуска', async () => {
