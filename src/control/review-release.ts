@@ -25,6 +25,7 @@ import {
   WORKSPACE_OWNER,
   INPUT_SOURCE_KIND,
   digestOf,
+  sha256,
   harnessModeOf,
   pairFlowOn,
 } from '../contracts/index.ts';
@@ -60,6 +61,31 @@ export interface ReleaseReviewInput {
   signal?: AbortSignal;
   /** Явные работы документации выпуска (`--docs-work`, alpha.72, P9-6). */
   docsWorks?: readonly string[];
+  /**
+   * Договор выпуска из файлов (alpha.85, `--brief`/`--owner-answers`, поток
+   * agent): постановка и ответы владельца вместо работ и постановок графов
+   * состояния; база — только явная (`base`).
+   */
+  inputs?: ReleaseInputs;
+  /** Свой ключ предмета ревью (alpha.85, цикл agent): раунды цикла — свои. */
+  subject?: string;
+  /**
+   * Предел раундов предмета вместо `maxAttempts * 2` (alpha.85, цикл agent:
+   * `release.maxRounds` с продолжениями владельца); с `inputs` второй проход
+   * строгий, как в pair: ревью сдачи не было.
+   */
+  maxRounds?: number;
+}
+
+/** Файл договора выпуска (alpha.85): путь, как назван, и текст. */
+export interface ReleaseInputFile {
+  path: string;
+  text: string;
+}
+/** Договор выпуска из файлов: постановка и, если есть, ответы владельца. */
+export interface ReleaseInputs {
+  brief: ReleaseInputFile;
+  answers?: ReleaseInputFile;
 }
 
 /**
@@ -278,6 +304,14 @@ export async function reviewRelease(
   input: ReleaseReviewInput,
 ): Promise<CodeReviewRecord> {
   const repo = reviewRepository(ctx.policy, input.repositoryId);
+  // Договор из файлов (alpha.85): база только явная — база попыток
+  // состояния к постановке файла отношения не имеет.
+  if (input.inputs && !input.base)
+    throw new HarnessError(
+      'INVALID_INPUT',
+      'review-release --brief: назовите --base (база выпуска, от которой ветка постановки)',
+      [{ path: ['--base'], message: 'required with --brief' }],
+    );
   const base = input.base ?? ctx.engine.read((v) => releaseBaseOf(v, repo.id));
   if (!base)
     throw new HarnessError(
@@ -288,19 +322,27 @@ export async function reviewRelease(
   const head = input.head ?? repo.targetRef;
   // Шаг документации (alpha.70): до приёмки выпуска принята работа docs
   // после корневых работ; `required` — отказ без неё.
-  const docs = ctx.engine.read((v) => {
-    checkDocsWorks(v, input.docsWorks, 'review-release');
-    return releaseDocsState(v, ctx.policy, input.docsWorks ? { docsWorks: input.docsWorks } : {});
-  });
-  const docsLine = releaseDocsLine(docs);
-  if (docs.mode === 'required' && releaseDocsOpen(docs) && docsLine)
-    throw new HarnessError(
-      'NOT_READY',
-      `review-release: ${docsLine}; release.docs: required — сначала ${RELEASE_DOCS_HINT}`,
-    );
-  // Явно названная работа документации закрыла шаг — запись журнала ведущего.
-  if (input.docsWorks?.length && docs.declared?.length)
-    recordDocsWorks(ctx.engine, docs.declared, 'review-release');
+  // Договор из файлов (alpha.85): работ нет — шага работ документации тоже;
+  // документацию проверяет само ревью (раздел договора в тонком режиме).
+  if (!input.inputs) {
+    const docs = ctx.engine.read((v) => {
+      checkDocsWorks(v, input.docsWorks, 'review-release');
+      return releaseDocsState(
+        v,
+        ctx.policy,
+        input.docsWorks ? { docsWorks: input.docsWorks } : {},
+      );
+    });
+    const docsLine = releaseDocsLine(docs);
+    if (docs.mode === 'required' && releaseDocsOpen(docs) && docsLine)
+      throw new HarnessError(
+        'NOT_READY',
+        `review-release: ${docsLine}; release.docs: required — сначала ${RELEASE_DOCS_HINT}`,
+      );
+    // Явно названная работа документации закрыла шаг — запись журнала ведущего.
+    if (input.docsWorks?.length && docs.declared?.length)
+      recordDocsWorks(ctx.engine, docs.declared, 'review-release');
+  }
   // Полный прогон gates на цели выпуска (alpha.71, ревью B): нет годного —
   // review-release исполняет его сам. С alpha.84 (A4) — одновременно с
   // проходами reviewer на том же коммите, а не до них: провалившийся gate —
@@ -335,21 +377,37 @@ export async function reviewRelease(
       },
       {
         contract: async ({ path, head: sha }) => {
-          const c = await releaseContract(ctx, repo.id, path, sha);
-          return { prompt: c.prompt, digest: c.digest };
+          const c = await releaseContract(ctx, repo.id, path, sha, input.inputs);
+          return {
+            prompt: c.prompt,
+            digest: c.digest,
+            ...(c.inputs ? { inputs: c.inputs } : {}),
+          };
         },
         ...(gates ? { gates } : {}),
+        ...(input.subject ? { subject: input.subject } : {}),
         // Поток pair (alpha.84, решение владельца): ревью сдачи не было, меток
         // у поручений драйвера нет — второй проход ревью выпуска строгий
         // всегда. Предел раундов — не ниже release.maxRounds (с продолжениями).
-        ...(pairFlowOn(ctx.policy)
+        ...(pairFlowOn(ctx.policy) && !input.inputs
           ? {
               pair: {
                 strict: true,
-                maxRounds: ctx.engine.read((v) => pairReleaseReviewCap(v, ctx.policy)),
+                maxRounds:
+                  input.maxRounds ??
+                  ctx.engine.read((v) => pairReleaseReviewCap(v, ctx.policy)),
               },
             }
-          : {}),
+          : // Договор из файлов (alpha.85, поток agent): ни gates, ни ревью
+            // сдачи не было — второй проход строгий, как в pair.
+            input.inputs
+            ? {
+                pair: {
+                  strict: true,
+                  ...(input.maxRounds !== undefined ? { maxRounds: input.maxRounds } : {}),
+                },
+              }
+            : {}),
       },
     );
   } catch (error) {
@@ -492,15 +550,21 @@ export async function releaseContract(
   repositoryId: string,
   path: string,
   sha: string,
-): Promise<{ prompt: string; digest: string }> {
-  const state = ctx.engine.read((v) => contractFromState(v, repositoryId));
+  inputs?: ReleaseInputs,
+): Promise<{ prompt: string; digest: string; inputs?: CodeReviewRecord['inputs'] }> {
+  // Договор из файлов (alpha.85): постановка и ответы владельца — разделы
+  // (c) и (d), работ и ответов состояния в нём нет.
+  const fromFiles = inputs ? releaseInputsContract(inputs) : undefined;
+  const state = fromFiles
+    ? { orders: [], answers: [], repositoryId }
+    : ctx.engine.read((v) => contractFromState(v, repositoryId));
   // Тонкий режим (alpha.74, P10-7): документацию выпуска проверяет само ревью
   // выпуска — поздняя работа исправлений, правящая документацию, закрывает шаг
   // (--docs-work), а устаревшая документация — находка этого же раунда.
   const docsMode = releaseDocsMode(ctx.policy);
   const docsCheck =
     harnessModeOf(ctx.policy) === 'thin' && docsMode !== 'off' ? releaseDocsCheck(docsMode) : '';
-  const owner = ctx.engine.read((v) => releaseBriefsAndAnswers(v, repositoryId));
+  const owner = fromFiles ?? ctx.engine.read((v) => releaseBriefsAndAnswers(v, repositoryId));
   const topology = ctx.policy.release?.topology ?? [];
   const files: { full: string; clipped: string }[] = [];
   for (const file of topology) {
@@ -529,8 +593,10 @@ export async function releaseContract(
   const head = (limit: (text: string, max: number) => string) =>
     [
       'RELEASE CONTRACT.',
-      '(a) Orders of all registered graphs (engine state): every acceptance criterion must hold in the accepted target as deployed, not only in tests. ' +
-        JSON.stringify(state.orders),
+      fromFiles
+        ? '(a) Orders: none — a single-brief release written by one agent session on its own branch; the brief (c) and the owner answers (d) are the whole contract. Every requirement of the brief, its frame conditions (areas it forbids to change, behaviour that must stay as before) and its done-when checks must hold in the head as deployed, not only in tests. A change to an area the brief forbids, or to the behaviour of an existing section the brief does not change, is a blocking finding.'
+        : '(a) Orders of all registered graphs (engine state): every acceptance criterion must hold in the accepted target as deployed, not only in tests. ' +
+          JSON.stringify(state.orders),
       state.answers.length
         ? '(b) Owner answers to input requests: the release must follow them. ' +
           JSON.stringify(state.answers)
@@ -560,5 +626,35 @@ export async function releaseContract(
     prompt:
       clip(head(clip), Math.max(4096, RELEASE_CONTRACT_LIMIT - end.length - 2)) + '\n\n' + end,
     digest: digestOf(head((t) => t) + '\n\n' + tail(files.map((f) => f.full))),
+    ...(fromFiles ? { inputs: fromFiles.inputs } : {}),
+  };
+}
+
+/**
+ * Разделы договора из файлов (alpha.85): постановка — (c), ответы владельца —
+ * (d), каждый с sha256 полного текста; `inputs` — запись раунда.
+ */
+function releaseInputsContract(inputs: ReleaseInputs) {
+  const ref = (kind: 'brief' | 'owner-answers', f: ReleaseInputFile) => ({
+    kind,
+    path: f.path.slice(0, 4000),
+    sha256: sha256(f.text),
+    bytes: Buffer.byteLength(f.text, 'utf8'),
+  });
+  const brief = ref('brief', inputs.brief);
+  const answers = inputs.answers ? ref('owner-answers', inputs.answers) : undefined;
+  return {
+    briefs: [{ graph: `file ${brief.path}`, digest: brief.sha256, text: inputs.brief.text }],
+    answers: answers
+      ? [
+          {
+            source: 'owner-answers',
+            path: answers.path,
+            digest: answers.sha256,
+            text: inputs.answers!.text,
+          },
+        ]
+      : [],
+    inputs: answers ? [brief, answers] : [brief],
   };
 }

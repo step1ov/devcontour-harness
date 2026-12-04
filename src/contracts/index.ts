@@ -40,3 +40,4 @@ export * from './preview.ts';
 export * from './review-passes.ts';
 export * from './proposals.ts';
 export * from './failure-catalog.ts';
+export * from './agent.ts';

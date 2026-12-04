@@ -77,6 +77,22 @@ export const codeReviewRecordSchema = z.strictObject({
    * новый раунд, а не прежнее одобрение.
    */
   contextDigest: digestSchema.optional(),
+  /**
+   * Только `kind: release` с договором из файлов (alpha.85, поток agent,
+   * `review-release --brief/--owner-answers`): какие файлы стали договором —
+   * путь, sha256 и размер; их текст — в `prompt.txt` раунда.
+   */
+  inputs: z
+    .array(
+      z.strictObject({
+        kind: z.enum(['brief', 'owner-answers']),
+        path: z.string().min(1).max(4000),
+        sha256: digestSchema,
+        bytes: z.number().int().nonnegative(),
+      }),
+    )
+    .max(2)
+    .optional(),
   round: z.number().int().positive(),
   at: isoTimeSchema,
   approved: z.boolean(),

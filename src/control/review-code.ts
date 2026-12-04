@@ -153,7 +153,17 @@ export interface ReleaseContract {
    * digest ПОЛНОГО текста — основание раунда (правка за пределом обрезки —
    * тоже другой договор).
    */
-  contract(at: { path: string; head: string }): Promise<{ prompt: string; digest: string }>;
+  contract(at: { path: string; head: string }): Promise<{
+    prompt: string;
+    digest: string;
+    /** Договор из файлов (alpha.85, поток agent): что записать в `inputs` раунда. */
+    inputs?: CodeReviewRecord['inputs'];
+  }>;
+  /**
+   * Свой ключ предмета ревью выпуска (alpha.85, поток agent): у каждого цикла
+   * agent свои раунды, даже от той же базы.
+   */
+  subject?: string;
   /**
    * Поток pair (alpha.84): сдачи шли без gates и ревью — раздел запроса
    * (`PAIR_RELEASE_TEXT`) вместо «каждая работа прошла свои gates и ревью».
@@ -396,7 +406,13 @@ export async function reviewBranch(
   }
   const commits = Number(await git(path, 'rev-list', '--count', `${mergeBase}..${head}`));
   const subject = release
-    ? digestOf({ kind: 'release-review', repositoryId: repo.id, role, base })
+    ? digestOf({
+        kind: 'release-review',
+        repositoryId: repo.id,
+        role,
+        base,
+        ...(release.subject ? { loop: release.subject } : {}),
+      })
     : digestOf({
         kind: 'code-review',
         repositoryId: repo.id,
@@ -1003,6 +1019,7 @@ export async function reviewBranch(
     commits,
     diffDigest: digestOf(diff),
     ...(contextDigest ? { contextDigest } : {}),
+    ...(contract?.inputs?.length ? { inputs: contract.inputs } : {}),
     round,
     at: new Date().toISOString(),
     // Одобрение — и по итоговым находкам: повторно открытая блокирующая
