@@ -955,7 +955,7 @@ export async function reviewBranch(
         ))
       )
         preexisting.add(p);
-  const reported = (applied?.findings ?? []).map((f) => {
+  const reportedRaw = (applied?.findings ?? []).map((f) => {
     const id = findingId(subject, f);
     if (!release || !outsideReleaseFinding(f, names, (p) => preexisting.has(p)))
       return { ...f, id };
@@ -966,6 +966,38 @@ export async function reviewBranch(
       severity: 'note' as const,
       message: `${OUTSIDE_RELEASE_NOTE}: ${f.message}`,
     };
+  });
+  // Устойчивые ID заметок (alpha.85, R5): заметка, выданная снова другими
+  // словами в том же месте (`sameDefect`, как у блокирующих), получает ID
+  // прежней заметки — не новая и не закрыта.
+  const reissued = new Set<string>();
+  const reported = reportedRaw.map((f) => {
+    if (f.severity === 'blocking' || lastFindings.some((p) => p.id === f.id)) return f;
+    const prev = lastFindings.find(
+      (p) =>
+        p.severity !== 'blocking' &&
+        !reissued.has(p.id) &&
+        !reportedRaw.some((r) => r.id === p.id) &&
+        !controllerFinding(subject, p) &&
+        sameDefect(
+          subject,
+          { ...f, line: f.line ?? null },
+          {
+            severity: p.severity,
+            message: p.message,
+            path: p.path ?? null,
+            line: p.line ?? null,
+            rule: p.rule ?? null,
+            consequence: null,
+            evidence: null,
+            reproduction: null,
+          },
+        ),
+    );
+    if (!prev) return f;
+    reissued.add(prev.id);
+    if (outside.delete(f.id)) outside.add(prev.id);
+    return { ...f, id: prev.id };
   });
   const clipped = (x: { message: string; rule: string; path: string }) => ({
     message: execution.redact(x.message).slice(0, 12000),
@@ -994,6 +1026,8 @@ export async function reviewBranch(
         return basis ? { ...f, status: 'closed' as const, changedIn: round, basis } : f;
       }
       const t = transitions.get(f.id);
+      // Заметка, выданная снова (R5), открыта, что бы ни сказал переход.
+      if (f.status === 'open' && reissued.has(f.id)) return f;
       if (f.status === 'open' && t)
         return {
           ...f,

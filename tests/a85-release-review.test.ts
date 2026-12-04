@@ -330,3 +330,42 @@ test('alpha.85 R1: рамки постановки — разделы «не т�
   ]);
   assert.deepEqual(briefFrameConditions('# X\n- do the thing\n'), []);
 });
+
+test('alpha.85 R5: заметка, выданная снова другими словами в том же месте, сохраняет ID; другая заметка — новая', async () => {
+  const f = fixture();
+  ready(f.engine, graphOf({ a: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({
+    reviewer: verdict(true, {
+      findings: [
+        at('README.md', 'README does not describe the photo upload limit', 'note', 'docs'),
+      ],
+    }),
+  });
+  const r1 = await f.review();
+  const note = r1.findings[0]!;
+  assert.equal(note.severity, 'note');
+
+  f.move({ 'src/photos.js': 'exports.upload = (b) => b.slice(0);\n' }, 'more');
+  f.scenario({
+    reviewer: verdict(true, {
+      findings: [
+        at('README.md', 'The README still lacks the photo upload size limit', 'note', 'docs'),
+        at('src/photos.js', 'Consider streaming large uploads', 'note', 'perf'),
+      ],
+      // Reviewer закрыл прежнюю заметку и выдал её снова другими словами.
+      previous: [{ id: note.id, status: 'closed', basis: 'reissued' }],
+    }),
+  });
+  const r2 = await f.review();
+  assert.equal(r2.approved, true, r2.summary);
+  const readme = r2.findings.filter((x) => x.path === 'README.md');
+  assert.deepEqual(
+    readme.map((x) => [x.id, x.status, x.openedIn]),
+    [[note.id, 'open', 1]],
+    'та же заметка, открыта, не новая',
+  );
+  const fresh = r2.findings.find((x) => x.path === 'src/photos.js')!;
+  assert.equal(fresh.openedIn, 2);
+  assert.equal(r2.findings.length, 2);
+});
