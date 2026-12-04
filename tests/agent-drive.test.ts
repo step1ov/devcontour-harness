@@ -57,6 +57,7 @@ import {
   acquireDriveLock,
   releaseDriveLock,
   agentRoundDecision,
+  refusedRounds,
   agentTurnArgv,
   answerMessage,
   briefFrame,
@@ -846,6 +847,65 @@ test('alpha.85 review B-S4: все провалы gates — окружение �
     agentRoundDecision(record([gate('unit', true)]), undefined, 3, true).kind,
     'refused',
     'и после продолжения владельца',
+  );
+});
+
+test('ревью R2-N7: раунд, отказанный только по окружению, предел release.maxRounds не тратит, и отказ говорит об этом', () => {
+  const subject = sha256('subject');
+  const env = {
+    id: digestOf({ subject, controller: 'gate', gate: 'unit' }),
+    severity: 'blocking' as const,
+    rule: 'controller-gate:unit',
+    path: 'gate:unit',
+    message: `Gate unit failed. ${GATE_ENVIRONMENT_TEXT} (sandbox), not a code defect.`,
+    status: 'open' as const,
+    openedIn: 1,
+    changedIn: 1,
+  };
+  const refused = agentRoundDecision(
+    {
+      round: 1,
+      approved: false,
+      subject,
+      findings: [env],
+      summary: 's',
+      head: 'a'.repeat(40),
+    } as never,
+    undefined,
+    3,
+    false,
+  );
+  assert.equal(refused.kind, 'refused');
+  assert.match(
+    refused.kind === 'refused' ? refused.reason : '',
+    /этот раунд в предел release\.maxRounds не входит/,
+  );
+  const rounds = [
+    { recordId: 'r1', decision: 'refused' },
+    { recordId: 'r2', decision: 'refused' },
+    { recordId: 'r3', decision: 'fix' },
+  ] as never;
+  assert.equal(refusedRounds({ rounds }), 2);
+  assert.equal(refusedRounds({ rounds }, 'r2'), 1, 'нынешний раунд не считается');
+  // Раунд 3 при пределе 3 и двух отказах по окружению — ещё не предел: исправления.
+  const code = {
+    ...env,
+    rule: 'controller-gate:lint',
+    path: 'gate:lint',
+    message: 'Gate lint failed.',
+  };
+  const third = {
+    round: 3,
+    approved: false,
+    subject,
+    findings: [code],
+    summary: 's',
+    head: 'b'.repeat(40),
+  } as never;
+  assert.equal(agentRoundDecision(third, undefined, 3, false).kind, 'owner');
+  assert.equal(
+    agentRoundDecision(third, undefined, 3 + refusedRounds({ rounds }, 'r3'), false).kind,
+    'fix',
   );
 });
 

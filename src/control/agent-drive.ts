@@ -70,6 +70,7 @@ import {
   loopIdOf,
   parseQuestion,
   readLoop,
+  refusedRounds,
   restartPrompt,
   turnLogDir,
   within,
@@ -1021,7 +1022,8 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
   c.log(
     `ревью выпуска раунда ${loop.rounds.length + 1} на ${head.slice(0, 12)} (полный прогон gates параллельно)`,
   );
-  const maxRounds = c.cap + loop.continued.length;
+  // Раунды, отказанные только по окружению, предел не тратят (ревью R2-N7).
+  const maxRounds = c.cap + loop.continued.length + refusedRounds(loop);
   let record: CodeReviewRecord;
   try {
     record = await input.review.review({
@@ -1070,7 +1072,12 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
   const previous = input.review.rounds(record.subject).find((r) => r.round === record.round - 1);
   // Продолжение владельца относится к раунду, после которого он решил:
   // новый раунд снова проверяет пределы.
-  const decision = agentRoundDecision(record, previous, c.cap, loop.continued.includes(record.id));
+  const decision = agentRoundDecision(
+    record,
+    previous,
+    c.cap + refusedRounds(loop, record.id),
+    loop.continued.includes(record.id),
+  );
   const balance = roundBalance(record, previous);
   const ended = c.now();
   const reviewer = input.review.reviewerUsage(record.subject, iso(started));

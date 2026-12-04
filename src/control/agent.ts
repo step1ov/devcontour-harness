@@ -462,6 +462,18 @@ export type AgentRoundDecision =
   | { kind: 'refused'; reason: string };
 
 /**
+ * Раунды цикла, отказанные только по окружению или инструменту (`refused`,
+ * ревью R2-N7), кроме `except`: в предел раундов `release.maxRounds` они не
+ * входят — повтор после исправления окружения раунд не тратит.
+ */
+export const refusedRounds = (loop: Pick<AgentLoop, 'rounds'>, except?: string) =>
+  new Set(
+    loop.rounds
+      .filter((r) => r.decision === 'refused' && r.recordId !== except)
+      .map((r) => r.recordId),
+  ).size;
+
+/**
  * Решение драйвера после раунда ревью выпуска (Z4): одобренный раунд без
  * открытых блокирующих находок — выпуск готов (Z-D3); иначе исправления той
  * же сессии, если владелец продолжил после этого раунда или не исчерпан
@@ -485,7 +497,7 @@ export function agentRoundDecision(
   if (gates.length && gates.every((f) => environmentGateFinding(record.subject, f)))
     return {
       kind: 'refused',
-      reason: `NOT_READY: раунд ревью выпуска ${record.round}: провалы gates только по окружению или инструменту (${gates.map((f) => f.rule).join(', ')}) — агент их не исправит; исправьте окружение или определение gate и повторите harness agent drive (раунд ревью повторится)`,
+      reason: `NOT_READY: раунд ревью выпуска ${record.round}: провалы gates только по окружению или инструменту (${gates.map((f) => f.rule).join(', ')}) — агент их не исправит; исправьте окружение или определение gate и повторите harness agent drive (раунд ревью повторится; этот раунд в предел release.maxRounds не входит)`,
     };
   if (continued) return { kind: 'fix', continued: true };
   if (record.round >= cap)
