@@ -54,8 +54,27 @@ const activeAt = (log: LeadLog, now: number) =>
  * Добавить запись: старые вытесняются пределом; активная сессия продлевается
  * на свою аренду — ведущий отметился.
  */
+/**
+ * Обрезать журнал до предела: сначала уходят самые старые записи, кроме
+ * решений «продолжить поток pair» нынешнего выпуска (alpha.84) — по ним
+ * драйвер считает предел раундов, вытеснение вернуло бы прежний предел.
+ */
+function trimEntries(log: LeadLog, entries: LeadEntry[]): LeadEntry[] {
+  let drop = entries.length - LEAD_LIMITS.entries;
+  if (drop <= 0) return entries;
+  const done = log.release?.doneAt;
+  const kept = (e: LeadEntry) => e.action === LEAD_CONTINUE_ROUND && (!done || e.at > done);
+  return entries.filter((e) => {
+    if (drop > 0 && !kept(e)) {
+      drop--;
+      return false;
+    }
+    return true;
+  });
+}
+
 function append(log: LeadLog, entry: LeadEntry, now: number): LeadLog {
-  const entries = [...log.entries, entry].slice(-LEAD_LIMITS.entries);
+  const entries = trimEntries(log, [...log.entries, entry]);
   const session =
     log.session && activeAt(log, now)
       ? {

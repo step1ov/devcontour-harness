@@ -414,7 +414,7 @@ export async function doctor(
   if (policy) notes.push(...alwaysRunsNotes(policy), ...controllerCheckNotes(policy));
   if (pairForeign.length)
     notes.push(
-      `PAIR_FLOW_SWITCH: политика — поток pair, а в состоянии ${pairForeign.length} одобренных и не принятых работ другого потока (${pairForeign.slice(0, 5).join(', ')}${pairForeign.length > 5 ? ', …' : ''}): в pair их сдачи пройдут без gates и без ревью сдачи — проверит только ревью выпуска; нужны прежние проверки — закончите их в прежнем потоке`,
+      `PAIR_FLOW_SWITCH: политика — поток pair, а в состоянии ${pairForeign.length} одобренных и не принятых работ, начатых не драйвером pair (${pairForeign.slice(0, 5).join(', ')}${pairForeign.length > 5 ? ', …' : ''}): если их согласовали в другом потоке, в pair их сдачи пройдут без gates и без ревью сдачи — проверит только ревью выпуска; нужны прежние проверки — закончите их в прежнем потоке. Работы, которые ведущий завёл уже в pair, — как задумано`,
     );
   // Gates, покрытые другим gate профиля (alpha.83): нужен checkout репозитория.
   if (policy && (toolchain ?? checkouts))
@@ -923,8 +923,9 @@ export async function coveredGateNotes(
 
 /**
  * Одобренные и ещё не принятые работы не из драйвера pair (alpha.84,
- * `PAIR_FLOW_SWITCH`): их согласовали в другом потоке — с gates и ревью сдачи,
- * которых pair не делает.
+ * `PAIR_FLOW_SWITCH`): возможно, их согласовали в другом потоке — с gates и
+ * ревью сдачи, которых pair не делает. Работу, которую ведущий завёл в pair,
+ * так не отличить — заметка, не проблема, и текст об этом говорит.
  */
 export function pairForeignWorks(view: Pick<ExecutionView, 'works'>): string[] {
   return view

@@ -28,7 +28,7 @@ import {
   type WorkGraph,
 } from '../src/contracts/index.ts';
 import { driveLead, rememberDriveGoals, type PairCheck } from '../src/control/drive.ts';
-import { pairContinuedRecords, recordPairContinue } from '../src/control/lead.ts';
+import { leadNote, pairContinuedRecords, recordPairContinue } from '../src/control/lead.ts';
 import { doctor } from '../src/control/doctor.ts';
 import {
   briefCriteria,
@@ -712,6 +712,13 @@ test('pair: --continue-round — после выхода owner ещё одно �
       [...pairContinuedRecords(e.engine.read((v) => v.local('lead', WORKSPACE_OWNER, 'log')))],
       [record.id],
     );
+    // Решение не вытесняется из журнала ведущего (предел 200 записей).
+    for (let i = 0; i < 230; i++) leadNote(e.engine, { text: `заметка ${i}` });
+    assert.deepEqual(
+      [...pairContinuedRecords(e.engine.read((v) => v.local('lead', WORKSPACE_OWNER, 'log')))],
+      [record.id],
+      'решение продолжить пережило 230 заметок',
+    );
   } finally {
     e.store.close();
   }
@@ -819,7 +826,7 @@ test('pair: doctor — одобренные работы другого пото
   const report = await doctor(policy, {}, env.dir);
   assert.match(
     switchNote(report.notes) ?? '',
-    /в состоянии 1 одобренных и не принятых работ другого потока \(a\).*без gates и без ревью сдачи/,
+    /в состоянии 1 одобренных и не принятых работ, начатых не драйвером pair \(a\).*без gates и без ревью сдачи/,
     JSON.stringify(report.notes),
   );
   assert.equal(switchNote((await doctor(policy, {})).notes), undefined, 'без --state');
