@@ -216,6 +216,12 @@ export const reviewFindingSchema = z.strictObject({
   changedIn: z.number().int().positive(),
   basis: z.string().max(4000).optional(),
   /**
+   * Только находка controller о провале gate (alpha.85): gates, которые этот
+   * корень удержал (`not-run` из-за его провала). Закрытие корня — их
+   * находки следующего раунда не «новые» в балансе раунда.
+   */
+  heldBack: z.array(z.string().min(1).max(200)).max(50).optional(),
+  /**
    * Раундов, в которых находка оставалась открытой (поднята или не закрыта).
    * Нет поля — запись прежней версии: счёт выводится из `openedIn`.
    */

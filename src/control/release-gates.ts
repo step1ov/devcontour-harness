@@ -236,29 +236,40 @@ export function cleanEnvGatesOf(policy: Pick<ExecutionPolicy, 'release'>, repo: 
     .map((g) => g.id);
 }
 
-/** Префикс ID синтетических gates прохода в чистом окружении (alpha.85, I3). */
-export const CLEAN_ENV_FALLBACK_PREFIX = 'clean-env:';
+/**
+ * ID в `release.cleanEnvGates`, которых нет среди gates репозитория: проход
+ * их не исполняет — предупреждение в записи раунда и в stderr (опечатка
+ * иначе тихо выключала бы проход).
+ */
+export function unknownCleanEnvGates(
+  policy: Pick<ExecutionPolicy, 'release'>,
+  repo: Pick<Repo, 'gates'>,
+): string[] {
+  return (policy.release?.cleanEnvGates ?? []).filter((id) => !repo.gates.some((g) => g.id === id));
+}
 
-/** Синтетический gate прохода в чистом окружении (сценарий корневого package.json). */
-export const cleanEnvFallbackGate = (id: string) => id.startsWith(CLEAN_ENV_FALLBACK_PREFIX);
+/** ID синтетических gates прохода в чистом окружении (alpha.85, I3): сценарий → gate. */
+export const CLEAN_ENV_FALLBACK_IDS = { check: 'root-check', test: 'root-test' } as const;
 
 /**
  * Менеджер пакетов корня репозитория: поле `packageManager` package.json
- * (`pnpm@9…`, `yarn@4…`, `npm@10…`), иначе lockfile корня (`pnpm-lock.yaml`,
- * `yarn.lock`, `package-lock.json`/`npm-shrinkwrap.json`), иначе npm.
+ * (`pnpm@9…`, `yarn@4…`, `npm@10…`, `bun@1…`), иначе lockfile корня
+ * (`pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`/`bun.lock`), иначе npm.
  */
 export function packageManagerOf(
   pkg: { packageManager?: unknown },
   rootFiles: readonly string[],
-): 'pnpm' | 'npm' | 'yarn' {
+): 'pnpm' | 'npm' | 'yarn' | 'bun' {
   const declared =
     typeof pkg.packageManager === 'string'
-      ? /^(pnpm|npm|yarn)@/.exec(pkg.packageManager.trim())?.[1]
+      ? /^(pnpm|npm|yarn|bun)@/.exec(pkg.packageManager.trim())?.[1]
       : undefined;
-  if (declared === 'pnpm' || declared === 'npm' || declared === 'yarn') return declared;
+  if (declared === 'pnpm' || declared === 'npm' || declared === 'yarn' || declared === 'bun')
+    return declared;
   const has = (f: string) => rootFiles.includes(f);
   if (has('pnpm-lock.yaml')) return 'pnpm';
   if (has('yarn.lock')) return 'yarn';
+  if (has('bun.lockb') || has('bun.lock')) return 'bun';
   return 'npm';
 }
 
@@ -266,9 +277,10 @@ export function packageManagerOf(
  * Запасные gates прохода в чистом окружении (alpha.85, I3): когда
  * `release.cleanEnvGates` нет, а умолчание не нашло ни одного gate (gates —
  * сценарии пакетов), — сценарии `check` и `test` корневого package.json на
- * голове выпуска, если они есть: gates `clean-env:check`, `clean-env:test`
- * (вид `check`, команда `<менеджер> run <сценарий>` в корне дерева, предел —
- * самый долгий предел gates репозитория). `packageJson` — текст файла на
+ * голове выпуска, если они есть: gates `root-check`, `root-test` (вид
+ * `check`, команда `<менеджер> run <сценарий>` в корне дерева, без
+ * предпосылок, предел — самый долгий предел gates репозитория; gate
+ * репозитория с таким ID — запасного нет). `packageJson` — текст файла на
  * голове (нет файла — undefined), `rootFiles` — имена файлов корня там же.
  */
 export function cleanEnvFallbackGates(
@@ -295,11 +307,18 @@ export function cleanEnvFallbackGates(
   const manager = packageManagerOf(pkg, rootFiles);
   const timeoutMs = Math.max(120_000, ...repo.gates.map((g) => g.timeoutMs));
   return (['check', 'test'] as const)
-    .filter((s) => typeof scripts[s] === 'string' && scripts[s].trim())
+    .filter(
+      (s) =>
+        typeof scripts[s] === 'string' &&
+        scripts[s].trim() &&
+        !repo.gates.some((g) => g.id === CLEAN_ENV_FALLBACK_IDS[s]),
+    )
     .map((s) => ({
-      id: CLEAN_ENV_FALLBACK_PREFIX + s,
+      id: CLEAN_ENV_FALLBACK_IDS[s],
       kind: 'check' as const,
       command: [manager, 'run', s],
       timeoutMs,
+      // Только сам сценарий: без неявных предпосылок порядка репозитория.
+      dependsOn: [],
     }));
 }

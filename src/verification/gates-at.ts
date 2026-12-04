@@ -21,6 +21,7 @@ import {
   attemptEnvFile,
   attemptSecrets,
   attemptVariables,
+  composeProjectName,
   type AttemptPorts,
 } from '../environment/attempt-ports.ts';
 import {
@@ -125,17 +126,27 @@ export interface GatesAtInput {
     signal: AbortSignal;
   }): Promise<void>;
   /**
-   * Чистое окружение команд gates (alpha.85, проход ревью выпуска): только
-   * PATH, HOME, TMPDIR, USER, локаль и toolchain политики — без переменных
-   * политики, попытки и harness; неотслеживаемые файлы `.env*` дерева
-   * (кроме примеров) убираются перед gates. Подготовка и lifecycle — как
-   * обычно.
+   * Чистое окружение команд gates (alpha.85, проход ревью выпуска): PATH,
+   * HOME, TMPDIR, USER, локаль, `CI=1`, toolchain политики и окружение,
+   * объявленное политикой (`environment` политики и репозитория), — без
+   * переменных harness (`HARNESS_*`, файл окружения попытки), DevContour
+   * (`DEVCONTOUR_*`), попытки и портов; имя проекта compose — своё имя
+   * прогона (стек снимается после прогона). Неотслеживаемые файлы `.env*`
+   * дерева (кроме примеров, файлов игнорируемых каталогов и `env_file`
+   * compose) убираются перед gates. Подготовка и lifecycle — как обычно.
    */
   cleanEnvironment?: boolean;
 }
 
-/** Переменные хоста чистого окружения gates (alpha.85). */
-const CLEAN_ENV_KEYS = ['PATH', 'HOME', 'TMPDIR', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE'];
+/** Локаль хоста — и в чистом окружении gates (alpha.85). */
+const CLEAN_ENV_LOCALE = ['LANG', 'LC_ALL', 'LC_CTYPE'];
+
+/**
+ * Переменные, которых нет в чистом окружении gates (alpha.85): harness
+ * (`HARNESS_*`, в том числе файл окружения попытки), DevContour
+ * (`DEVCONTOUR_*`); переменные попытки и порты убираются по именам.
+ */
+const harnessVariable = (key: string) => /^(?:HARNESS_|DEVCONTOUR_)/.test(key);
 
 /** Файл окружения, который читает загрузчик `.env` (не пример). */
 const dotenvFile = (path: string) => {
@@ -143,18 +154,86 @@ const dotenvFile = (path: string) => {
   return /^\.env(?:\..+)?$/.test(name) && !/\.(?:example|sample|template|dist)$/i.test(name);
 };
 
+/** Файлы compose корня дерева: их `env_file` — часть стека, а не загрузчика `.env`. */
+const COMPOSE_FILES = ['compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml'];
+
+/**
+ * Пути `env_file` файлов compose корня (`env_file: .env`, список, длинная
+ * форма `- path: …`) относительно корня дерева.
+ */
+export function composeEnvFiles(cwd: string): Set<string> {
+  const out = new Set<string>();
+  const add = (raw: string) => {
+    const value = raw
+      .trim()
+      .replace(/^["']|["']$/g, '')
+      .replace(/^\.\//, '');
+    if (value && !value.startsWith('/') && !value.split('/').includes('..')) out.add(value);
+  };
+  for (const name of COMPOSE_FILES) {
+    let text: string;
+    try {
+      text = readFileSync(join(cwd, name), 'utf8');
+    } catch {
+      continue;
+    }
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const m = /^(\s*)(?:-\s+)?env_file:\s*(.*?)\s*(?:#.*)?$/.exec(lines[i]!);
+      if (!m) continue;
+      const value = m[2]!;
+      if (value.startsWith('['))
+        for (const part of value.replace(/^\[|\]$/g, '').split(',')) add(part);
+      else if (value) add(value);
+      else
+        for (let j = i + 1; j < lines.length; j++) {
+          const item = /^(\s*)-\s+(?:path:\s*)?(.+?)\s*(?:#.*)?$/.exec(lines[j]!);
+          const more = /^(\s*)(?:path|required):\s*(.+?)\s*$/.exec(lines[j]!);
+          if (item && item[1]!.length >= m[1]!.length) add(item[2]!);
+          else if (more && more[1]!.length > m[1]!.length) {
+            if (lines[j]!.trim().startsWith('path:')) add(more[2]!);
+          } else if (lines[j]!.trim()) break;
+        }
+    }
+  }
+  return out;
+}
+
 /**
  * Убрать неотслеживаемые и игнорируемые файлы `.env*` дерева проверки
- * (alpha.85): только внутри `cwd` и только файлы, которых нет в git.
+ * (alpha.85): только внутри `cwd`, только файлы, которых нет в git, — не
+ * внутри игнорируемых каталогов (`node_modules`, vendor: их файлы — чужие
+ * пакеты) и не те, что называет `env_file` файла compose корня (стек
+ * проекта и его `compose down` их читают).
  */
 async function removeDotenvFiles(cwd: string): Promise<string[]> {
-  // Все неотслеживаемые, и игнорируемые тоже (без `--exclude-standard`).
-  const out = await git(cwd, 'ls-files', '-z', '--others', '--', '.env*', '*/.env*').catch(
-    () => '',
-  );
+  // Неотслеживаемые не игнорируемые — по маске; игнорируемые — с
+  // `--directory`: игнорируемый каталог одной строкой, без обхода.
+  const untracked = await git(
+    cwd,
+    'ls-files',
+    '-z',
+    '--others',
+    '--exclude-standard',
+    '--',
+    '.env*',
+    '*/.env*',
+  ).catch(() => '');
+  const ignored = await git(
+    cwd,
+    'ls-files',
+    '-z',
+    '--others',
+    '--ignored',
+    '--exclude-standard',
+    '--directory',
+  ).catch(() => '');
+  const keep = composeEnvFiles(cwd);
   const removed: string[] = [];
-  for (const rel of out.split('\0').filter(Boolean)) {
-    if (!dotenvFile(rel) || rel.startsWith('/') || rel.split('/').includes('..')) continue;
+  for (const rel of new Set([...untracked.split('\0'), ...ignored.split('\0')])) {
+    if (!rel || rel.endsWith('/') || !dotenvFile(rel) || keep.has(rel)) continue;
+    if (rel.startsWith('/') || rel.split('/').some((p) => p === '..' || p === 'node_modules'))
+      continue;
     const file = join(cwd, rel);
     if (!file.startsWith(cwd + '/')) continue;
     await rm(file, { force: true }).then(
@@ -491,20 +570,31 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
                 signal,
               });
             let reapedBy: string | undefined;
-            // Чистое окружение (alpha.85): команды gates — без переменных
-            // политики и harness и без файлов `.env`; маска — прежняя.
+            // Чистое окружение (alpha.85): команды gates — с окружением,
+            // которое объявила политика (`environment` политики и
+            // репозитория), но без переменных harness, DevContour, попытки
+            // и портов и без файлов `.env`; маска — прежняя. Имя проекта
+            // compose — своё имя прогона (переменная docker, не harness):
+            // стек прохода не делит имя с другим и снимается после него.
             let gateExecution = execution;
             if (input.cleanEnvironment) {
               const clean = executionEnvironment(
-                [],
+                [ctx.policy.environment, repo.environment],
                 {},
-                Object.fromEntries(
-                  CLEAN_ENV_KEYS.filter((k) => source[k] !== undefined).map((k) => [k, source[k]]),
-                ),
+                source,
                 ctx.policy.toolchain,
               );
-              for (const k of ['LANG', 'LC_ALL', 'LC_CTYPE'])
+              const attemptKeys = new Set([
+                ...Object.keys(variables),
+                ...(ctx.policy.attemptEnv?.ports ?? []),
+              ]);
+              for (const k of Object.keys(clean.env))
+                if (harnessVariable(k) || attemptKeys.has(k)) delete clean.env[k];
+              for (const k of CLEAN_ENV_LOCALE)
                 if (source[k] !== undefined) clean.env[k] = source[k];
+              const project = variables.COMPOSE_PROJECT_NAME ?? composeProjectName(id, repo.id);
+              clean.env.COMPOSE_PROJECT_NAME = project;
+              compose ??= { project, env: clean.env };
               gateExecution = { ...clean, redact: execution.redact };
               const removed = await removeDotenvFiles(cwd);
               if (removed.length)

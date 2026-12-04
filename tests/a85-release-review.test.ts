@@ -29,6 +29,8 @@ import { briefFrameConditions, pairFixGraph, roundBalance } from '../src/control
 import {
   OUTSIDE_RELEASE_NOTE,
   RELEASE_SCOPE_TEXT,
+  addedTokens,
+  findingPaths,
   outsideReleaseFinding,
 } from '../src/control/review-code.ts';
 import { RELEASE_FRAME_FIX_TEXT } from '../src/thin/prompt.ts';
@@ -171,7 +173,7 @@ test('alpha.85 R2: foldHeldBack — not-run из-за предпосылки д�
   assert.deepEqual(held.get('reaped'), []);
 });
 
-test('alpha.85 R2: каскад not-run — одна находка у корня с удержанными gates; удержанный, позже упавший, — обычная новая находка', async () => {
+test('alpha.85 R2: каскад not-run — одна находка у корня с удержанными gates; удержанный, позже упавший, — находка, но не «новая» в балансе', async () => {
   const fail = (file: string) =>
     `if (!require('fs').existsSync(${JSON.stringify(file)})) { console.error('missing ${file}'); process.exit(1); } ${junit('<testcase classname="app" name="ok"/>')}`;
   const f = fixture((p) => {
@@ -196,6 +198,7 @@ test('alpha.85 R2: каскад not-run — одна находка у корн�
   assert.deepEqual(gateRules(r1), ['controller-gate:unit'], 'удержанные gates — не находки');
   const root = r1.findings.find((x) => x.rule === 'controller-gate:unit')!;
   assert.match(root.message, /held back 2 gates .*: types, build/);
+  assert.deepEqual(root.heldBack, ['types', 'build'], 'удержанные — в записи находки корня');
   assert.deepEqual(roundBalance(r1), { added: 1, closed: 0 });
 
   // Корень исправлен; удержанный types теперь исполнен и упал — новая находка.
@@ -209,7 +212,8 @@ test('alpha.85 R2: каскад not-run — одна находка у корн�
     /held back 1 gate that depends on it and did not run: build/,
   );
   assert.equal(r2.findings.find((x) => x.id === root.id)!.status, 'closed');
-  assert.deepEqual(roundBalance(r2, r1), { added: 1, closed: 1 });
+  // Ревью B-S5: удержанный закрытым корнем gate — не «новая» находка баланса.
+  assert.deepEqual(roundBalance(r2, r1), { added: 0, closed: 1 });
 });
 
 const at = (
@@ -249,6 +253,52 @@ test('alpha.85 R1: страховка — блокирующая находка 
     outsideReleaseFinding({ severity: 'note', path: 'src/images.js', message: 'x' }, changed),
     false,
     'заметка не трогается',
+  );
+  // Ревью B-S7: отрицание и пометка «было до выпуска» — не ссылка на договор.
+  assert.equal(
+    outside('src/images.js', 'Pre-existing, not a regression of this release: no size limit'),
+    true,
+  );
+  assert.equal(outside('src/images.js', 'В рамках модуля нет проверки размера'), true);
+  assert.equal(outside('src/images.js', 'The brief does not mention this; no size check'), true);
+  assert.equal(
+    outside('src/images.js', 'Regression against criterion 2, uploads now fail'),
+    false,
+    'положительная ссылка на договор держит находку',
+  );
+  // Ревью B-S6: имя из добавленных строк diff выпуска (символ, маршрут, ключ).
+  const added = addedTokens(
+    [
+      '+++ b/src/orders.js',
+      '+export function createOrder(id, opts) { return opts.total; }',
+      "+app.get('/api/v2/photos', list);",
+      '+const limit = process.env.PHOTO_MAX_BYTES;',
+      ' unchanged contextLine',
+    ].join('\n'),
+  );
+  const outsideWith = (message: string) =>
+    outsideReleaseFinding(
+      { severity: 'blocking', path: 'src/cart/checkout.ts:45', message, rule: 'bug' },
+      changed,
+      () => true,
+      { added },
+    );
+  assert.equal(
+    outsideWith('`createOrder()` now requires `opts`; this caller passes one arg'),
+    false,
+  );
+  assert.equal(outsideWith('The new /api/v2/photos route is not served by nginx'), false);
+  assert.equal(outsideWith('PHOTO_MAX_BYTES is not validated here'), false);
+  assert.equal(outsideWith('contextLine is unused'), true, 'строка контекста diff — не добавлена');
+  assert.equal(outsideWith('Checkout total ignores discounts'), true);
+  // Ревью B-N7: `a/`/`b/` снимается только у пути в стиле diff.
+  assert.deepEqual(
+    findingPaths('a/b.js', () => false),
+    ['a/b.js'],
+  );
+  assert.deepEqual(
+    findingPaths('b/src/x.js:3', (p) => p === 'b/src/x.js'),
+    ['src/x.js'],
   );
   assert.equal(
     outsideReleaseFinding(
@@ -356,6 +406,8 @@ test('alpha.85 R5: заметка, выданная снова другими с
     reviewer: verdict(true, {
       findings: [
         at('README.md', 'The README still lacks the photo upload size limit', 'note', 'docs'),
+        // Другая заметка рядом: одно общее слово и другое правило — не та же (B-N6).
+        { ...at('README.md', 'Typo in the photo heading', 'note', 'style'), line: 4 },
         at('src/photos.js', 'Consider streaming large uploads', 'note', 'perf'),
       ],
       // Reviewer закрыл прежнюю заметку и выдал её снова другими словами.
@@ -366,13 +418,18 @@ test('alpha.85 R5: заметка, выданная снова другими с
   assert.equal(r2.approved, true, r2.summary);
   const readme = r2.findings.filter((x) => x.path === 'README.md');
   assert.deepEqual(
-    readme.map((x) => [x.id, x.status, x.openedIn]),
-    [[note.id, 'open', 1]],
+    readme.filter((x) => x.openedIn === 1).map((x) => [x.id, x.status]),
+    [[note.id, 'open']],
     'та же заметка, открыта, не новая',
+  );
+  assert.deepEqual(
+    readme.filter((x) => x.openedIn === 2).map((x) => x.message),
+    ['Typo in the photo heading'],
+    'другая заметка рядом — новая, не поглощена',
   );
   const fresh = r2.findings.find((x) => x.path === 'src/photos.js')!;
   assert.equal(fresh.openedIn, 2);
-  assert.equal(r2.findings.length, 2);
+  assert.equal(r2.findings.length, 3);
 });
 
 test('alpha.85 R3: gates прохода в чистом окружении — явный список или check/test и сценарии менеджера пакетов', () => {
@@ -393,28 +450,59 @@ test('alpha.85 R3: gates прохода в чистом окружении — �
   assert.deepEqual(cleanEnvGatesOf({ release: { cleanEnvGates: [] } }, repo), []);
 });
 
-test('alpha.85 R3: gate зелёный с переменными политики и красный в чистом окружении — блокирующая находка; .env дерева не помогает; исправление закрывает', async () => {
-  const check = `const fs = require('fs');
-const clean = !process.env.APP_MODE;
-if (clean && fs.existsSync('.env')) { console.error('.env present in a clean run'); process.exit(3); }
-const leaked = Object.keys(process.env).filter((k) => /^(HARNESS_|DEVCONTOUR_|FIXTURE_)/.test(k) && !/(REPORT_PATH|PROCESS_MARK|PROCESS_HOST)$/.test(k));
+/**
+ * Проверка проекта (check.js) для прохода в чистом окружении: переменная
+ * политики (APP_MODE) обязательна всегда; в чистом прогоне (нет
+ * DEVCONTOUR_RUN_ID) — ни одной переменной harness, своё имя проекта compose,
+ * файлы node_modules и `env_file` compose целы; `needsDotenv` — проверка
+ * требует `.env`, который пишет только подготовка harness.
+ */
+const cleanCheck = (needsDotenv: boolean) => `const fs = require('fs');
+if (process.env.APP_MODE !== 'dev') { console.error('policy APP_MODE missing'); process.exit(5); }
+const clean = !process.env.DEVCONTOUR_RUN_ID;
+const leaked = Object.keys(process.env).filter((k) => /^(HARNESS_|DEVCONTOUR_)/.test(k) && !/(REPORT_PATH|PROCESS_MARK|PROCESS_HOST)$/.test(k));
 if (clean && leaked.length) { console.error('leaked: ' + leaked.join(',')); process.exit(4); }
-if (clean && !fs.existsSync('DEFAULTS')) { console.error('APP_MODE is not set'); process.exit(1); }
-${junit('<testcase classname="app" name="ok"/>')}`;
+if (clean && !/^hx-/.test(process.env.COMPOSE_PROJECT_NAME || '')) { console.error('compose project: ' + process.env.COMPOSE_PROJECT_NAME); process.exit(7); }
+if (!fs.existsSync('node_modules/pkg/.env') || !fs.existsSync('.env.stack')) { console.error('vendor or compose env file removed'); process.exit(6); }
+${needsDotenv ? "if (!fs.existsSync('.env')) { console.error('.env is missing'); process.exit(1); }" : ''}
+`;
+
+const CLEAN_BASE_FILES = {
+  '.gitignore': 'node_modules/\n.env\n.env.stack\n',
+  'compose.yaml': 'services:\n  app:\n    image: app\n    env_file:\n      - .env.stack\n',
+};
+
+function cleanFixture(baseNeedsDotenv: boolean) {
   const f = fixture((p) => {
     p.repositories[0].environment = { values: { APP_MODE: 'dev' } };
-    p.repositories[0].gates[0].command = [process.execPath, '-e', check];
-    // Подготовка пишет .env (как генератор окружения): чистый проход его убирает.
+    p.repositories[0].gates[0].command = [
+      process.execPath,
+      '-e',
+      `require(require('path').resolve('check.js')); ${junit('<testcase classname="app" name="ok"/>')}`,
+    ];
+    // Подготовка пишет .env (генератор окружения), файл пакета и env_file compose.
     p.repositories[0].prepare = [
       {
         id: 'dotenv',
-        command: [process.execPath, '-e', "require('fs').writeFileSync('.env','APP_MODE=dev\\n')"],
+        command: [
+          process.execPath,
+          '-e',
+          "const fs = require('fs'); fs.writeFileSync('.env','X=1\\n'); fs.mkdirSync('node_modules/pkg', { recursive: true }); fs.writeFileSync('node_modules/pkg/.env','Y=1\\n'); fs.writeFileSync('.env.stack','Z=1\\n');",
+        ],
       },
     ];
-    p.release.cleanEnvGates = ['unit'];
+    p.release.cleanEnvGates = ['unit', 'nope'];
   });
+  // База выпуска: проверка уже есть; голова — выпуск делает её зависимой от .env.
+  const base = f.move({ ...CLEAN_BASE_FILES, 'check.js': cleanCheck(baseNeedsDotenv) }, 'check');
+  const head = f.move({ 'check.js': cleanCheck(true), 'src/photos.js': 'exports.x = 1;\n' }, 'rel');
   ready(f.engine, graphOf({ a: [] }));
-  accept(f.engine, f.base, f.head);
+  accept(f.engine, base, head);
+  return f;
+}
+
+test('alpha.85 R3 (ревью B-B1): gate зелёный в полном прогоне и красный без окружения harness, а на merge-base в том же чистом окружении зелёный — блокирующая находка; переменные политики остаются; повтор на том же head с годным прогоном снова проверяет; gate вне набора — находка закрыта', async () => {
+  const f = cleanFixture(false);
   f.scenario({ reviewer: verdict(true) });
   const r1 = await f.review();
   assert.equal(r1.approved, false, r1.summary);
@@ -423,27 +511,59 @@ ${junit('<testcase classname="app" name="ok"/>')}`;
   assert.equal(clean.severity, 'blocking');
   assert.equal(clean.path, 'clean-env:unit');
   assert.match(clean.message, /passes in the full gates run but fails in a clean environment/);
-  assert.match(clean.message, /APP_MODE is not set/);
+  assert.match(clean.message, /\(exit 1\)/);
+  assert.match(clean.message, /passes in the same clean environment at the merge base/);
+  assert.match(clean.message, /make the check self-sufficient without adding default hosts/);
+  assert.doesNotMatch(clean.message, /safe defaults/);
   assert.equal(gateRules(r1).length, 0, 'полный прогон зелёный');
   assert.equal(r1.gatesRun?.passed, true);
-  assert.deepEqual(
-    r1.gatesRun?.cleanEnv && {
-      gates: r1.gatesRun.cleanEnv.gates,
-      passed: r1.gatesRun.cleanEnv.passed,
-    },
-    {
-      gates: ['unit'],
-      passed: false,
-    },
-  );
+  assert.deepEqual(r1.cleanEnv && { gates: r1.cleanEnv.gates, passed: r1.cleanEnv.passed }, {
+    gates: ['unit'],
+    passed: false,
+  });
+  assert.deepEqual(r1.cleanEnv?.unknown, ['nope'], 'неизвестный ID — в записи');
 
-  f.move({ DEFAULTS: '1\n' }, 'defaults');
+  // Тот же head: полный прогон годен и не повторяется, проход — снова (B-S1).
   f.scenario({ reviewer: verdict(true) });
   const r2 = await f.review();
-  assert.equal(r2.approved, true, r2.summary);
-  const closed = r2.findings.find((x) => x.id === clean.id)!;
+  assert.equal(r2.gatesRun, undefined, 'полный прогон взят прежний');
+  assert.equal(r2.findings.find((x) => x.id === clean.id)!.status, 'open');
+  assert.equal(r2.approved, false);
+
+  // Исправление: проверка снова самодостаточна — закрыта.
+  f.move({ 'check.js': cleanCheck(false) }, 'fix');
+  f.scenario({ reviewer: verdict(true) });
+  const r3 = await f.review();
+  assert.equal(r3.approved, true, r3.summary);
+  const closed = r3.findings.find((x) => x.id === clean.id)!;
   assert.equal(closed.status, 'closed');
   assert.match(closed.basis ?? '', /^controller: gate passed in a clean environment/);
+
+  // Gate вне набора прохода (политика его убрала) — открытая находка закрыта.
+  const g = cleanFixture(false);
+  g.scenario({ reviewer: verdict(true) });
+  const g1 = await g.review();
+  const open = g1.findings.find((x) => x.rule === 'controller-clean-env:unit')!;
+  assert.equal(open.status, 'open');
+  g.policy.release!.cleanEnvGates = [];
+  g.scenario({ reviewer: verdict(true) });
+  const g2 = await g.review();
+  const gone = g2.findings.find((x) => x.id === open.id)!;
+  assert.equal(gone.status, 'closed');
+  assert.match(gone.basis ?? '', /no longer checked in the clean-environment pass/);
+  assert.equal(g2.approved, true, g2.summary);
+});
+
+test('alpha.85 R3 (ревью B-B1): красный в чистом окружении и на merge-base — заметка «existing, outside the release», раунд одобрен', async () => {
+  const f = cleanFixture(true);
+  f.scenario({ reviewer: verdict(true) });
+  const r1 = await f.review();
+  const note = r1.findings.find((x) => x.rule === 'controller-clean-env:unit')!;
+  assert.ok(note, JSON.stringify(r1.findings));
+  assert.equal(note.severity, 'note');
+  assert.ok(note.message.startsWith(OUTSIDE_RELEASE_NOTE + ':'), note.message);
+  assert.deepEqual(r1.cleanEnv?.preexisting, ['unit']);
+  assert.equal(r1.approved, true, r1.summary);
 });
 
 test('alpha.85 I3: запасные gates чистого прохода — сценарии check/test корневого package.json, менеджер по packageManager или lockfile', () => {
@@ -456,17 +576,41 @@ test('alpha.85 I3: запасные gates чистого прохода — сц
   const pkg = (x: unknown) => JSON.stringify(x);
   const scripts = { scripts: { check: 'tsc', test: 'vitest run', build: 'vite build' } };
   assert.deepEqual(cleanEnvFallbackGates({}, repo, pkg(scripts), ['pnpm-lock.yaml']), [
-    { id: 'clean-env:check', kind: 'check', command: ['pnpm', 'run', 'check'], timeoutMs: 600_000 },
-    { id: 'clean-env:test', kind: 'check', command: ['pnpm', 'run', 'test'], timeoutMs: 600_000 },
+    {
+      id: 'root-check',
+      kind: 'check',
+      command: ['pnpm', 'run', 'check'],
+      timeoutMs: 600_000,
+      dependsOn: [],
+    },
+    {
+      id: 'root-test',
+      kind: 'check',
+      command: ['pnpm', 'run', 'test'],
+      timeoutMs: 600_000,
+      dependsOn: [],
+    },
   ]);
   assert.equal(packageManagerOf({ packageManager: 'yarn@4.1.0' }, ['pnpm-lock.yaml']), 'yarn');
-  assert.equal(packageManagerOf({ packageManager: 'bun@1' }, ['yarn.lock']), 'yarn');
+  assert.equal(packageManagerOf({ packageManager: 'bun@1' }, ['yarn.lock']), 'bun');
+  assert.equal(packageManagerOf({}, ['bun.lockb']), 'bun');
+  assert.equal(packageManagerOf({}, ['bun.lock']), 'bun');
+  // gate репозитория с ID запасного — запасного нет (ID не сталкиваются).
+  assert.deepEqual(
+    cleanEnvFallbackGates(
+      {},
+      { gates: [...repo.gates, { id: 'root-test', command: ['make'], timeoutMs: 1 }] } as any,
+      pkg(scripts),
+      [],
+    ).map((g) => g.id),
+    ['root-check'],
+  );
   assert.equal(packageManagerOf({}, ['package-lock.json']), 'npm');
   assert.equal(packageManagerOf({}, []), 'npm');
   // Только test — один gate; нет сценариев, нет файла, не JSON — ничего.
   assert.deepEqual(
     cleanEnvFallbackGates({}, repo, pkg({ scripts: { test: 'x' } }), []).map((g) => g.id),
-    ['clean-env:test'],
+    ['root-test'],
   );
   assert.deepEqual(cleanEnvFallbackGates({}, repo, pkg({ scripts: { build: 'x' } }), []), []);
   assert.deepEqual(cleanEnvFallbackGates({}, repo, undefined, []), []);
@@ -485,7 +629,10 @@ test('alpha.85 I3: запасные gates чистого прохода — сц
 });
 
 test('alpha.85 I3: gates — только сценарии пакетов: чистый проход исполняет корневые check/test, красный check — блокирующая находка без пары в полном прогоне; исправление закрывает; cleanEnvGates: [] — прохода нет', async () => {
-  const check = `if (!process.env.APP_MODE && !require('fs').existsSync('DEFAULTS')) { console.error('APP_MODE is not set'); process.exit(1); }`;
+  // Без переменной, которую даёт только harness (DEVCONTOUR_*), сценарий
+  // падает: в чистом окружении её нет; переменная политики (APP_MODE) — есть.
+  const check = `if (process.env.APP_MODE !== 'dev') { console.error('policy APP_MODE missing'); process.exit(5); }
+if (!process.env.DEVCONTOUR_RUN_ID && !require('fs').existsSync('DEFAULTS')) { console.error('run id is not set'); process.exit(1); }`;
   const f = fixture((p) => {
     p.repositories[0].environment = { values: { APP_MODE: 'dev' } };
   });
@@ -504,16 +651,17 @@ test('alpha.85 I3: gates — только сценарии пакетов: чи�
   accept(f.engine, f.base, head);
   f.scenario({ reviewer: verdict(true) });
   const r1 = await f.review();
-  assert.deepEqual(r1.gatesRun?.cleanEnv?.gates, ['clean-env:check', 'clean-env:test']);
-  assert.equal(r1.gatesRun?.cleanEnv?.passed, false, JSON.stringify(r1.gatesRun));
+  assert.deepEqual(r1.cleanEnv?.gates, ['root-check', 'root-test']);
+  assert.equal(r1.cleanEnv?.passed, false, JSON.stringify(r1.cleanEnv));
   assert.equal(r1.gatesRun?.passed, true, 'полный прогон зелёный');
-  const clean = r1.findings.find((x) => x.rule === 'controller-clean-env:clean-env:check')!;
+  const clean = r1.findings.find((x) => x.rule === 'controller-clean-env:root-check')!;
   assert.ok(clean, JSON.stringify(r1.findings));
-  assert.equal(clean.severity, 'blocking');
+  assert.equal(clean.severity, 'blocking', 'сценария на merge-base нет — выпуск его добавил');
   assert.match(clean.message, /root package\.json script "check"/);
   assert.match(clean.message, /\(exit 1\)/);
   assert.match(clean.message, /Command: npm run check\./);
-  assert.ok(!r1.findings.some((x) => x.rule === 'controller-clean-env:clean-env:test'));
+  assert.match(clean.message, /does not exist at the merge base/);
+  assert.ok(!r1.findings.some((x) => x.rule === 'controller-clean-env:root-test'));
   assert.equal(r1.approved, false);
 
   f.move({ DEFAULTS: '1\n' }, 'defaults');
@@ -530,6 +678,6 @@ test('alpha.85 I3: gates — только сценарии пакетов: чи�
   accept(g.engine, g.base, gHead);
   g.scenario({ reviewer: verdict(true) });
   const off = await g.review();
-  assert.equal(off.gatesRun?.cleanEnv, undefined, 'пустой список выключает проход');
+  assert.equal(off.cleanEnv, undefined, 'пустой список выключает проход');
   assert.equal(off.approved, true, off.summary);
 });

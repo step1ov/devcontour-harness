@@ -34,11 +34,12 @@ import { releaseBaseSha } from '../engine/runner.ts';
 import { recordDocsWorks } from './lead.ts';
 import { pairReleaseReviewCap } from './pair.ts';
 import { failureSummaryLine } from '../verification/failure-summary.ts';
+import { git } from '../environment/process.ts';
 import { checkGates, commitOf } from './gates-check.ts';
 import {
-  cleanEnvFallbackGate,
   cleanEnvFallbackGates,
   cleanEnvGatesOf,
+  unknownCleanEnvGates,
   foldHeldBack,
   fullGatesProblem,
   recordGatesRun,
@@ -50,7 +51,9 @@ import {
   reviewBranch,
   reviewRepository,
   type CodeReviewContext,
+  type CleanEnvOutcome,
   type CodeReviewInput,
+  OUTSIDE_RELEASE_NOTE,
   type ReleaseGatesOutcome,
 } from './review-code.ts';
 
@@ -363,6 +366,21 @@ export async function reviewRelease(
   const gates = problem() ? releaseGates(ctx, repo, sha, input.signal, stop) : undefined;
   // Обещание ждёт обзор; отказ до ожидания — не «необработанный».
   gates?.catch(() => undefined);
+  // Проход в чистом окружении (alpha.85, R3): после полного прогона (или
+  // сразу, если годный прогон уже есть), параллельно с проходами reviewer.
+  const cleanStop = new AbortController();
+  const mergeBase = await git(path, 'merge-base', base, sha).catch(() => undefined);
+  const clean = cleanPass(ctx, repo, {
+    sha,
+    ...(mergeBase ? { mergeBase } : {}),
+    full: gates,
+    signal: AbortSignal.any([
+      withTimeout(input.signal, fullGatesBudgetMs(ctx.policy, repo) * 2),
+      stop.signal,
+      cleanStop.signal,
+    ]),
+  });
+  clean.catch(() => undefined);
   try {
     return await reviewBranch(
       ctx,
@@ -388,6 +406,7 @@ export async function reviewRelease(
           };
         },
         ...(gates ? { gates } : {}),
+        clean,
         ...(input.subject ? { subject: input.subject } : {}),
         // Поток pair (alpha.84, решение владельца): ревью сдачи не было, меток
         // у поручений драйвера нет — второй проход ревью выпуска строгий
@@ -422,6 +441,10 @@ export async function reviewRelease(
       () => undefined,
       (e: unknown) => (e instanceof Error ? e : new Error(String(e))),
     );
+    // Проход в чистом окружении не нужен раунду, которого не будет: он
+    // прерывается, и его дерево и стек убираются до выхода (N1).
+    cleanStop.abort();
+    await clean.catch(() => undefined);
     if (failed && stop.signal.aborted) throw failed;
     throw error;
   }
@@ -445,45 +468,6 @@ async function releaseGates(
     stop.abort(error);
     return error;
   };
-  // Проход в чистом окружении (alpha.85, R3): собственные проверки проекта
-  // ещё раз — без переменных harness и без `.env`, одновременно с полным
-  // прогоном. Его отказ (не провал gate) раунд не останавливает.
-  // Нет ни `release.cleanEnvGates`, ни gate по умолчанию (gates — сценарии
-  // пакетов) — запасные: сценарии `check`/`test` корневого package.json на
-  // голове выпуска (I3), синтетическими gates `clean-env:<сценарий>`.
-  const fallback = await cleanEnvFallbackAt(ctx, repo, sha);
-  const cleanRepo = fallback.length ? { ...repo, gates: [...repo.gates, ...fallback] } : repo;
-  const cleanPolicy = fallback.length
-    ? {
-        ...ctx.policy,
-        repositories: ctx.policy.repositories.map((r) => (r.id === repo.id ? cleanRepo : r)),
-      }
-    : ctx.policy;
-  const cleanIds = fallback.length ? fallback.map((g) => g.id) : cleanEnvGatesOf(ctx.policy, repo);
-  const cleanStarted = Date.now();
-  const clean = cleanIds.length
-    ? checkGates({
-        policy: cleanPolicy,
-        baseDir: '',
-        repoPath: (r) => ctx.repoPath(r.path),
-        stateDir: ctx.stateDir,
-        repositoryId: repo.id,
-        rev: sha,
-        gates: cleanIds,
-        skipCovered: false,
-        cleanEnvironment: true,
-        signal: AbortSignal.any([
-          withTimeout(signal, fullGatesBudgetMs(ctx.policy, repo)),
-          stop.signal,
-        ]),
-      }).then(
-        (r) => ({ run: r, durationMs: Date.now() - cleanStarted }),
-        (e: unknown) => ({
-          error: e instanceof Error ? e.message : String(e),
-          durationMs: Date.now() - cleanStarted,
-        }),
-      )
-    : undefined;
   let run: Awaited<ReturnType<typeof checkGates>>;
   try {
     run = await checkGates({
@@ -497,16 +481,13 @@ async function releaseGates(
     });
   } catch (error) {
     stop.abort(error);
-    await clean;
     throw error;
   }
   // Прерванный прогон не записывается и не провал кода (ревью final M3).
   if (run.interrupted) {
-    const error = refuse(
+    throw refuse(
       `review-release: полный прогон gates ${repo.id} на ${sha.slice(0, 12)} прерван (${run.interrupted}) — это не провал кода: повторите review-release (или harness gates --sha ${sha})`,
     );
-    await clean;
-    throw error;
   }
   recordGatesRun(ctx.engine, ctx.policy, run);
   const failed = run.gates.filter(
@@ -541,78 +522,189 @@ async function releaseGates(
       `review-release: ${problem}. Приёмка выпуска опирается на полный прогон всех gates на цели (без неприменимости и переноса); после исправления повторите review-release`,
     );
   const evidence = await gatesEvidenceFor(ctx.stateDir, repo.id, sha);
-  const cleanOutcome = clean ? cleanEnvOutcome(cleanRepo, run, cleanIds, await clean) : undefined;
   return {
     ...(evidence ? { evidence } : {}),
-    ...(cleanOutcome ?? {}),
     findings: rootGates.map((g) => ({
       gate: g.gate,
       message: gateFindingText(repo, run, g, held.get(g.gate) ?? []),
+      ...(held.get(g.gate)?.length ? { heldBack: held.get(g.gate)! } : {}),
     })),
     heldBack: [...held.values()].flat(),
+    green: run.gates
+      .filter((g) => g.status === 'passed' || g.status === 'skipped-covered')
+      .map((g) => g.gate),
     run: { id: run.id, passed: run.passed, durationMs: run.durationMs },
     startedAt,
   };
 }
 
+type GatesRun = Awaited<ReturnType<typeof checkGates>>;
+type CleanRun = { run: GatesRun; durationMs: number } | { error: string; durationMs: number };
+
 /**
- * Итог прохода в чистом окружении (alpha.85, R3): находка — у gate, который
- * в полном прогоне прошёл, а в чистом окружении — нет (корень каскада
- * `not-run`); провал gate, красного и в полном прогоне, — его находка.
- * Отказ прохода (не провал gate) — без находок, с причиной в записи.
+ * Проход в чистом окружении ревью выпуска (alpha.85, R3, ревью B): gates
+ * чистого набора (`release.cleanEnvGates`, умолчание или запасные сценарии
+ * корневого package.json) ещё раз — без переменных harness, DevContour,
+ * попытки и портов и без файлов `.env`, но с окружением, объявленным
+ * политикой. Идёт после полного прогона (`full`; нет — годный прогон уже
+ * есть, тогда сразу), под своим именем проекта compose, параллельно с
+ * проходами reviewer. Красный в чистом окружении gate (зелёный в полном
+ * прогоне или запасной) — блокирующая находка, только если тот же gate
+ * проходит в чистом окружении на merge-base выпуска (или его там нет);
+ * красный и там — заметка «existing, outside the release»; провал по
+ * окружению или инструменту — заметка окружения. Отказ прохода — без
+ * находок, с причиной в записи.
  */
-function cleanEnvOutcome(
+async function cleanPass(
+  ctx: CodeReviewContext,
   repo: ExecutionPolicy['repositories'][number],
-  run: Awaited<ReturnType<typeof checkGates>>,
-  ids: readonly string[],
-  result:
-    | { run: Awaited<ReturnType<typeof checkGates>>; durationMs: number }
-    | { error: string; durationMs: number },
-): Pick<ReleaseGatesOutcome, 'cleanFindings' | 'cleanEnv'> {
-  if ('error' in result || result.run.interrupted)
+  o: {
+    sha: string;
+    mergeBase?: string;
+    full: Promise<ReleaseGatesOutcome> | undefined;
+    signal: AbortSignal;
+  },
+): Promise<CleanEnvOutcome> {
+  const unknown = unknownCleanEnvGates(ctx.policy, repo);
+  if (unknown.length)
+    process.stderr.write(
+      `harness: release.cleanEnvGates называет gates, которых нет в репозитории ${repo.id}: ${unknown.join(', ')} — проход в чистом окружении их не исполняет\n`,
+    );
+  // Полный прогон отказал — раунда не будет, проход не нужен.
+  const full = o.full ? await o.full.catch(() => undefined) : undefined;
+  if (o.full && !full) return { set: [], findings: [], unknown };
+  const fallback = await cleanEnvFallbackAt(ctx, repo, o.sha);
+  const ids = fallback.length ? fallback.map((g) => g.id) : cleanEnvGatesOf(ctx.policy, repo);
+  if (!ids.length) return { set: [], findings: [], unknown };
+  const started = Date.now();
+  const head = await cleanRun(ctx, repo, fallback, o.sha, ids, o.signal);
+  if ('error' in head || head.run.interrupted)
     return {
-      cleanFindings: [],
+      set: ids,
+      findings: [],
+      unknown,
       cleanEnv: {
-        gates: [...ids],
+        gates: ids,
         passed: false,
-        durationMs: result.durationMs,
-        error: ('error' in result ? result.error : `прерван: ${result.run.interrupted}`).slice(
-          0,
-          2000,
-        ),
+        durationMs: Date.now() - started,
+        error: ('error' in head ? head.error : `прерван: ${head.run.interrupted}`).slice(0, 2000),
         passedGates: [],
       },
     };
-  const clean = result.run;
-  const green = new Set(
-    run.gates
-      .filter((g) => g.status === 'passed' || g.status === 'skipped-covered')
-      .map((g) => g.gate),
+  // Полный прогон этого раунда — его зелёные; годный прежний — все gates.
+  const green = new Set(full ? full.green : repo.gates.map((g) => g.id));
+  const fallbackIds = new Set(fallback.map((g) => g.id));
+  const cleanRepo = { ...repo, gates: [...repo.gates, ...fallback] };
+  const failed = head.run.gates.filter((g) => g.status !== 'passed');
+  const { roots, held } = foldHeldBack(cleanRepo, failed);
+  // Красный в полном прогоне gate — уже находка полного прогона.
+  const candidates = failed.filter(
+    (g) => roots.includes(g.gate) && (green.has(g.gate) || fallbackIds.has(g.gate)),
   );
-  const failed = clean.gates.filter((g) => g.status !== 'passed');
-  const { roots, held } = foldHeldBack(repo, failed);
-  // Синтетический gate (сценарий корневого package.json, I3) — без пары в
-  // полном прогоне: красный в чистом окружении — находка, если провал не
-  // окружения или инструмента (тот — только в записи прохода).
-  const cleanFindings = failed
-    .filter(
-      (g) =>
-        roots.includes(g.gate) &&
-        (green.has(g.gate) || (cleanEnvFallbackGate(g.gate) && !g.environment)),
-    )
-    .map((g) => ({
+  const environment = candidates.filter((g) => g.environment);
+  const code = candidates.filter((g) => !g.environment);
+  // Сравнение с merge-base: красный и там — не дефект выпуска.
+  let baseRun: { passed: Set<string>; absent: Set<string>; sha: string } | undefined;
+  if (code.length && o.mergeBase && o.mergeBase !== o.sha) {
+    const baseFallback = fallbackIds.size ? await cleanEnvFallbackAt(ctx, repo, o.mergeBase) : [];
+    const present = code
+      .map((g) => g.gate)
+      .filter((id) => !fallbackIds.has(id) || baseFallback.some((b) => b.id === id));
+    const r = present.length
+      ? await cleanRun(ctx, repo, baseFallback, o.mergeBase, present, o.signal)
+      : undefined;
+    if (!r || (!('error' in r) && !r.run.interrupted))
+      baseRun = {
+        sha: o.mergeBase,
+        passed: new Set(
+          r && !('error' in r)
+            ? r.run.gates.filter((g) => g.status === 'passed').map((g) => g.gate)
+            : [],
+        ),
+        absent: new Set(code.map((g) => g.gate).filter((id) => !present.includes(id))),
+      };
+  }
+  // Без сравнения (нет merge-base, его прогон отказал) — блокирующая, как прежде.
+  const releaseCaused = (gate: string) =>
+    !baseRun || baseRun.passed.has(gate) || baseRun.absent.has(gate);
+  const findings: CleanEnvOutcome['findings'] = [
+    ...code.map((g) => {
+      const blocking = releaseCaused(g.gate);
+      return {
+        gate: g.gate,
+        severity: blocking ? ('blocking' as const) : ('note' as const),
+        message: cleanEnvFindingText(cleanRepo, head.run, g, held.get(g.gate) ?? [], {
+          fallback: fallbackIds.has(g.gate),
+          ...(blocking
+            ? baseRun
+              ? { base: baseRun.sha, baseState: baseRun.absent.has(g.gate) ? 'absent' : 'passes' }
+              : {}
+            : { base: baseRun!.sha, baseState: 'fails' }),
+        }),
+        ...(held.get(g.gate)?.length ? { heldBack: held.get(g.gate)! } : {}),
+      };
+    }),
+    ...environment.map((g) => ({
       gate: g.gate,
-      message: cleanEnvFindingText(repo, clean, g, held.get(g.gate) ?? []),
-    }));
+      severity: 'note' as const,
+      message: cleanEnvFindingText(cleanRepo, head.run, g, held.get(g.gate) ?? [], {
+        fallback: fallbackIds.has(g.gate),
+      }),
+    })),
+  ];
   return {
-    cleanFindings,
+    set: ids,
+    findings,
+    unknown,
     cleanEnv: {
-      gates: [...ids],
-      passed: clean.passed,
-      durationMs: result.durationMs,
-      passedGates: clean.gates.filter((g) => g.status === 'passed').map((g) => g.gate),
+      gates: ids,
+      passed: head.run.passed,
+      durationMs: Date.now() - started,
+      passedGates: head.run.gates.filter((g) => g.status === 'passed').map((g) => g.gate),
+      ...(code.some((g) => !releaseCaused(g.gate))
+        ? { preexisting: code.filter((g) => !releaseCaused(g.gate)).map((g) => g.gate) }
+        : {}),
+      ...(environment.length ? { environment: environment.map((g) => g.gate) } : {}),
     },
   };
+}
+
+/** Один прогон чистого набора на `rev` (`fallback` — запасные gates на этом `rev`). */
+async function cleanRun(
+  ctx: CodeReviewContext,
+  repo: ExecutionPolicy['repositories'][number],
+  fallback: ExecutionPolicy['repositories'][number]['gates'],
+  rev: string,
+  ids: readonly string[],
+  signal: AbortSignal,
+): Promise<CleanRun> {
+  const started = Date.now();
+  const policy = fallback.length
+    ? {
+        ...ctx.policy,
+        repositories: ctx.policy.repositories.map((r) =>
+          r.id === repo.id ? { ...repo, gates: [...repo.gates, ...fallback] } : r,
+        ),
+      }
+    : ctx.policy;
+  return checkGates({
+    policy,
+    baseDir: '',
+    repoPath: (r) => ctx.repoPath(r.path),
+    stateDir: ctx.stateDir,
+    repositoryId: repo.id,
+    rev,
+    gates: [...ids],
+    skipCovered: false,
+    cleanEnvironment: true,
+    signal,
+  }).then(
+    (run) => ({ run, durationMs: Date.now() - started }),
+    (e: unknown) => ({
+      error: e instanceof Error ? e.message : String(e),
+      durationMs: Date.now() - started,
+    }),
+  );
 }
 
 /**
@@ -642,9 +734,10 @@ async function cleanEnvFallbackAt(
 /** Текст находки прохода в чистом окружении (alpha.85). */
 function cleanEnvFindingText(
   repo: ExecutionPolicy['repositories'][number],
-  run: Awaited<ReturnType<typeof checkGates>>,
-  g: Awaited<ReturnType<typeof checkGates>>['gates'][number],
+  run: GatesRun,
+  g: GatesRun['gates'][number],
   held: readonly string[],
+  o: { fallback: boolean; base?: string; baseState?: 'passes' | 'fails' | 'absent' },
 ): string {
   const command = repo.gates.find((x) => x.id === g.gate)?.command;
   const detail = (
@@ -653,16 +746,27 @@ function cleanEnvFindingText(
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 2000);
-  const where = cleanEnvFallbackGate(g.gate)
-    ? `The project's root package.json script "${g.gate.slice(g.gate.indexOf(':') + 1)}" (no gate of the policy runs it as is)`
+  const where = o.fallback
+    ? `The project's root package.json script "${command?.at(-1) ?? g.gate}" (gate ${g.gate}; no gate of the policy runs it as is)`
     : `Gate ${g.gate} passes in the full gates run but`;
+  const base = o.base?.slice(0, 12);
   return [
-    `${where} ${g.status === 'failed' ? 'fails' : `does not pass (${g.status})`} in a clean environment (no harness or policy variables, no .env files; only PATH, HOME, locale and the pinned toolchain; run ${run.id}) on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
+    o.baseState === 'fails'
+      ? `${OUTSIDE_RELEASE_NOTE}: the documented check fails without the environment the harness injects both on the release head and at the merge base ${base}, so the release did not cause it.`
+      : '',
+    `${where} ${g.status === 'failed' ? 'fails' : `does not pass (${g.status})`} in a clean environment (the environment the policy declares, without harness, DevContour, attempt or port variables and without .env files; PATH, HOME, TMPDIR, USER, locale, CI=1 and the pinned toolchain; run ${run.id}) on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
     command ? `Command: ${command.join(' ')}.` : '',
     held.length ? `It held back: ${held.join(', ')}.` : '',
+    o.baseState === 'passes'
+      ? `The same check passes in the same clean environment at the merge base ${base}: the release made it depend on what the harness injects.`
+      : o.baseState === 'absent'
+        ? `The check does not exist at the merge base ${base}: the release added it.`
+        : '',
     g.environment
-      ? `${GATE_ENVIRONMENT_TEXT} (${g.environment}), not a code defect: fix the environment or the gate definition, then rerun the release review.`
-      : "The project's own check must pass on a plain checkout: give settings safe defaults or document how to set them, and do not depend on harness variables or .env files the harness writes.",
+      ? `${GATE_ENVIRONMENT_TEXT} (${g.environment}), not a code defect: recorded as a note; fix the environment or the gate definition.`
+      : o.baseState === 'fails'
+        ? ''
+        : 'The documented check fails without the environment the harness injects: make the check self-sufficient without adding default hosts, ports or services, or document the setup it needs in the check command itself.',
     '(Recorded by the controller from the clean-environment run, no model call.)',
   ]
     .filter(Boolean)

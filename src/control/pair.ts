@@ -33,7 +33,7 @@ import {
   RELEASE_FRAME_FIX_TEXT,
 } from '../thin/prompt.ts';
 import { pairContinuedRecords } from './lead.ts';
-import { environmentGateFinding } from './review-code.ts';
+import { GATE_RULE_PREFIX, environmentGateFinding } from './review-code.ts';
 
 /** Источник поручений потока pair (`source.connector` графов драйвера). */
 export const PAIR_CONNECTOR = 'pair';
@@ -230,7 +230,8 @@ export const openBlocking = (record: CodeReviewRecord) =>
 /**
  * Баланс раунда (A6): новые блокирующие находки — открытые в этом раунде, но
  * не открытые в прежнем (поднятые этим раундом и переоткрытые: у
- * переоткрытой прежний `openedIn`), и закрытые им — блокирующие, открытые в
+ * переоткрытой прежний `openedIn`), кроме находок gates, которые держал
+ * закрытый этим раундом корень каскада (`heldBack`), и закрытые им — блокирующие, открытые в
  * прежнем раунде и закрытые или снятые (`withdrawn`) этим. Без прежнего
  * раунда — по `openedIn` и `changedIn` записи.
  */
@@ -240,9 +241,22 @@ export function roundBalance(
 ): { added: number; closed: number } {
   const blocking = record.findings.filter((f) => f.severity === 'blocking');
   const before = previous && new Set(openBlocking(previous).map((f) => f.id));
+  // Каскад (alpha.85, ревью B-S5): корень, закрытый этим раундом, держал
+  // gates прежнего раунда; их находки теперь — не новые дефекты, а то, что
+  // прогон прежде не проверял.
+  const released = new Set(
+    record.findings
+      .filter((f) => f.status !== 'open' && f.changedIn === record.round && f.heldBack?.length)
+      .flatMap((f) => f.heldBack ?? []),
+  );
+  const surfaced = (f: { rule?: string | undefined }) =>
+    !!f.rule?.startsWith(GATE_RULE_PREFIX) && released.has(f.rule.slice(GATE_RULE_PREFIX.length));
   return {
     added: blocking.filter(
-      (f) => f.status === 'open' && (before ? !before.has(f.id) : f.openedIn === record.round),
+      (f) =>
+        f.status === 'open' &&
+        (before ? !before.has(f.id) : f.openedIn === record.round) &&
+        !surfaced(f),
     ).length,
     closed: blocking.filter(
       (f) =>
