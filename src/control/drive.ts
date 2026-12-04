@@ -101,6 +101,7 @@ import {
 import { releaseReviewRequired, releaseReviewState } from './release-review-state.ts';
 import { pairReleaseGraph, pairRoundDecision, pairSetupProblem } from './pair.ts';
 import { stateStackScope, teardownStateStacks } from './stack-teardown.ts';
+import type { DockerRun } from '../environment/compose-env.ts';
 import { pendingKind, releaseReady, waitForEvents, waitStatusLine, type WaitData } from './wait.ts';
 
 /** Исходы драйвера и их коды выхода (коды `wait` 10–16 не пересекаются, кроме aborted). */
@@ -296,6 +297,11 @@ export interface DriveInput {
    * если уборка не выключена (`HARNESS_TEMP_SWEEP=off`).
    */
   tempBase?: string;
+  /**
+   * Запуск docker для уборки стеков на выходе (тесты); с ним уборка идёт и
+   * при `HARNESS_STACK_TEARDOWN=off`.
+   */
+  docker?: DockerRun;
 }
 
 /** Старт и исправления потока pair в драйвере (alpha.84). */
@@ -1974,6 +1980,7 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
         await teardownStateStacks(scope, {
           busy: !!activeReleaseReview(input.stateDir),
           log,
+          ...(input.docker ? { docker: input.docker } : {}),
         }).catch(() => undefined);
     }
     if (!input.logDir) rmSync(promptDir, { recursive: true, force: true });

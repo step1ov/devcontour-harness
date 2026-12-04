@@ -898,3 +898,131 @@ test('alpha.85 I2: рамки в первом запросе и каждом с�
   assert.ok(!bare.includes('found in the brief'));
   assert.ok(!bare.includes('More from'));
 });
+
+test('alpha.85 I4: каскад not-run — раунд считает одну находку корня (удержанный gate не находка); исправление корня — следующий раунд одобряет', async () => {
+  const f = fixture((p) => {
+    p.repositories[0].gates.unshift({
+      id: 'build',
+      kind: 'check',
+      command: [
+        process.execPath,
+        '-e',
+        "process.exit(require('fs').existsSync('BUILD_OK') ? 0 : 1)",
+      ],
+    });
+    p.repositories[0].gates[1].dependsOn = ['build'];
+  });
+  f.rounds.reviewer = () => ({ reviewer: verdict(true) });
+  f.steps([
+    { files: { 'src/photos.js': 'export const photos = [];\n' } },
+    { files: { BUILD_OK: '1\n' } },
+  ]);
+  const data = await f.drive();
+  assert.equal(data.outcome, 'release-done', data.message);
+  const loop = loopOf(f);
+  assert.deepEqual(
+    loop.rounds.map((r) => [r.round, r.decision, r.blocking, r.added, r.closed]),
+    [
+      [1, 'fix', 1, 1, 0],
+      [2, 'done', 0, 0, 1],
+    ],
+    'удержанный unit не считается своей находкой',
+  );
+  const first = f.engine.read((v) =>
+    v
+      .locals('code-reviews', WORKSPACE_OWNER)
+      .map((r) => r.value)
+      .find((r) => r.id === loop.rounds[0]!.recordId),
+  )!;
+  assert.deepEqual(
+    first.findings.filter((x) => x.severity === 'blocking').map((x) => x.rule),
+    ['controller-gate:build'],
+  );
+  const fix = f.call(1).prompt;
+  assert.match(fix, /found 1 blocking defect in your branch/);
+  assert.match(fix, /controller-gate:build/);
+  assert.ok(!/controller-gate:unit/.test(fix), 'удержанного gate в сообщении нет');
+});
+
+test('alpha.85 I4: раунд одобрен после понижения (страховка R1): блокирующая находка о нетронутом файле — заметка, выпуск готов без исправлений', async () => {
+  const f = fixture();
+  f.scenario({
+    reviewer: verdict(false, {
+      findings: [{ ...finding('The intro text has a typo'), path: 'README.md' }],
+    }),
+  });
+  const data = await f.drive();
+  assert.equal(data.outcome, 'release-done', data.message);
+  assert.equal(f.agentCalls(), 1, 'исправлений не было');
+  const loop = loopOf(f);
+  assert.deepEqual(
+    loop.rounds.map((r) => [r.decision, r.blocking, r.notes]),
+    [['done', 0, 1]],
+  );
+  const record = f.engine.read((v) =>
+    v
+      .locals('code-reviews', WORKSPACE_OWNER)
+      .map((r) => r.value)
+      .find((r) => r.id === loop.rounds[0]!.recordId),
+  )!;
+  assert.equal(record.approved, true, record.summary);
+  assert.match(record.findings[0]!.message, /^existing, outside the release: /);
+  assert.equal(record.findings[0]!.severity, 'note');
+});
+
+test('alpha.85 I5: полный цикл с агентом по протоколу codex — exec, затем exec resume <thread> с находками, раунд 2 одобряет', async () => {
+  const f = fixture((p) => {
+    p.roles.developer.writer = { runtime: 'codex' };
+    p.review.code.reviewer = { runtime: 'claude' };
+  });
+  f.rounds.reviewer = (round, open) =>
+    round === 1
+      ? {
+          reviewer: [verdict(false, { findings: [finding('Фото без alt-текста')] }), verdict(true)],
+        }
+      : { reviewer: closing(open) };
+  f.steps([
+    { files: { 'src/photos.js': 'export const photos = [];\n' } },
+    { files: { 'src/photos.js': 'export const photos = [{ alt: "tea" }];\n' } },
+  ]);
+  const data = await f.drive({
+    agent: [process.execPath, fakeAgent, 'exec', '--json', '--sandbox', 'danger-full-access', '-'],
+  });
+  assert.equal(data.outcome, 'release-done', data.message);
+  assert.equal(f.agentCalls(), 2);
+  const first = f.call(0);
+  const second = f.call(1);
+  assert.deepEqual(first.argv, ['exec', '--json', '--sandbox', 'danger-full-access', '-']);
+  assert.match(first.session, /^thread-/);
+  assert.equal(second.resumed, first.session, 'продолжение той же нити codex');
+  assert.deepEqual(second.argv, [
+    'exec',
+    'resume',
+    first.session,
+    '--json',
+    '-c',
+    'sandbox_mode="danger-full-access"',
+    '-',
+  ]);
+  assert.match(second.prompt, /Release review round 1 .* found 1 blocking defect/);
+  assert.match(second.prompt, /Фото без alt-текста/);
+  const loop = loopOf(f);
+  assert.equal(loop.runtime, 'codex');
+  assert.equal(loop.session, first.session);
+  assert.deepEqual(
+    loop.turns.map((t) => [t.kind, t.resumed, t.sessionId]),
+    [
+      ['start', false, first.session],
+      ['fix', true, first.session],
+    ],
+  );
+  assert.deepEqual(
+    loop.rounds.map((r) => r.decision),
+    ['fix', 'done'],
+  );
+  // Расход codex: токены без цены (codex её не сообщает).
+  assert.equal(data.timings.tokens.agent.calls, 2);
+  assert.equal(data.timings.tokens.agent.outputTokens, 400);
+  assert.equal(data.timings.tokens.agent.usd, null);
+  assert.equal(f.git('rev-parse', f.targetRef), f.git('rev-parse', loop.branch));
+});
