@@ -53,3 +53,19 @@ The default flow (`works`, no field) is unchanged.
   review with its second pass). Findings → one fixes work per repository per
   round; it continues the same writer session by itself. Then
   `review-release` again, then `release done`.
+
+### Pair flow (`thinFlow: pair`, alpha.84)
+
+The solo thread without the coordination around it; opt-in. With
+`$H lead drive --brief <file>` on a set-up repository (one repository, a
+test gate, doctor clean, no works yet) the driver registers the release
+order from the brief itself and starts the run: no lead session, no plan
+review. Smoke with the writer probe runs alongside; its failure stops the
+run and wakes you with the result (fix the environment, then
+`run --detach`). Handovers have no gates and no review, sensitive labels
+included. Release review findings go back to the same writer session as a
+fixes order the driver builds itself; the next round checks them. You are
+woken for writer questions, failures, budget, the approved release
+(`release done`) and the round-cap stop (`release.maxRounds`, default 4, or
+a round with more new blocking findings than it closed: the driver exits
+`owner`). First-time setup is yours as in solo.

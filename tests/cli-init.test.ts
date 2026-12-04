@@ -299,3 +299,23 @@ test('alpha.79: init --harness-mode thin --thin-flow solo пишет thinFlow: s
   assert.equal(policy.thinFlow, 'solo');
   assert.deepEqual(policy.review.passes, { code: 'off' });
 });
+
+test('alpha.84: init --harness-mode thin --thin-flow pair пишет thinFlow: pair; без thin — отказ', () => {
+  const p = project();
+  const bad = p.harness('init', '--repository', p.root, '--plan', '--thin-flow', 'pair');
+  assert.equal(bad.status, exitCodes.input, bad.stdout);
+  assert.equal(bad.json.error.issues[0].path[0], '--thin-flow');
+  const init = p.harness(
+    'init',
+    '--repository',
+    p.root,
+    '--harness-mode',
+    'thin',
+    '--thin-flow',
+    'pair',
+  );
+  assert.equal(init.status, exitCodes.ok, init.stderr + init.stdout);
+  const policy = JSON.parse(readFileSync(join(p.root, '.harness/policy.json'), 'utf8'));
+  assert.equal(policy.harnessMode, 'thin');
+  assert.equal(policy.thinFlow, 'pair');
+});
