@@ -1123,8 +1123,11 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
 /**
  * Выпуск готов (Z-D3): цель репозитория продвигается на HEAD ветки агента —
  * fast-forward с CAS прежнего значения (нет цели — создание только при её
- * отсутствии). Цель ушла вбок (не предок HEAD), её сдвинули между чтением и
- * записью или она открыта в рабочем дереве (индекс и файлы того дерева
+ * отсутствии). Цель уже содержит HEAD (HEAD — её предок: владелец свёл
+ * выпуск сам и пошёл дальше, ревью R2-N2) — выпуск готов без записи цели.
+ * Цель ушла вбок (ни она не предок HEAD, ни HEAD не её предок), её
+ * сдвинули между чтением и записью или она открыта в рабочем дереве
+ * (индекс и файлы того дерева
  * остались бы на старом дереве, и следующий коммит там откатил бы выпуск) —
  * владельцу (`target-moved`). Стеки docker снимаются и дерево агента
  * убирается (ветка остаётся) до записи `done`: прерванный итог повтор
@@ -1155,13 +1158,20 @@ async function finishRelease(
   const target = await readTarget();
   const sideways = () =>
     `раунд ${record.round} одобрен, но ${repo.targetRef} (${target?.slice(0, 12)}) ушла вбок от ветки ${loop.branch}: fast-forward невозможен — сведите цель с веткой (или ветку с целью) и повторите harness agent drive`;
-  if (target && target !== head) {
-    const ancestor = await git(c.repoPath, 'merge-base', '--is-ancestor', target, head)
+  const isAncestor = (a: string, b: string) =>
+    git(c.repoPath, 'merge-base', '--is-ancestor', a, b)
       .then(() => true)
       .catch(() => false);
-    if (!ancestor) return stop(sideways());
+  /** Цель уже содержит HEAD ветки агента: продвигать нечего. */
+  let contains = false;
+  if (target && target !== head && !(await isAncestor(target, head))) {
+    contains = await isAncestor(head, target);
+    if (!contains) return stop(sideways());
+    c.log(
+      `${repo.targetRef} (${target.slice(0, 12)}) уже содержит HEAD ${head.slice(0, 12)} ветки ${loop.branch}: цель не продвигается`,
+    );
   }
-  if (target !== head) {
+  if (target !== head && !contains) {
     const worktrees = await git(c.repoPath, 'worktree', 'list', '--porcelain').catch(() => '');
     if (worktrees.split('\n').includes(`branch ${repo.targetRef}`))
       return stop(
@@ -1203,7 +1213,9 @@ async function finishRelease(
   });
   return {
     kind: 'done',
-    message: `выпуск готов: раунд ${record.round} одобрен, gates зелёные — ${repo.targetRef} продвинута ${target && target !== head ? `с ${target.slice(0, 12)} ` : ''}до ${head.slice(0, 12)} (ветка ${loop.branch}); никого не будили`,
+    message: contains
+      ? `выпуск готов: раунд ${record.round} одобрен, gates зелёные — ${repo.targetRef} (${target!.slice(0, 12)}) уже содержит HEAD ${head.slice(0, 12)} ветки ${loop.branch}, цель не тронута; никого не будили`
+      : `выпуск готов: раунд ${record.round} одобрен, gates зелёные — ${repo.targetRef} продвинута ${target && target !== head ? `с ${target.slice(0, 12)} ` : ''}до ${head.slice(0, 12)} (ветка ${loop.branch}); никого не будили`,
   };
 }
 

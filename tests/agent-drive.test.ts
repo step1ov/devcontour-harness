@@ -1136,6 +1136,32 @@ test('alpha.85 review A-S1, S3, S4: цель ушла вбок — owner; пов
   assert.ok(existsSync(loopOf(h).worktree), 'дерево агента не убрано до итога');
 });
 
+test('ревью R2-N2: владелец сам свёл выпуск в цель и пошёл дальше (HEAD ветки — предок цели) — повтор записывает выпуск готовым, цель не трогает', async () => {
+  const f = fixture();
+  const moved = await f.drive({ onLog: sideways(f) });
+  assert.equal(moved.outcome, 'owner', moved.message);
+  assert.equal(loopOf(f).stop?.kind, 'target-moved');
+  const branch = loopOf(f).branch;
+  const head = f.git('rev-parse', branch);
+  // Владелец сливает ветку агента в сдвинутую цель и добавляет свой коммит.
+  f.git('checkout', '-q', '-b', 'owner-merge', f.git('rev-parse', f.targetRef));
+  f.git('merge', '-q', '--no-edit', branch);
+  writeFileSync(join(f.app, 'owner.txt'), 'owner\n');
+  f.git('add', '-A');
+  f.git('commit', '-qm', 'owner after release');
+  const target = f.git('rev-parse', 'HEAD');
+  f.git('checkout', '-q', 'main');
+  f.git('update-ref', f.targetRef, target);
+  const done = await f.drive();
+  assert.equal(done.outcome, 'release-done', done.message);
+  assert.match(done.message, /уже содержит HEAD/);
+  assert.equal(f.git('rev-parse', f.targetRef), target, 'цель не тронута');
+  const loop = loopOf(f);
+  assert.equal(loop.phase, 'done');
+  assert.equal(loop.done?.head, head);
+  assert.equal(loop.rounds.length, 1);
+});
+
 test('alpha.85 review A-S1: на пределе раундов новое ревью — owner round-cap (20), --continue-round даёт ещё один раунд ревью без хода агента', async () => {
   const f = fixture((p) => {
     p.release.maxRounds = 1;
