@@ -12,6 +12,7 @@ import {
   cliDataSchemas,
   inputPolicyOf,
   leadAnswerBasis,
+  leadAnswerLimit,
   leadAnswersRule,
   leadAnswersSourceOf,
   type InputFloor,
@@ -71,6 +72,18 @@ const basis = (
     { kind: 'question', blocking: true, ...rated(q, changed, criticalPaths) },
     inputPolicyOf(policy),
   );
+
+/** Вопрос о приёмке; `option` правит рекомендованный вариант. */
+const acceptance = (
+  option: Partial<InputQuestion['options'][number]> = {},
+  patch: Partial<InputQuestion> = {},
+): InputQuestion => {
+  const q = secretsQuestion({ affects: ['acceptance'], ...patch });
+  return { ...q, options: q.options.map((o, i) => (i === 0 ? { ...o, ...option } : o)) };
+};
+
+const limit = (q: InputQuestion, policy: Parameters<typeof inputPolicyOf>[0]) =>
+  leadAnswerLimit({ kind: 'question', blocking: true, ...rated(q) }, inputPolicyOf(policy));
 
 const light = (inputPolicy?: Record<string, unknown>) =>
   policyOf((p) => {
@@ -331,9 +344,10 @@ test('alpha.74, P10-5: технический вопрос о миграции �
     ['migration', 'contract'],
     ['migration', 'api'],
     ['migration', 'product'],
-    ['acceptance'],
   ] as const)
     assert.equal(basis(secretsQuestion({ affects: [...affects] }), thin()), null, affects.join());
+  // Приёмка без варианта, отмеченного «ничего не меняется», — владельцу (alpha.84).
+  assert.equal(basis(acceptance({ forUser: null }), thin()), null);
   assert.equal(
     basis(secretsQuestion({ affects: ['migration'], impact: 'user-visible' }), thin()),
     null,
@@ -357,4 +371,68 @@ test('alpha.74, P10-5: технический вопрос о миграции �
   assert.equal(r.request.answers[0]!.basis, 'technical');
   env.store.close();
   assert.match(leadAnswersRule(inputPolicyOf(thin())).ru, /миграции данных/);
+});
+
+test('alpha.84: технический вопрос о приёмке — ведущему, только если рекомендованный вариант отмечен «ничего не меняется»; иначе владельцу', () => {
+  // Внутри границы: technical, только acceptance (и области ведущего), forUser рекомендованного — «ничего не меняется».
+  for (const q of [
+    acceptance(),
+    acceptance({ forUser: 'Для пользователя ничего не меняется' }),
+    acceptance({ forUser: 'Nothing changes for the user.' }),
+    acceptance({}, { affects: ['acceptance', 'internal'] }),
+  ]) {
+    assert.equal(basis(q, light()), 'technical', q.options[0]!.forUser ?? '');
+    assert.equal(limit(q, light()), 'recommended');
+  }
+  // Ведущий — только рекомендованным вариантом.
+  const env = stopped(acceptance(), light());
+  assert.equal(
+    refusal(() =>
+      env.engine.answerInput(
+        env.request.id,
+        { text: 'x', optionId: 'support_initializer', actor: { kind: 'lead' }, reason: 'r' },
+        1,
+      ),
+    ).code,
+    'OPERATOR_ANSWER_REQUIRED',
+  );
+  assert.equal(
+    env.engine.answerInput(
+      env.request.id,
+      { text: 'Да', optionId: 'controller_secrets', actor: { kind: 'lead' }, reason: 'r' },
+      1,
+    ).request.answers[0]!.basis,
+    'technical',
+  );
+  env.store.close();
+  // Вне границы — владельцу (правило alpha.72).
+  for (const [why, q] of [
+    ['нет forUser', acceptance({ forUser: null })],
+    [
+      'forUser не только «ничего не меняется»',
+      acceptance({ forUser: 'Ничего не меняется, но экспорт идёт дольше' }),
+    ],
+    ['forUser о другом', acceptance({ forUser: 'Пользователь увидит новую кнопку' })],
+    ['нет рекомендации', acceptance({}, { recommended: null })],
+    [
+      'отмечен не рекомендованный',
+      ((q) => ({
+        ...q,
+        recommended: 'support_initializer',
+        options: q.options.map((o) =>
+          o.id === 'support_initializer' ? { ...o, forUser: null } : o,
+        ),
+      }))(acceptance()),
+    ],
+    ['вместе с договором', acceptance({}, { affects: ['acceptance', 'contract'] })],
+    ['вместе с API', acceptance({}, { affects: ['acceptance', 'api'] })],
+    ['вместе с продуктом', acceptance({}, { affects: ['acceptance', 'product'] })],
+    ['продукт', acceptance({}, { affects: ['product'] })],
+    ['договор', acceptance({}, { affects: ['contract'] })],
+    ['видимо пользователю', acceptance({}, { impact: 'user-visible' })],
+  ] as const)
+    assert.equal(basis(q, light()), null, why);
+  // Изменённый критический путь и строгий режим — владельцу.
+  assert.equal(basis(acceptance(), light(), ['db/schema.sql'], ['db']), null);
+  assert.equal(basis(acceptance(), strict({ leadAnswers: { technical: true } })), null);
 });

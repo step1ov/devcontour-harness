@@ -76,6 +76,7 @@ import {
   inputSourceId,
   latestAnswer,
   leadAnswerBasis,
+  leadAnswerLimit,
   type LeadAnswersRule,
   impactOf,
   pinnedInputPolicy,
@@ -94,6 +95,8 @@ import {
   hostEnvironment,
   acceptancePhases,
   harnessModeOf,
+  handoverGatesOn,
+  pairFlowOn,
   handoverReviewOn,
   strictSandbox,
   PROPOSAL_LIMITS,
@@ -256,6 +259,23 @@ export interface EngineOptions {
 export type Phase = 'running' | 'verifying' | 'reviewing' | 'integrating';
 
 const iso = (ms: number) => new Date(ms).toISOString();
+
+/** Основание согласования графа: раунд ревью плана или согласование pair без раунда. */
+type PlanApprovalBasis = Pick<
+  ReviewRecord,
+  'round' | 'approved' | 'authorRuntime' | 'contextDigest' | 'reviewerBinding'
+> &
+  Partial<Pick<ReviewRecord, 'reviewerRuntime' | 'artifact'>>;
+
+/**
+ * Согласование потока pair (alpha.84) без раунда ревью плана: постановка
+ * выпуска — поручение как есть, контекст не связан, reviewer нет.
+ */
+const PAIR_PLAN_BASIS: PlanApprovalBasis = Object.freeze({
+  round: 0,
+  approved: true,
+  authorRuntime: 'external',
+});
 /** Начало отказа процессу не с применённой политикой (`staleReason`). */
 const STALE_PREFIX = 'Процесс работает не с применённой политикой';
 /** Что будет после записанной передачи очереди (P14a-2): шаг человека или ведущего не нужен. */
@@ -1130,6 +1150,10 @@ export class Engine {
     return this.read((v): { round: number } | { reason: string } => {
       try {
         const { last } = this.approvalRules(v, graphId, this.policy.approvalMode);
+        // Поток pair (alpha.84): согласование без раунда снимок ответа не
+        // покрывает — его покрывает раунд ревью плана со снимком.
+        if (last === PAIR_PLAN_BASIS)
+          return { reason: 'поток pair: ревью плана этой редакции не было' };
         // Отклонённый раунд не переиспользуется ни в каком режиме: новый раунд
         // с отказом — тоже отказ (REVIEW_REJECTED).
         if (!last.approved) return { reason: `раунд ${last.round} не одобрил граф` };
@@ -1166,7 +1190,16 @@ export class Engine {
       .map((r) => r.value)
       .filter((r) => r.kind === 'plan' && r.subject === graphId)
       .sort((a, b) => a.round - b.round);
-    const last = rounds.at(-1);
+    const recorded = rounds.at(-1);
+    // Поток pair (alpha.84): ревью плана нет — постановка выпуска и ответы
+    // владельца становятся поручением исполнителя как есть; проверка — раунд
+    // выпуска. Раунд ревью этой редакции, если его всё же провели (ответ на
+    // вопрос со снимком), решает по обычным правилам.
+    if (pairFlowOn(this.policy) && (!recorded || recorded.digest !== graph.digest)) {
+      this.orderProofProblems(tx, graphId);
+      return { graph, last: PAIR_PLAN_BASIS };
+    }
+    const last = recorded;
     if (!last || last.digest !== graph.digest)
       throw new HarnessError('APPROVAL_REQUIRED', 'Нет ревью плана для текущего digest графа');
     if (actor === 'agent' && !last.approved)
@@ -1194,8 +1227,16 @@ export class Engine {
           last.round +
           '): прежнее одобрение их не покрывает — нужен новый раунд review-plan',
       );
-    // Свойства поручений существуют в их договорах проверки и исполняются
-    // их генеративными gates: иначе ожидаемая проверка не определена.
+    this.orderProofProblems(tx, graphId);
+    return { graph, last: last as PlanApprovalBasis };
+  }
+
+  /**
+   * Свойства поручений существуют в их договорах проверки и исполняются
+   * их генеративными gates: иначе ожидаемая проверка не определена. Отказ —
+   * исключение.
+   */
+  private orderProofProblems(tx: ExecutionView, graphId: string) {
     const problems = tx.works(graphId).flatMap((w) => {
       const repo = this.repository(w.order.repositoryId);
       return orderPropertyProblems(w.order, contractDocuments(w.order, tx), {
@@ -1211,7 +1252,6 @@ export class Engine {
         'INVALID_INPUT',
         'Договор проверки поручений не согласован: ' + problems.join('; '),
       );
-    return { graph, last };
   }
 
   /**
@@ -1223,7 +1263,7 @@ export class Engine {
   activateApproval(
     tx: ExecutionTransaction,
     graph: GraphState,
-    last: ReviewRecord,
+    last: PlanApprovalBasis,
     actor: TechnicalApproval['actor'],
     options: { bindContext?: boolean; reapproval?: { by: string; reason: string } } = {},
   ) {
@@ -3113,8 +3153,12 @@ export class Engine {
           ),
         ]),
       ) as Record<EvidenceRecord['phase'], string[]>;
+      // Поток pair (alpha.84, `handoverGatesOn`): gates на сдаче нет — из
+      // области поручения решает только проверка требований.
+      const gatesOn = handoverGatesOn(this.policy);
       for (const gate of a.requiredGates ?? [])
         for (const phase of acceptancePhases(this.policy)) {
+          if (!gatesOn && gate !== REQUIREMENT_GATE) continue;
           // Исход исполнения решает всегда; неприменимость — только без него.
           const record =
             decisive(['test'], phase, shaOf(phase), gate) ??
@@ -3677,6 +3721,7 @@ export class Engine {
         question: structuredClone(question.question),
         effectiveSeverity: question.effectiveSeverity,
         floors: [...question.floors],
+        ...(question.gate ? { gate: question.gate } : {}),
         ...(input.normalized?.length
           ? { normalized: input.normalized.slice(0, 10).map((n) => n.slice(0, 300)) }
           : {}),
@@ -3842,6 +3887,17 @@ export class Engine {
           [{ path: ['--reason'], message: 'reason-required' }],
         );
       const leadBasis = basis === 'technical' || basis === 'severity' ? basis : undefined;
+      // Технический вопрос о критической области вне `technicalAreas` (alpha.84):
+      // ведущий только подтверждает рекомендованный исполнителем вариант.
+      if (
+        answer.actor.kind === 'lead' &&
+        leadAnswerLimit(request, inputPolicy) === 'recommended' &&
+        (answer.optionId ?? null) !== request.question.recommended
+      )
+        throw new HarnessError(
+          'OPERATOR_ANSWER_REQUIRED',
+          `Запрос ${id}: технический вопрос о критической области (${request.question.affects.join(', ')}) ведущий решает только рекомендованным вариантом ${request.question.recommended} (input-answer --actor lead --option ${request.question.recommended} --reason …); иной выбор — человеку: передайте ему вопрос, варианты и рекомендацию дословно и запишите его ответ: input-answer --actor operator.`,
+        );
       const text = answer.text.trim();
       const content = {
         text,
@@ -4088,11 +4144,15 @@ export class Engine {
         'Последний раунд ревью плана рассматривал другой снимок контекста: проведите review-plan со снимком ответа',
       );
     return {
-      review: {
-        round: checked.last.round,
-        approved: checked.last.approved,
-        reviewerBinding: checked.last.reviewerBinding ?? null,
-      },
+      // Согласование pair без раунда (alpha.84): ревью у основания нет.
+      review:
+        checked.last === PAIR_PLAN_BASIS
+          ? null
+          : {
+              round: checked.last.round,
+              approved: checked.last.approved,
+              reviewerBinding: checked.last.reviewerBinding ?? null,
+            },
       checked,
     };
   }

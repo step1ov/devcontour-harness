@@ -22,8 +22,10 @@ export {
   type InputImpact,
   leadAnswerBasis,
   leadAnswerBases,
+  leadAnswerLimit,
   leadAnswersRule,
   type LeadAnswerBasis,
+  type LeadAnswerRequest,
   type LeadAnswersRule,
   leadTechnicalAreas,
   type LeadTechnicalArea,
@@ -451,6 +453,13 @@ export const inputRequestSchema = z.strictObject({
   floors: z.array(inputFloorSchema).max(inputFloors.length),
   /** Изменённые попыткой критические пути (не больше 20). */
   criticalHits: z.array(z.string().min(1).max(500)).max(20),
+  /**
+   * Вопрос об определении gate или самопроверки (alpha.84): ID gate попытки,
+   * чью команду или ID рядом со словом gate называет текст вопроса. Ставит
+   * controller; такой технический вопрос решает ведущий, если названные
+   * области — приёмка или области ведущего, но не продукт, договор или API.
+   */
+  gate: idSchema.optional(),
   draft: z
     .strictObject({ digest: digestSchema, files: z.array(z.string().max(500)).max(500) })
     .nullable(),
@@ -504,6 +513,8 @@ export interface RatedInput {
   question: InputQuestion;
   effectiveSeverity: number;
   floors: InputFloor[];
+  /** Вопрос об определении gate или самопроверки (alpha.84): ID gate попытки, названного вопросом. */
+  gate?: string;
 }
 
 /**

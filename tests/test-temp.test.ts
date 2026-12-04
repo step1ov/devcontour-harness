@@ -39,6 +39,8 @@ test('This test process writes into its own scope below the TMPDIR it was given'
   assert.ok(basename(tmpdir()).startsWith(TEST_TEMP_PREFIX), tmpdir());
   assert.equal(process.env.TMP, tmpdir());
   assert.equal(process.env.TEMP, tmpdir());
+  // Корни controller (`hx-*`, alpha.84) — тоже в этом каталоге, не в системном `/tmp`.
+  assert.equal(process.env.HARNESS_CONTROLLER_TEMP_BASE, tmpdir());
 });
 
 test('A scope gets everything the process writes and is removed on exit, read-only trees included', () => {

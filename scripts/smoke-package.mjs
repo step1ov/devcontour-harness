@@ -64,6 +64,8 @@ process.once('exit', () => {
   if (keepTestTemp()) console.error(`HARNESS_KEEP_TEST_TMP=1: smoke-package kept ${scratch}`);
   else removeTestTemp(scratch, console.error, scratchParent);
 });
+// Корни controller (`hx-*`) процессов smoke — в этом каталоге, не в системном `/tmp`.
+process.env.HARNESS_CONTROLLER_TEMP_BASE = scratch;
 const fail = (message) => {
   console.error('smoke-package: ' + message);
   process.exit(1);

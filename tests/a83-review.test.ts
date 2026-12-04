@@ -204,7 +204,7 @@ test('alpha.83: один дефект двух первых проходов —
     ),
     true,
   );
-  // Строки далеко или текст другой — разные.
+  // Строки далеко — разные при похожем тексте.
   assert.equal(
     sameDefect(
       s,
@@ -220,6 +220,7 @@ test('alpha.83: один дефект двух первых проходов —
       f({ path: 'src/a.ts', line: 11, message: 'missing env variable in compose' }),
     ),
     false,
+    'строки рядом, но ни одного общего слова — разные дефекты',
   );
   assert.equal(
     sameDefect(

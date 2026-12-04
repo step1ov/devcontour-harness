@@ -95,10 +95,49 @@ export function assumptionQuestion(a: Assumption): InputQuestion {
   };
 }
 
+/** Слово, которым вопрос называет gate или самопроверку (отдельное слово). */
+const GATE_WORD = /^(gates?|self-?checks?|самопровер\p{L}*|гейт\p{L}*)$/iu;
+/** Сколько слов может стоять между словом gate и ID gate. */
+const GATE_ID_DISTANCE = 3;
+
+/**
+ * Вопрос об определении gate или самопроверки (alpha.84): gate репозитория,
+ * чью команду текст самого вопроса приводит дословно, или чей ID он
+ * называет отдельным словом не дальше трёх слов от слова gate или
+ * «самопроверка». Основание и варианты не читаются: gate, названный только
+ * там, не делает вопрос вопросом о gate. Такой вопрос технический: его
+ * решает ведущий (`InputRequest.gate`), если названные области — приёмка
+ * или области ведущего. Разбор только текстовый и осторожный: короткая
+ * команда (меньше 6 знаков) дословно не сравнивается.
+ */
+export function gateQuestionOf(
+  q: Pick<InputQuestion, 'question'>,
+  gates: readonly { id: string; command: readonly string[] }[],
+): string | undefined {
+  const text = q.question;
+  for (const g of gates) {
+    const command = g.command.join(' ');
+    if (command.length >= 6 && text.includes(command)) return g.id;
+  }
+  const words = text
+    .split(/\s+/)
+    .map((w) => w.replace(/^[^\p{L}\p{N}_-]+|[^\p{L}\p{N}_-]+$/gu, ''))
+    .filter(Boolean);
+  const marks = words.flatMap((w, i) => (GATE_WORD.test(w) ? [i] : []));
+  if (!marks.length) return undefined;
+  return gates.find((g) =>
+    words.some(
+      (w, i) => w === g.id && marks.some((m) => m !== i && Math.abs(m - i) <= GATE_ID_DISTANCE + 1),
+    ),
+  )?.id;
+}
+
 export function evaluateInput(
   output: Pick<ImplementationResult, 'completed' | 'inputRequest' | 'assumptions'>,
   policy: InputPolicy,
   changedPaths: readonly string[],
+  /** Gates репозитория попытки: вопрос о них — технический (alpha.84). */
+  gates: readonly { id: string; command: readonly string[] }[] = [],
 ): InputEvaluation {
   const criticalHits = policy.criticalPaths.length
     ? changedPaths.filter((p) => within(p, policy.criticalPaths)).slice(0, 20)
@@ -121,9 +160,11 @@ export function evaluateInput(
   const request = output.inputRequest ?? undefined;
   if (!output.completed) {
     if (!request) return { decision: { kind: 'unfinished' }, assumptions, followUps, criticalHits };
+    const gate = gateQuestionOf(request, gates);
     const question: RatedQuestion = {
       question: canonicalQuestion(request),
       ...rate(request, criticalHits),
+      ...(gate ? { gate } : {}),
     };
     if (stops(policy, question.effectiveSeverity))
       return {
@@ -191,7 +232,7 @@ const INPUT_LIMITS_TEXT = `Limits: question up to ${INPUT_LIMITS.question} chara
  * `forUser` — строка для человека без терминов.
  */
 const IMPACT_TEXT =
-  'Classify the question with `impact`: "technical" only when no option changes what the users of the product see or get — behaviour, texts, data, timing, access or cost stay the same and the choice is internal (a library, code structure, internal naming, a test approach); otherwise "user-visible". When unsure, use "user-visible": such a question goes to a person, a technical one may be decided by the lead. A data migration that deletes, truncates or irreversibly rewrites existing user data, or has no rollback, is always "user-visible", even with `affects` migration. For each option give `forUser`: one short sentence in plain words, without technical terms and in the language of the work order, saying what changes for the user if this option is chosen (for a technical question say that nothing changes for the user), or null if you cannot tell.';
+  'Classify the question with `impact`: "technical" only when no option changes what the users of the product see or get — behaviour, texts, data, timing, access or cost stay the same and the choice is internal (a library, code structure, internal naming, a test approach); otherwise "user-visible". When unsure, use "user-visible": such a question goes to a person, a technical one may be decided by the lead. A data migration that deletes, truncates or irreversibly rewrites existing user data, or has no rollback, is always "user-visible", even with `affects` migration. A question about a gate or your self-check (a gate that cannot pass in your worktree, gates that contradict each other or the work order) is "technical": name the gate id and quote its command in the question; the lead decides it. For each option give `forUser`: one short sentence in plain words, without technical terms and in the language of the work order, saying what changes for the user if this option is chosen (for a technical question say that nothing changes for the user), or null if you cannot tell.';
 
 /**
  * Данные, которые ввёл сам выпуск (P16a-5): таблица, столбец или данные, которых

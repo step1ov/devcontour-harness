@@ -50,6 +50,13 @@ import type { Engine } from '../engine/engine.ts';
 import { TaskFailure } from '../engine/failure.ts';
 import { measuredInvoke } from '../engine/measured.ts';
 import { GATES_RESULT_FILE } from './gates-check.ts';
+import {
+  SETTING_RULE_PREFIX,
+  settingMissMessage,
+  settingMissOpen,
+  settingMissSource,
+  settingMisses,
+} from './setting-check.ts';
 
 /** Git без обрезки вывода: stdout целиком (Buffer), предел — `maxBuffer`. */
 export const rawGit = (cwd: string, args: string[], options: { maxBuffer?: number } = {}) =>
@@ -147,7 +154,97 @@ export interface ReleaseContract {
    * тоже другой договор).
    */
   contract(at: { path: string; head: string }): Promise<{ prompt: string; digest: string }>;
+  /**
+   * Поток pair (alpha.84): сдачи шли без gates и ревью — раздел запроса
+   * (`PAIR_RELEASE_TEXT`) вместо «каждая работа прошла свои gates и ревью».
+   */
+  pair?: {
+    /** Второй проход строгий, как у ревью сдачи (в pair — всегда). */
+    strict: boolean;
+    /** Предел раундов ревью выпуска вместо `maxAttempts * 2` (`pairReleaseReviewCap`). */
+    maxRounds?: number;
+  };
+  /**
+   * Полный прогон gates на head, начатый вместе с проходами (alpha.84, A4):
+   * обзор ждёт его после проходов; провалившийся gate — блокирующая находка
+   * этого же раунда, а не отказ до ревью. Отказ обещания (прогон прерван) —
+   * отказ раунда.
+   */
+  gates?: Promise<ReleaseGatesOutcome>;
 }
+
+/** Правило находки провалившегося gate раунда выпуска: `controller-gate:<id>`. */
+export const GATE_RULE_PREFIX = 'controller-gate:';
+
+/**
+ * Начало текста находки gate, упавшего по окружению или инструменту, а не по
+ * коду (alpha.84): такую находку исполнитель не исправит — поток pair отдаёт
+ * раунд ведущему.
+ */
+export const GATE_ENVIRONMENT_TEXT = 'This is an environment or tool failure';
+
+/** ID находок controller: по gate и по переменной с местом, не по тексту. */
+const gateFindingId = (subject: string, gate: string) =>
+  digestOf({ subject, controller: 'gate', gate });
+const settingFindingId = (subject: string, key: string, path: string) =>
+  digestOf({ subject, controller: 'setting', key, path });
+
+/**
+ * Находка controller без вызова модели (провал gate, пропуск настройки):
+ * правило с префиксом controller и ID, который controller сам вычислил для
+ * этого gate или этой переменной с местом (у gate — и путь `gate:<id>`).
+ * Находка reviewer с таким текстом правила — обычная находка: её ID — по
+ * тексту, и controller её не закрывает и не держит.
+ */
+export function controllerFinding(
+  subject: string,
+  f: { id: string; rule?: string | null | undefined; path?: string | null | undefined },
+): boolean {
+  const rule = f.rule ?? '';
+  if (rule.startsWith(GATE_RULE_PREFIX)) {
+    const gate = rule.slice(GATE_RULE_PREFIX.length);
+    return f.path === 'gate:' + gate && f.id === gateFindingId(subject, gate);
+  }
+  if (rule.startsWith(SETTING_RULE_PREFIX))
+    return (
+      !!f.path && f.id === settingFindingId(subject, rule.slice(SETTING_RULE_PREFIX.length), f.path)
+    );
+  return false;
+}
+
+/** Находка controller о gate, упавшем по окружению (`GATE_ENVIRONMENT_TEXT`). */
+export const environmentGateFinding = (
+  subject: string,
+  f: { id: string; rule?: string | null; path?: string | null; message: string },
+) =>
+  !!f.rule?.startsWith(GATE_RULE_PREFIX) &&
+  controllerFinding(subject, f) &&
+  f.message.includes(GATE_ENVIRONMENT_TEXT);
+
+/** Итог полного прогона gates, исполненного параллельно с проходами ревью выпуска. */
+export interface ReleaseGatesOutcome {
+  /** Итог прогона в виде evidence раунда (`gates-at/<id>/result.json`). */
+  evidence?: CodeReviewGates;
+  /** Блокирующие находки провалившихся gates (`GATE_RULE_PREFIX`). */
+  findings: { gate: string; message: string }[];
+  run: { id: string; passed: boolean; durationMs: number };
+  /** Начало прогона (мс эпохи): от него считается стена раунда. */
+  startedAt: number;
+}
+
+/** Начало запроса ревью выпуска: в потоке pair (alpha.84) работы gates и ревью сдачи не проходили. */
+const RELEASE_HEAD =
+  'You independently review a release before it is declared done: the accepted target of all works of this release. Do not edit files. Every work already passed its own gates and per-attempt review; your job is';
+const PAIR_RELEASE_HEAD =
+  'You independently review a release before it is declared done: the accepted target of all works of this release. Do not edit files. Your job is';
+
+/**
+ * Ревью выпуска потока pair (alpha.84): у работ не было ни gates, ни ревью
+ * сдачи — раунд выпуска единственная проверка; классы дефектов, которые в
+ * других потоках ловит ревью сдачи, — пунктами чек-листа.
+ */
+export const PAIR_RELEASE_TEXT =
+  'Pair flow: the works of this release had no gates and no review at their handovers; the writer ran the gates itself, and this round (with the full gates run on head) is the only independent check of the code. Apply the defect classes of the release round with that in mind: nothing earlier has looked for them.';
 
 /** Роли, применимые к репозиторию: общие и свои роли репозитория. */
 const rolesOf = (policy: ExecutionPolicy, repositoryId: string) => [
@@ -229,6 +326,7 @@ export async function reviewBranch(
   input: CodeReviewInput,
   release?: ReleaseContract,
 ): Promise<CodeReviewRecord> {
+  const reviewStarted = Date.now();
   const { engine, policy } = ctx;
   const label = release ? 'review-release' : 'review-code';
   const repo = reviewRepository(policy, input.repositoryId);
@@ -320,7 +418,10 @@ export async function reviewBranch(
   // Итог gates на head — часть основания раунда: новый итог (в том числе
   // провал после прежнего PASS) — новый раунд, а не прежнее одобрение.
   const gates = await gatesEvidenceFor(ctx.stateDir, repo.id, head);
+  // Прежний одобренный раунд не возвращается, пока идёт новый полный прогон
+  // gates (alpha.84): его итог — часть основания раунда.
   if (
+    !release?.gates &&
     last &&
     last.approved &&
     last.head === head &&
@@ -332,7 +433,7 @@ export async function reviewBranch(
   )
     return last;
   const before = last?.round ?? 0;
-  const maxRounds = policy.maxAttempts * 2;
+  const maxRounds = release?.pair?.maxRounds ?? policy.maxAttempts * 2;
   if (before >= maxRounds)
     throw new HarnessError(
       'ATTEMPTS_EXHAUSTED',
@@ -345,7 +446,9 @@ export async function reviewBranch(
       'Runtime не подключён: ' + choice.reviewer.runtime,
     );
   const lastFindings = last?.findings ?? [];
-  const open = lastFindings.filter((f) => f.status === 'open');
+  // Находки controller (alpha.84: провал gate, пропуск настройки) закрывает и
+  // держит сам controller — reviewer их переходов не называет.
+  const open = lastFindings.filter((f) => f.status === 'open' && !controllerFinding(subject, f));
   if (new Set(open.map((f) => f.id)).size > REVIEW_ITEMS_LIMIT)
     throw new HarnessError(
       'REVIEW_PROTOCOL_INVALID',
@@ -357,6 +460,32 @@ export async function reviewBranch(
   // правка ввела новую настройку и не дописала её в пример окружения,
   // генератор и документ установки: три раунда ушли на её следы.
   const delta = release && last ? await releaseDelta(path, last.head, head) : undefined;
+  // Сверка настроек (alpha.84, B4): переменная, добавленная изменениями с
+  // прошлого раунда в пример окружения или compose, должна быть во всех местах
+  // своего семейства — находка без вызова модели. Прежние такие находки
+  // пересверяются на head: закрывает их controller.
+  const settings = new Map<string, { message: string; rule: string; path: string }>();
+  if (delta)
+    for (const m of await settingMisses(path, delta.from, head).catch(() => []))
+      settings.set(settingFindingId(subject, m.key, m.place), {
+        message: settingMissMessage(m),
+        rule: SETTING_RULE_PREFIX + m.key,
+        path: m.place,
+      });
+  const settingsClosed = new Map<string, string>();
+  if (release)
+    for (const f of lastFindings)
+      if (
+        f.status === 'open' &&
+        f.rule?.startsWith(SETTING_RULE_PREFIX) &&
+        f.path &&
+        controllerFinding(subject, f)
+      ) {
+        const key = f.rule.slice(SETTING_RULE_PREFIX.length);
+        if (settings.has(settingFindingId(subject, key, f.path))) continue;
+        const state = await settingMissOpen(path, head, key, f.path, settingMissSource(f.message));
+        if (!state.open) settingsClosed.set(f.id, 'controller: ' + state.basis);
+      }
 
   const tools = profile ? policy.toolProfiles[profile] : undefined;
   let execution: ReturnType<typeof executionEnvironment>;
@@ -401,14 +530,17 @@ export async function reviewBranch(
   const assemble = (angle?: string) =>
     [
       release
-        ? 'You independently review a release before it is declared done: the accepted target of all works of this release. Do not edit files. Every work already passed its own gates and per-attempt review; your job is the release as a whole against the RELEASE CONTRACT below: the orders and their acceptance criteria, the briefs, the owner answers and answer documents, and the deploy topology. Check that what the tests exercised is what production will run: production routing and environment (gateway/proxy configs, production env files, public URLs of media, uploads and API) must route every user-visible path the works added, not only the API port the tests called directly. A missing or inconsistent production route, env value or deploy step is a blocking finding. Report concrete findings with path, line, rule, consequence and evidence.'
+        ? (release.pair ? PAIR_RELEASE_HEAD : RELEASE_HEAD) +
+          ' the release as a whole against the RELEASE CONTRACT below: the orders and their acceptance criteria, the briefs, the owner answers and answer documents, and the deploy topology. Check that what the tests exercised is what production will run: production routing and environment (gateway/proxy configs, production env files, public URLs of media, uploads and API) must route every user-visible path the works added, not only the API port the tests called directly. A missing or inconsistent production route, env value or deploy step is a blocking finding. Report concrete findings with path, line, rule, consequence and evidence.'
         : 'You independently review an already written branch: code written outside the harness. Do not edit files. This is a technical review, not acceptance. Reject missing tests, weakened tests or checks, policy changes and unsafe changes. Report concrete findings with path, line, rule, consequence and evidence.',
       `Role: ${role}. Repository: ${repo.id}. Author: ${author}. Review subject round ${round}.`,
       `Base ${input.base} (${base}); merge base ${mergeBase}; head ${input.head} (${head}); ${commits} commits, ${names.length} files. The working directory is a detached checkout of head.`,
-      gates
-        ? `Gates run by the controller on head (harness gates ${gates.id}, ${gates.at}): ` +
-          JSON.stringify({ passed: gates.passed, gates: gates.gates })
-        : 'No controller gate results are recorded for head; gates were not run by the harness for this review.',
+      release?.gates
+        ? 'The controller runs the full gates of this repository on head in parallel with this review (harness gates); a failing gate is added to this round by the controller as a blocking finding. Do not report gate results yourself.'
+        : gates
+          ? `Gates run by the controller on head (harness gates ${gates.id}, ${gates.at}): ` +
+            JSON.stringify({ passed: gates.passed, gates: gates.gates })
+          : 'No controller gate results are recorded for head; gates were not run by the harness for this review.',
       open.length
         ? 'Previous open findings. For each, report its state in `previous` (closed, open or withdrawn) with a concrete basis' +
           (release ? RELEASE_PREVIOUS_TEXT : '') +
@@ -416,10 +548,16 @@ export async function reviewBranch(
           JSON.stringify(open.map((f) => ({ id: f.id, severity: f.severity, message: f.message })))
         : '',
       delta ? releaseDeltaText(delta, last!.round) : '',
+      settings.size
+        ? 'Mechanical setting check by the controller (already recorded as blocking findings of this round; do not report them again): ' +
+          JSON.stringify([...settings.values()].map((x) => ({ path: x.path, message: x.message })))
+        : '',
       contract?.prompt ?? '',
+      release?.pair ? PAIR_RELEASE_TEXT : '',
       release ? FAILURE_PATHS_RELEASE_TEXT : '',
       release ? RELEASE_REVIEW_COMPLETENESS_TEXT : '',
       release ? PLAIN_CHECKOUT_RELEASE_TEXT : '',
+      release ? RELEASE_DEFECT_CLASSES_TEXT : '',
       angle ?? '',
       'Report execution.commands or an empty list with execution.noCommandsReason. Findings need a message; use null where a field does not apply.',
       names.length
@@ -705,11 +843,14 @@ export async function reviewBranch(
                 lastFindings.find((f) => f.id === t.id)?.severity === 'blocking',
             );
             // Ревью выпуска не строгое (ревью alpha.83 S3): статическая
-            // пропущенная находка против одобрения — заметка.
+            // пропущенная находка против одобрения — заметка. Поток pair
+            // (alpha.84) — строгое всегда, как у ревью сдачи: другого ревью
+            // у работ pair нет.
             const merged = mergePasses(
               { approved: first.data.approved, findings: first.data.findings, reopened },
               parsed2.data,
               choice2.mode,
+              release?.pair?.strict ? { strict: true } : {},
             );
             response = {
               ...response,
@@ -752,6 +893,22 @@ export async function reviewBranch(
       'RUNTIME_UNAVAILABLE',
       `Обзор кода: ${response.status}${response.diagnostics.reason ? ': ' + response.diagnostics.reason : ''}`,
     );
+  const reviewMs = Date.now() - reviewStarted;
+  // Полный прогон gates, шедший параллельно с проходами (alpha.84, A4).
+  const gatesRun = release?.gates ? await release.gates : undefined;
+  // Находки controller этого раунда: явный ID (провал gate — по gate, пропуск
+  // настройки — по переменной и месту), не по тексту: тот же провал с другим
+  // выводом — та же находка.
+  const controllerNow = new Map<string, { message: string; rule: string; path: string }>([
+    ...(gatesRun?.findings ?? []).map(
+      (g) =>
+        [
+          gateFindingId(subject, g.gate),
+          { message: g.message, rule: GATE_RULE_PREFIX + g.gate, path: 'gate:' + g.gate },
+        ] as const,
+    ),
+    ...settings,
+  ]);
   const parsed = reviewResultSchema.safeParse(response.output);
   const issue = parsed.error?.issues[0];
   const issues = [
@@ -769,8 +926,25 @@ export async function reviewBranch(
   const applied = parsed.success && !issues.length ? parsed.data : undefined;
   const transitions = new Map((applied?.previous ?? []).map((t) => [t.id, t]));
   const reported = (applied?.findings ?? []).map((f) => ({ ...f, id: findingId(subject, f) }));
+  const clipped = (x: { message: string; rule: string; path: string }) => ({
+    message: execution.redact(x.message).slice(0, 12000),
+    rule: execution.redact(x.rule).slice(0, 200),
+    path: execution.redact(x.path).slice(0, 500),
+  });
   const findings: CodeReviewRecord['findings'] = [
     ...lastFindings.map((f) => {
+      // Находки controller (alpha.84) — по его же проверке этого раунда, при
+      // любом ответе reviewer: снова найдена — открыта с новым текстом; провал
+      // gate без находки — gate прошёл; пропуск настройки — по пересверке.
+      if (release && controllerFinding(subject, f)) {
+        const now = controllerNow.get(f.id);
+        if (now) return { ...f, ...clipped(now), status: 'open' as const, changedIn: round };
+        if (f.status !== 'open') return f;
+        const basis = f.rule!.startsWith(GATE_RULE_PREFIX)
+          ? `controller: gate passed in the full gates run on ${head.slice(0, 12)}`
+          : settingsClosed.get(f.id);
+        return basis ? { ...f, status: 'closed' as const, changedIn: round, basis } : f;
+      }
       const t = transitions.get(f.id);
       if (f.status === 'open' && t)
         return {
@@ -792,6 +966,17 @@ export async function reviewBranch(
         ...(f.rule ? { rule: execution.redact(f.rule).slice(0, 200) } : {}),
         path: f.path ? execution.redact(f.path).slice(0, 500) : null,
         line: f.line ?? null,
+        status: 'open' as const,
+        openedIn: round,
+        changedIn: round,
+      })),
+    ...[...controllerNow]
+      .filter(([cid]) => !lastFindings.some((p) => p.id === cid))
+      .map(([cid, x]) => ({
+        id: cid,
+        severity: 'blocking' as const,
+        ...clipped(x),
+        line: null,
         status: 'open' as const,
         openedIn: round,
         changedIn: round,
@@ -829,7 +1014,10 @@ export async function reviewBranch(
       !findings.some((f) => f.status === 'open' && f.severity === 'blocking'),
     summary: redactThenClip(
       (parsed.success ? parsed.data.summary : 'Ответ ревью вне схемы') +
-        (issues.length ? ' / ' + issues.join('; ') : ''),
+        (issues.length ? ' / ' + issues.join('; ') : '') +
+        (controllerNow.size
+          ? ` / controller: ${[...controllerNow.values()].map((x) => x.rule).join(', ')}`
+          : ''),
       12000,
       execution.redact,
     ),
@@ -838,7 +1026,18 @@ export async function reviewBranch(
     ...(response.model ? { reviewerModel: response.model } : {}),
     sameVendor: choice.sameVendor,
     reviewerBinding,
-    ...(gates ? { gates } : {}),
+    ...(gatesRun?.evidence ? { gates: gatesRun.evidence } : gates ? { gates } : {}),
+    ...(gatesRun
+      ? {
+          gatesRun: {
+            id: gatesRun.run.id,
+            passed: gatesRun.run.passed,
+            durationMs: gatesRun.run.durationMs,
+            reviewMs,
+            wallMs: Date.now() - Math.min(gatesRun.startedAt, reviewStarted),
+          },
+        }
+      : {}),
     ...(passes ? { passes } : {}),
     ...(independent ? { independent } : {}),
     ...(delta ? { delta: { from: delta.from, files: delta.files, digest: delta.digest } } : {}),
@@ -951,6 +1150,13 @@ export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): st
 }
 
 /**
+ * Классы дефектов, которые ловило ревью сдачи работы (alpha.84): без него
+ * (поток pair, исправления выпуска) их ищет каждый проход ревью выпуска.
+ */
+export const RELEASE_DEFECT_CLASSES_TEXT =
+  'Defect classes to search in every release round, everywhere they apply: tests weakened so that they pass without proving the behaviour — skipped, made conditional, or silently passing when the environment, a service or a setting is missing (a missing test environment must fail the run, not skip it); environment or config lookups that fall back to standard ports, default hosts or default services instead of failing when the setting is missing; untrusted input accepted without decoding or validating its content (for example an upload accepted by its container type or extension without a decodable image, a payload stored without validation). Each instance is a blocking finding with path, line and evidence.';
+
+/**
  * Угол второго независимого первого прохода раунда 1 ревью выпуска
  * (alpha.83): два прохода с одним запросом пропускали одни и те же дефекты.
  * Второй идёт по чек-листу договора выпуска и по известным классам дефектов.
@@ -967,30 +1173,77 @@ const words = (message: string) =>
   new Set(message.toLowerCase().match(/[\p{L}\p{N}_]{3,}/gu) ?? []);
 const norm = (x: string | null | undefined) =>
   x?.trim().replace(/^\.\//, '').toLowerCase() || undefined;
-/** Порог похожести сообщений (Жаккар по словам) при близких строках. */
+/** Порог похожести сообщений (Жаккар по словам) у находок без строки. */
 export const SAME_DEFECT_SIMILARITY = 0.5;
-/** Порог похожести при близких строках и том же правиле (ревью alpha.83 S2). */
-export const SAME_DEFECT_RULE_SIMILARITY = 0.3;
 /** Близкие строки одного файла: разница не больше. */
 export const SAME_DEFECT_LINES = 3;
 /** Похожесть, ниже которой текст поглощённой находки дописывается к оставленной. */
 const SAME_TEXT = 0.8;
 
-/** Похожесть двух сообщений: Жаккар по словам. */
-function similarity(a: string, b: string): number {
-  const x = words(a);
-  const y = words(b);
+/**
+ * Служебные слова (en/ru), которые не говорят о дефекте: у находок в близких
+ * строках общее «the» или «для» — не общий дефект (ревью alpha.84, раунд 2).
+ */
+const STOP_WORDS = new Set(
+  (
+    'the and for not but are was were has have had been can could will would should ' +
+    'its this that these those with when then than from into onto over under also only ' +
+    'any all does did doing done which while where what who how why there here their ' +
+    'они она оно его её для что как это эта эти при или если нет без уже так там тут ' +
+    'все всё был была были быть после перед когда чтобы только также ещё может'
+  ).split(' '),
+);
+/** Содержательные слова сообщения: `words` без служебных. */
+const contentWords = (message: string) =>
+  new Set([...words(message)].filter((w) => !STOP_WORDS.has(w)));
+
+/** Похожесть двух сообщений: Жаккар по словам (`content` — без служебных). */
+function similarity(a: string, b: string, content = false): number {
+  const x = content ? contentWords(a) : words(a);
+  const y = content ? contentWords(b) : words(b);
   const common = [...x].filter((w) => y.has(w)).length;
   const union = x.size + y.size - common;
   return union > 0 ? common / union : a.trim() === b.trim() ? 1 : 0;
 }
 
+/** Порог похожести сообщений находок в близких строках (Жаккар по словам). */
+export const SAME_PLACE_SIMILARITY = 0.05;
+/** Порог похожести правил находок в близких строках (Жаккар по словам правила). */
+export const SAME_PLACE_RULE_SIMILARITY = 0.5;
+
+/** Похожесть правил двух находок: Жаккар по словам правила; нет правила — 0. */
+function ruleSimilarity(a: string | null | undefined, b: string | null | undefined): number {
+  const x = new Set(a?.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+  const y = new Set(b?.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+  const common = [...x].filter((w) => y.has(w)).length;
+  const union = x.size + y.size - common;
+  return union > 0 ? common / union : 0;
+}
+
 /**
- * Один дефект в двух первых проходах (alpha.83): тот же ID находки; или тот
- * же путь, строки не дальше `SAME_DEFECT_LINES` и похожий текст (при том же
- * правиле — от `SAME_DEFECT_RULE_SIMILARITY`, иначе — от
- * `SAME_DEFECT_SIMILARITY`); без строки у одной из находок — тот же путь,
- * правило и похожий текст.
+ * Две находки в близких строках одного файла — один дефект (alpha.84): у
+ * сообщений есть общие содержательные слова (не служебные), и либо похожесть не ниже
+ * `SAME_PLACE_SIMILARITY` (второй проход пишет заголовок в одну фразу,
+ * первый — абзац о том же), либо правила совпадают или похожи
+ * (`SAME_PLACE_RULE_SIMILARITY`). Сообщения без единого общего слова — разные
+ * дефекты и при одном правиле: общее правило вроде `security` называет
+ * класс, а не дефект (ревью alpha.83 S2).
+ */
+function samePlaceDefect(a: ReviewResult['findings'][number], b: ReviewResult['findings'][number]) {
+  // Общие слова — содержательные: служебные («the», «для») дефект не называют.
+  const text = similarity(a.message, b.message, true);
+  if (text <= 0) return false;
+  return (
+    text >= SAME_PLACE_SIMILARITY || ruleSimilarity(a.rule, b.rule) >= SAME_PLACE_RULE_SIMILARITY
+  );
+}
+
+/**
+ * Один дефект в двух первых проходах: тот же ID находки; или тот же путь,
+ * строки не дальше `SAME_DEFECT_LINES` и похожий текст или правило
+ * (`samePlaceDefect`); без строки у одной из находок — тот же путь, правило
+ * и похожий текст (`SAME_DEFECT_SIMILARITY`). Другой путь и далёкие строки —
+ * разные дефекты.
  */
 export function sameDefect(
   subject: string,
@@ -1000,31 +1253,40 @@ export function sameDefect(
   if (findingId(subject, a) === findingId(subject, b)) return true;
   const path = norm(a.path);
   if (!path || path !== norm(b.path)) return false;
-  const rule = norm(a.rule);
-  const sameRule = rule !== undefined && rule === norm(b.rule);
-  const score = similarity(a.message, b.message);
-  // Общее правило одного файла само не сливает (ревью a83): и рядом, и с
-  // тем же правилом нужен похожий текст (ревью alpha.83 S2: две разные
-  // находки `security` в строках 10 и 12 — два дефекта).
   if (a.line != null && b.line != null)
-    return (
-      Math.abs(a.line - b.line) <= SAME_DEFECT_LINES &&
-      score >= (sameRule ? SAME_DEFECT_RULE_SIMILARITY : SAME_DEFECT_SIMILARITY)
-    );
-  return sameRule && score >= SAME_DEFECT_SIMILARITY;
+    return Math.abs(a.line - b.line) <= SAME_DEFECT_LINES && samePlaceDefect(a, b);
+  // Находка без строки с находкой со строкой (или обе без строки) сливается
+  // только по правилу и тексту: правило «строки рядом» к ней неприменимо.
+  const rule = norm(a.rule);
+  return (
+    rule !== undefined &&
+    rule === norm(b.rule) &&
+    similarity(a.message, b.message) >= SAME_DEFECT_SIMILARITY
+  );
 }
 
-/** Оставленная находка с текстом поглощённой, если тот заметно другой. */
+/**
+ * Оставленная находка с текстом поглощённой, если тот заметно другой, и с
+ * правилами обеих (alpha.84): исправляющий видит оба описания и оба правила.
+ */
 function absorb(
   kept: ReviewResult['findings'][number],
   other: ReviewResult['findings'][number],
 ): ReviewResult['findings'][number] {
+  const rules = [kept.rule, other.rule].flatMap((r) => (r?.trim() ? [r.trim()] : []));
+  const rule = rules
+    .filter((r, i) => rules.findIndex((x) => norm(x) === norm(r)) === i)
+    .join(' + ');
+  const withRule = rule ? { ...kept, rule } : kept;
   if (
     kept.message.includes(other.message.trim()) ||
     similarity(kept.message, other.message) >= SAME_TEXT
   )
-    return kept;
-  return { ...kept, message: `${kept.message}\nAlso reported by the other pass: ${other.message}` };
+    return withRule;
+  return {
+    ...withRule,
+    message: `${kept.message}\nAlso reported by the other pass: ${other.message}`,
+  };
 }
 
 /**

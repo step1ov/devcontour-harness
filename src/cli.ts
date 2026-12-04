@@ -43,6 +43,7 @@ import {
   type CliEnvelope,
   type ExecutionPolicy,
   harnessModeOf,
+  pairFlowOn,
 } from './contracts/index.ts';
 import { HARNESS_VERSION } from './package.ts';
 import { validateInputs } from './validate.ts';
@@ -121,9 +122,11 @@ import {
   leadSessionOpen,
   leadTtlMs,
   recordLeadCommand,
+  recordPairContinue,
   releaseDone,
   type LeadCommandArgs,
 } from './control/lead.ts';
+import { lastReleaseRecord, openBlocking } from './control/pair.ts';
 import { leadOutline } from './control/outline.ts';
 import { parseDurationFlag } from './control/duration.ts';
 import { readyNotRunning } from './control/lead-end-warning.ts';
@@ -520,6 +523,8 @@ const options = {
   model: { type: 'string' },
   draft: { type: 'string' },
   brief: { type: 'string' },
+  'owner-answers': { type: 'string' },
+  'continue-round': { type: 'boolean' },
   basis: { type: 'string' },
   contracts: { type: 'string' },
   requirements: { type: 'string', multiple: true },
@@ -619,7 +624,9 @@ const flagOwners = {
   json: ['guide'],
   draft: ['plan-check'],
   basis: ['plan-check'],
-  brief: ['plan-request', 'plan-check'],
+  brief: ['plan-request', 'plan-check', 'lead-drive'],
+  'owner-answers': ['lead-drive'],
+  'continue-round': ['lead-drive'],
   contracts: ['plan-request', 'plan-check'],
   requirements: ['plan-request'],
   'dry-run': ['worktree-cleanup'],
@@ -1209,14 +1216,14 @@ async function runUpdate(
 /** `init --harness-mode light|strict|thin` (alpha.69, thin — alpha.73): режим новой политики. */
 function harnessModeFlag(
   value: string | undefined,
-  /** `--thin-flow works|solo` (alpha.79): поток тонкого режима, только с `--harness-mode thin`. */
+  /** `--thin-flow works|solo|pair` (alpha.79, pair — alpha.84): поток тонкого режима, только с `--harness-mode thin`. */
   flow?: string,
 ): {
   harnessMode?: 'light' | 'strict' | 'thin';
-  thinFlow?: 'works' | 'solo';
+  thinFlow?: 'works' | 'solo' | 'pair';
 } {
-  if (flow !== undefined && flow !== 'works' && flow !== 'solo')
-    throw new HarnessError('INVALID_INPUT', '--thin-flow: ожидается works или solo', [
+  if (flow !== undefined && flow !== 'works' && flow !== 'solo' && flow !== 'pair')
+    throw new HarnessError('INVALID_INPUT', '--thin-flow: ожидается works, solo или pair', [
       { path: ['--thin-flow'], message: flow },
     ]);
   if (flow !== undefined && value !== 'thin')
@@ -1712,6 +1719,59 @@ async function run(
         ]);
       const maxSessions = count('max-sessions', 500);
       const idleSessions = count('idle-sessions', 20);
+      // Поток pair (alpha.84): постановка выпуска — старт без сессии ведущего.
+      if ((v.brief !== undefined || v['owner-answers'] !== undefined) && !pairFlowOn(b.policy))
+        throw new HarnessError(
+          'INVALID_INPUT',
+          '--brief и --owner-answers действуют только в потоке pair (harnessMode: thin, thinFlow: pair)',
+          [{ path: ['--brief'], message: v.brief ?? v['owner-answers'] ?? '' }],
+        );
+      if (v['owner-answers'] !== undefined && v.brief === undefined)
+        throw new HarnessError('INVALID_INPUT', '--owner-answers требует --brief', [
+          { path: ['--owner-answers'], message: v['owner-answers'] },
+        ]);
+      const pair =
+        v.brief === undefined
+          ? undefined
+          : {
+              brief: readText(v.brief, '--brief'),
+              briefPath: resolve(v.brief),
+              ...(v['owner-answers'] !== undefined
+                ? { answers: readText(v['owner-answers'], '--owner-answers') }
+                : {}),
+            };
+      if (pair && !pair.brief.trim())
+        throw new HarnessError('INVALID_INPUT', '--brief: пустая постановка', [
+          { path: ['--brief'], message: v.brief! },
+        ]);
+      // Продолжение выпуска pair после остановки драйвера (alpha.84): решение
+      // владельца — ещё одно поручение исправлений последнего раунда.
+      if (v['continue-round']) {
+        if (!pairFlowOn(b.policy) || b.policy.repositories.length !== 1)
+          throw new HarnessError(
+            'INVALID_INPUT',
+            '--continue-round действует только в потоке pair с одним репозиторием (harnessMode: thin, thinFlow: pair)',
+            [{ path: ['--continue-round'], message: 'true' }],
+          );
+        const h = open(state, binding(state, policyPath), false);
+        try {
+          const record = h.engine.read((view) =>
+            lastReleaseRecord(view, b.policy.repositories[0]!.id),
+          );
+          if (!record || !openBlocking(record).length)
+            throw new HarnessError(
+              'NOT_READY',
+              '--continue-round: в нынешнем выпуске нет раунда ревью выпуска с открытыми блокирующими находками — продолжать нечего',
+              [{ path: ['--continue-round'], message: record?.id ?? 'нет раунда' }],
+            );
+          const { recorded } = recordPairContinue(h.engine, record);
+          process.stderr.write(
+            `harness: lead drive: ${recorded ? 'записано решение владельца' : 'решение владельца уже записано'} — ещё одно поручение исправлений раунда ${record.round} (${record.id})\n`,
+          );
+        } finally {
+          h.close();
+        }
+      }
       const abort = new AbortController();
       const stop = () => abort.abort(new Error('Драйвер прерван сигналом'));
       process.once('SIGINT', stop);
@@ -1724,6 +1784,7 @@ async function run(
           baseDir: b.baseDir,
           agent: parseAgentTemplate(need('agent')),
           goals,
+          ...(pair ? { pair } : {}),
           harness: harnessInvocation(),
           ...optional('maxSessions', maxSessions),
           ...optional('idleSessions', idleSessions),

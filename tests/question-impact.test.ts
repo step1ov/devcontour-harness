@@ -21,6 +21,7 @@ import {
   inputPolicySchema,
   inputRequestSchema,
   leadAnswerBasis,
+  leadAnswerLimit,
   leadMayAnswer,
   leadAnswersRule,
   type InputFloor,
@@ -30,6 +31,7 @@ import {
 import { implementationOutputSchema } from '../src/agents/schemas.ts';
 import {
   evaluateInput,
+  gateQuestionOf,
   inputPolicyText,
   normalizeImplementation,
 } from '../src/engine/input-policy.ts';
@@ -221,7 +223,7 @@ test('alpha.55: ответ вне схемы — impact вне перечня с
   })!;
   assert.equal(ok.output.inputRequest?.impact, 'technical');
   // Область строкой или объектом не теряет минимум: технический вопрос о
-  // критической области ведущему не достаётся.
+  // критической области ведущему не достаётся (правило без областей ведущего).
   assert.equal(normalizedBasis({ ...question('technical'), affects: 'product' }), null);
   assert.equal(normalizedBasis({ ...question('technical'), affects: { product: true } }), null);
   assert.equal(normalizedBasis({ ...question('technical'), affects: ['Public API'] }), null);
@@ -247,7 +249,7 @@ test('alpha.55: политика — leadAnswers нужен maxSeverity или t
   assert.match(technical.ru, /меняют результат для пользователя.*— человеку/);
   assert.match(technical.en, /the lead decides technical questions/i);
   const both = leadAnswersRule({ leadAnswers: { technical: true, maxSeverity: 4 } });
-  assert.match(both.ru, /серьёзность не выше 4 из 10\. Вопросы, которые меняют результат/);
+  assert.match(both.ru, /серьёзность не выше 4 из 10\. .*Вопросы, которые меняют результат/);
   // Правило: технический без минимумов; пользовательский и критический — человек.
   const r = (impact: InputQuestion['impact'], floors: InputFloor[], effectiveSeverity = 8) => ({
     kind: 'question' as const,
@@ -549,4 +551,197 @@ test('alpha.55: doctor --policy называет правило ответов �
   assert.match(on.questions.line, /Технические вопросы/);
   cliDataSchemas.doctor.parse(on);
   assert.equal((await doctor(undefined, {})).questions, undefined);
+});
+
+/** Вопрос исполнителя о gate, который не проходит без коммита (как в пилоте). */
+const gateQuestion = (impact: 'technical' | 'user-visible' = 'technical'): InputQuestion => ({
+  question:
+    'Как разрешить противоречие самопроверки? `git diff --exit-code HEAD -- sdk/generated` возвращает 1 из-за новых контрактов, а коммиты запрещены.',
+  options: [
+    {
+      id: 'controller_check',
+      label: 'Проверить HEAD после коммита контроллера',
+      consequence: 'Контроллер выполняет исходный gate на своём коммите',
+      forUser: 'Для пользователей ничего не меняется.',
+    },
+    {
+      id: 'revise_precheck',
+      label: 'Уточнить поручение',
+      consequence: 'Ведущий согласует другую самопроверку',
+      forUser: 'Для пользователей ничего не меняется.',
+    },
+  ],
+  recommended: 'controller_check',
+  severity: 10,
+  rationale: 'Исключение изменило бы условие приёмки',
+  affects: ['acceptance'],
+  impact,
+});
+/** Правило облегчённого и тонкого режимов по умолчанию: у ведущего есть области. */
+const TECHNICAL_LIGHT = {
+  threshold: 7,
+  leadAnswers: { technical: true, technicalAreas: ['internal', 'migration'] as const },
+};
+const GATES = [
+  { id: 'unit', command: ['npm', 'test'] },
+  { id: 'sdk-consistency', command: ['git', 'diff', '--exit-code', 'HEAD', '--', 'sdk/generated'] },
+];
+
+/** Остановка вопросом через оценку controller (с gates репозитория). */
+function stoppedBy(q: InputQuestion, gates = GATES) {
+  const evaluation = evaluateInput(
+    { completed: false, inputRequest: q, assumptions: [] },
+    { threshold: 7, criticalPaths: [] },
+    [],
+    gates,
+  );
+  assert.equal(evaluation.decision.kind, 'stop');
+  const decision = evaluation.decision;
+  if (decision.kind !== 'stop') throw new Error('ожидалась остановка');
+  const rated = decision.question;
+  const env = engineOf(policyOf((p) => (p.inputPolicy = structuredClone(TECHNICAL_LIGHT))));
+  ready(env.engine, graphOf({ w: [] }));
+  const attempt = env.engine.claim('c1')!;
+  env.engine.fail(attempt.id, attempt.token, 'вопрос', {
+    kind: 'needs-input',
+    input: { ...outcome(q), question: { ...rated, mode: 'request' } },
+  });
+  const [request] = env.engine.inputRequests({ workId: 'w' });
+  return { ...env, request: request! };
+}
+
+test('alpha.84: вопрос о gate узнаётся по команде или по ID рядом со словом gate; вопрос о продукте — нет', () => {
+  assert.equal(gateQuestionOf(gateQuestion(), GATES), 'sdk-consistency');
+  const byId = {
+    ...question('technical'),
+    question: 'Gate unit падает на чужом тесте: чинить его или пропустить?',
+  };
+  assert.equal(gateQuestionOf(byId, GATES), 'unit');
+  // ID без слова gate или самопроверка — не вопрос о gate.
+  const product = {
+    ...question('technical'),
+    question: 'Показывать unit измерения рядом с ценой?',
+  };
+  assert.equal(gateQuestionOf(product, GATES), undefined);
+  // Короткая команда дословно не сравнивается.
+  assert.equal(
+    gateQuestionOf({ ...question(), question: 'Запустить ls?' }, [{ id: 'x', command: ['ls'] }]),
+    undefined,
+  );
+});
+
+test('alpha.84: технический вопрос о gate с affects acceptance — у ведущего, любой вариант; без gates — только рекомендованный', () => {
+  const gate = stoppedBy(gateQuestion());
+  assert.equal(gate.request.gate, 'sdk-consistency', 'controller записал gate вопроса');
+  assert.deepEqual(gate.request.floors, ['declared']);
+  assert.equal(leadAnswerBasis(gate.request, TECHNICAL_LIGHT), 'technical');
+  assert.equal(leadAnswerLimit(gate.request, TECHNICAL_LIGHT), undefined);
+  assert.equal(
+    gate.engine.answerInput(
+      gate.request.id,
+      {
+        text: 'Уточнить',
+        optionId: 'revise_precheck',
+        actor: { kind: 'lead' },
+        reason: 'gate сверяет с HEAD',
+      },
+      1,
+    ).changed,
+    true,
+  );
+  // Тот же вопрос без распознанного gate: ведущий — только рекомендованным вариантом.
+  const plain = stoppedBy(gateQuestion(), []);
+  assert.equal(plain.request.gate, undefined);
+  assert.equal(leadAnswerBasis(plain.request, TECHNICAL_LIGHT), 'technical');
+  assert.equal(leadAnswerLimit(plain.request, TECHNICAL_LIGHT), 'recommended');
+  assert.equal(
+    code(() =>
+      plain.engine.answerInput(
+        plain.request.id,
+        { text: 'Уточнить', optionId: 'revise_precheck', actor: { kind: 'lead' }, reason: 'r' },
+        1,
+      ),
+    ),
+    'OPERATOR_ANSWER_REQUIRED',
+  );
+  assert.equal(
+    plain.engine.answerInput(
+      plain.request.id,
+      { text: 'Да', optionId: 'controller_check', actor: { kind: 'lead' }, reason: 'r' },
+      1,
+    ).changed,
+    true,
+  );
+  // Без рекомендации — человеку.
+  const none = stoppedBy({ ...gateQuestion(), recommended: null }, []);
+  assert.equal(leadAnswerBasis(none.request, TECHNICAL_LIGHT), null);
+  // Вопрос о gate, который меняет результат для пользователя, — человеку.
+  const visible = stoppedBy(gateQuestion('user-visible'));
+  assert.equal(visible.request.gate, 'sdk-consistency');
+  assert.equal(leadAnswerBasis(visible.request, TECHNICAL_LIGHT), null);
+  // Изменённый критический путь — человеку и для вопроса о gate.
+  assert.equal(
+    leadAnswerBasis({ ...gate.request, floors: ['declared', 'critical-path'] }, TECHNICAL_LIGHT),
+    null,
+  );
+  // Без согласия политики на технические ответы и без областей ведущего
+  // (строгий режим, пустой список) — прежнее правило: человеку.
+  assert.equal(leadAnswerBasis(gate.request, {}), null);
+  assert.equal(leadAnswerBasis(gate.request, TECHNICAL), null);
+  assert.equal(
+    leadAnswerBasis(gate.request, { leadAnswers: { technical: true, technicalAreas: [] } }),
+    null,
+  );
+  for (const e of [gate, plain, none, visible]) e.store.close();
+});
+
+test('alpha.84 review: gate question naming API or product stays with the owner; gate id must be near the word in the question', () => {
+  // Пример ревью: вопрос называет gate, но выбор задевает API и продукт.
+  const api: InputQuestion = {
+    ...gateQuestion(),
+    question: 'Gate unit ждёт 404 для удалённой записи, а поручение — 410: какой код отдавать?',
+    affects: ['api', 'product'],
+  };
+  const owner = stoppedBy(api);
+  assert.equal(owner.request.gate, 'unit');
+  assert.equal(leadAnswerBasis(owner.request, TECHNICAL_LIGHT), null);
+  // Даже если API — область ведущего: продукт и API у человека.
+  const withApi = {
+    threshold: 7,
+    leadAnswers: { technical: true, technicalAreas: ['internal', 'api'] as const },
+  };
+  assert.equal(leadAnswerBasis(owner.request, withApi), null);
+  // Вопрос о gate, задевший API из областей ведущего, — уже не только о gate:
+  // без предела ответа он не у ведущего (только правило «поведение прежнее»).
+  assert.equal(
+    leadAnswerLimit(
+      { ...owner.request, question: { ...api, affects: ['acceptance', 'api'] } },
+      withApi,
+    ),
+    'recommended',
+  );
+  // Чистый вопрос об определении gate — ведущему, любым вариантом.
+  const pure: InputQuestion = {
+    ...gateQuestion(),
+    question:
+      'Gate unit падает на чужом тесте вне области поручения: чинить его или сузить самопроверку?',
+    affects: ['acceptance', 'internal'],
+  };
+  const lead = stoppedBy(pure);
+  assert.equal(lead.request.gate, 'unit');
+  assert.equal(leadAnswerBasis(lead.request, TECHNICAL_LIGHT), 'technical');
+  assert.equal(leadAnswerLimit(lead.request, TECHNICAL_LIGHT), undefined);
+  // ID далеко от слова gate — не вопрос о gate.
+  const far = {
+    ...question('technical'),
+    question: 'Gate падает: показывать ли пользователю цену за одну штуку, то есть за unit товара?',
+  };
+  assert.equal(gateQuestionOf(far, GATES), undefined);
+  // Gate, названный только в основании, — не вопрос о gate.
+  const rationaleOnly = {
+    ...question('technical'),
+    rationale: 'gate unit и `npm test` здесь ни при чём',
+  };
+  assert.equal(gateQuestionOf(rationaleOnly, GATES), undefined);
+  for (const e of [owner, lead]) e.store.close();
 });

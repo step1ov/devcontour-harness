@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { leadDriveActive, markReleaseReview } from './detach.ts';
 import {
   executionDigest,
+  pairFlowOn,
   API_VERSION,
   HarnessError,
   WORKSPACE_OWNER,
@@ -36,6 +37,8 @@ import {
   type WorkflowJob,
   type AttemptState,
   INPUT_SOURCE_KIND,
+  inputSourceId,
+  type ContextSourceEntry,
   latestAnswer,
   strictSandbox,
   pausedByLead,
@@ -402,8 +405,13 @@ export class Harness {
     if (input.kind === 'contract') await this.assertContract(input.contract);
     // Закреплённый контекст плана: проверенный снимок с каждым нужным
     // источником, иначе — отказ до вызова; его digest — часть основания раунда.
+    // Применённые ответы графа — и в ревью плана (alpha.84): снимок источника
+    // без них (`source-snapshot` после ответа) иначе проходил раунд, после
+    // которого run всё равно переносил ответы и проводил ещё один.
     const context =
-      input.kind === 'plan' ? this.planContext(input.graph, input.context) : undefined;
+      input.kind === 'plan'
+        ? this.planContext(input.graph, this.withAppliedInputs(input.graph.id, input.context))
+        : undefined;
     const repo = this.policy.repositories[0]!;
     // Номер следующего раунда — от последнего записанного, а не от числа записей:
     // раунды хоста до harness сдвигают нумерацию, и каталог по числу записей
@@ -1071,17 +1079,37 @@ export class Harness {
    * согласования — это тот же действующий снимок, а не изменение контекста.
    * Иначе — переданный снимок с перенесёнными в него применёнными ответами
    * (новый снимок: новое ревью плана видит их вместе с правкой).
+   *
+   * Новая редакция графа (alpha.84: `source-snapshot` после ответа) приходит
+   * без согласования: источники ответов тогда берутся из оснований
+   * применённых запросов работ графа (`target.contextDigest`). Прежде снимок
+   * без них становился действующим, а ответ — устаревшим (`input.stale`,
+   * context) с лишними раундами ревью плана.
    */
   private withAppliedInputs(graphId: string, context: ContextSnapshot | undefined) {
     const approved = this.contextOf(graphId);
-    if (!approved) return context;
-    const applied = this.engine.read((v) =>
-      approved.sources.filter(
-        (s) =>
-          s.kind === INPUT_SOURCE_KIND &&
-          !this.engine.unappliedInputs(v, { ...approved, sources: [s] }).length,
-      ),
-    );
+    const applied = this.engine.read((v) => {
+      const still = (s: ContextSourceEntry) =>
+        s.kind === INPUT_SOURCE_KIND &&
+        !this.engine.unappliedInputs(v, { apiVersion: API_VERSION, sources: [s], missing: [] })
+          .length;
+      const out = new Map<string, ContextSourceEntry>();
+      for (const s of approved?.sources ?? []) if (still(s)) out.set(s.id, s);
+      for (const { value: r } of v.locals('input-requests')) {
+        if (r.lifecycle !== 'applied' || !r.target?.contextDigest) continue;
+        if (v.work(r.workId)?.graphId !== graphId || out.has(inputSourceId(r.id))) continue;
+        const source = v
+          .local('context-snapshots', WORKSPACE_OWNER, r.target.contextDigest)
+          ?.sources.find((s) => s.id === inputSourceId(r.id));
+        if (source && still(source)) out.set(source.id, source);
+      }
+      // Применённый ответ — действующий (как `withInput`): источник того же ID
+      // в переданном снимке с другим содержанием — прежняя копия ответа (новый
+      // ответ сделал бы запрос неприменённым, и источника здесь бы не было).
+      return [...out.values()].filter(
+        (s) => !context?.sources.some((c) => c.id === s.id && c.digest === s.digest),
+      );
+    });
     if (!applied.length) return context;
     const carried = applied.reduce<ContextSnapshot | undefined>(
       (snapshot, entry) => withInput(snapshot, entry),
@@ -1091,7 +1119,9 @@ export class Harness {
     // они переносятся в него, и новый снимок проходит обычное ревью плана
     // вместе с ними — иначе правка контекста молча вернула бы ответ в
     // «ждёт применения».
-    return carried && canonicalContextDigest(carried) === canonicalContextDigest(approved)
+    return approved &&
+      carried &&
+      canonicalContextDigest(carried) === canonicalContextDigest(approved)
       ? approved
       : carried;
   }
@@ -1269,7 +1299,11 @@ export class Harness {
       graph.policyDigest !== executionDigest(this.policy) ||
       contextChanged
     ) {
-      if (this.policy.approvalMode === 'agent') {
+      if (this.policy.approvalMode === 'agent' && pairFlowOn(this.policy) && !context)
+        // Поток pair (alpha.84): ревью плана нет — постановка выпуска
+        // становится поручением исполнителя как есть; проверка — раунд выпуска.
+        this.engine.approve(graph.id, 'agent');
+      else if (this.policy.approvalMode === 'agent') {
         const record = await this.review({
           kind: 'plan',
           graph: input.graph,

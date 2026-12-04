@@ -9,6 +9,7 @@ import type {
 } from '../contracts/index.ts';
 import { pinnedBytes } from '../contracts/index.ts';
 import { inputPolicyText } from './input-policy.ts';
+import { controllerChecksWriterText } from '../verification/controller-checks.ts';
 
 /** Предыдущие попытки поручения с находками ревью: исполнитель адресует каждую открытую. */
 export function previousAttempts(attempts: AttemptState[], current: string) {
@@ -299,6 +300,8 @@ export function prompt(input: {
       : '',
     'Gates that prove this work: ' + JSON.stringify(input.gates),
     review ? '' : WRITER_SELF_CHECK_TEXT,
+    // Gates, которые сверяют с коммитом (alpha.84): самопроверка их не повторяет дословно.
+    review ? '' : (controllerChecksWriterText(input.gates) ?? ''),
     review ? '' : ATTEMPT_ENV_WRITER_TEXT,
     review ? '' : GATE_OUTPUTS_WRITER_TEXT,
     review ? '' : PLAIN_CHECKOUT_WRITER_TEXT,
