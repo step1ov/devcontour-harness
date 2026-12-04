@@ -23,17 +23,20 @@ $H agent drive --brief brief.md [--owner-answers answers.md] [--base <ref>] \
   agent commits itself; anything left uncommitted is committed by the
   harness before the review («harness: commit the agent's uncommitted
   changes»). Nothing is pushed.
-- **First prompt:** the brief, the owner's answers, the brief's frame
-  conditions (its «Ограничения», «как раньше», «Готово, когда» sections)
-  restated, the gates with their commands, and the rules: commit when the
-  brief is done, do not change areas the brief forbids, ask the owner with a
-  `harness-question` block only for a product decision.
+- **First prompt:** the brief, the owner's answers, a frame section (the
+  flow's rules, the release frame rule and the frame conditions extracted
+  from the brief: its «не трогать», «Ограничения», «Готово, когда» items
+  and «как раньше» lines), the gates with their commands, and the rules:
+  commit when the brief is done, do not change areas the brief forbids, ask
+  the owner with a `harness-question` block only for a product decision.
 - **Rounds.** After each turn the harness runs `review-release` on
   `base..HEAD` of the branch (full gates in parallel with the review passes;
   the contract comes from the `--brief` and `--owner-answers` files, their
   sha256 recorded in the round). Blocking findings, red gates included, go
-  back to **the same agent session** (resume) as one message with the frame
-  conditions repeated. Notes stay in the round record only.
+  back to **the same agent session** (resume) as one message with the same
+  frame section (plus whatever the brief's frame sections add to the
+  extracted conditions; the owner's answer message carries it too). Notes
+  stay in the round record only.
 - **Stops for the owner (exit 20):** the round cap (`release.maxRounds`,
   default **3** in this flow) is reached with blocking findings; a round
   brought more new blocking findings than it closed; the agent asked a
@@ -43,8 +46,10 @@ $H agent drive --brief brief.md [--owner-answers answers.md] [--base <ref>] \
   session.
 - **Release done is automatic:** when a round is approved the harness
   fast-forwards the target ref to the branch HEAD (compare-and-swap), tears
-  down the compose projects whose working directory is inside the agent's
-  worktree, removes the worktree and keeps the branch. Exit 0.
+  down the docker stacks of this state directory (the same teardown as
+  `release done`; the agent's worktree lies under the state directory),
+  removes the worktree and keeps the branch. Exit 0. Every drive exit runs
+  the same teardown.
 - **Other exits:** 21 no progress (a turn without commits, the same HEAD as
   the previous round, or a refused review — rerun to retry), 23 agent error
   (the agent CLI failed; the turn log is under `<state>/agent/<id>/turns/N`;
