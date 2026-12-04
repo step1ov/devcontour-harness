@@ -1,5 +1,8 @@
-/* eslint-disable @typescript-eslint/no-explicit-any --
- * Тест правит JSON политики примера как есть; форму проверяет схема политики.
+/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-member-access,
+   @typescript-eslint/no-unsafe-argument, @typescript-eslint/no-unsafe-call,
+   @typescript-eslint/no-unsafe-return --
+ * Тест правит JSON политики примера как есть и строит записи раундов
+ * частично; форму проверяют схемы политики, цикла и представления.
  */
 /**
  * 0.1.0-alpha.85, поток agent (`harness agent drive`): одна сессия агента
@@ -195,7 +198,7 @@ function fixture(patch: (p: Record<string, any>) => void = () => {}) {
       brief: readInputFile(briefPath, '--brief'),
       harness: ['false'],
       review: port,
-      doctor: async () => ({ ok: true, detail: 'ok' }),
+      doctor: () => Promise.resolve({ ok: true, detail: 'ok' }),
       agent: [process.execPath, fakeAgent],
       env: { ...process.env, AGENT_SCENARIO: agentScenario, HARNESS_SECRET_HINT: 'x' },
       docker,
@@ -288,11 +291,11 @@ test('alpha.85 Z: один одобренный раунд — выпуск го
   );
   assert.ok(record, 'запись раунда в состоянии');
   assert.equal(codeReviewRecordSchema.safeParse(record).success, true);
-  assert.deepEqual(record!.inputs, [
+  assert.deepEqual(record.inputs, [
     { kind: 'brief', path: f.briefPath, sha256: sha256(BRIEF), bytes: Buffer.byteLength(BRIEF) },
   ]);
-  assert.equal(record!.head, head);
-  assert.equal(record!.base, f.base);
+  assert.equal(record.head, head);
+  assert.equal(record.base, f.base);
   // Замеры (Z8): ход агента, раунд, токены агента.
   assert.equal(data.timings.turns.length, 1);
   assert.equal(data.timings.rounds.length, 1);
@@ -542,7 +545,7 @@ test('alpha.85 Z: NOT_READY — doctor, несколько репозитори�
     });
   const f = fixture();
   await notReady(
-    f.drive({ doctor: async () => ({ ok: false, detail: 'gate unit: missing tool' }) }),
+    f.drive({ doctor: () => Promise.resolve({ ok: false, detail: 'gate unit: missing tool' }) }),
     /doctor не прошёл.*gate unit: missing tool/,
   );
   assert.equal(f.agentCalls(), 0);
