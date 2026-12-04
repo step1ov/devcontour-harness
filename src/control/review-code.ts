@@ -261,7 +261,8 @@ export const environmentGateFinding = (
  * gate вне набора закрывается) и итог для записи.
  */
 export interface CleanEnvOutcome {
-  set: string[];
+  /** Нет — сбой прохода: набор неизвестен, прежние находки держатся. */
+  set?: string[];
   findings: {
     gate: string;
     severity: 'blocking' | 'note';
@@ -1150,7 +1151,7 @@ export async function reviewBranch(
         // изменился, запасного сценария нет); отказ прохода — держится.
         if (f.rule!.startsWith(CLEAN_ENV_RULE_PREFIX)) {
           const gate = f.rule!.slice(CLEAN_ENV_RULE_PREFIX.length);
-          if (!cleanRun) return f;
+          if (!cleanRun?.set) return f;
           if (!cleanRun.set.includes(gate))
             return {
               ...f,

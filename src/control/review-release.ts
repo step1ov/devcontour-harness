@@ -375,12 +375,25 @@ export async function reviewRelease(
     ...(mergeBase ? { mergeBase } : {}),
     full: gates,
     signal: AbortSignal.any([
-      withTimeout(input.signal, fullGatesBudgetMs(ctx.policy, repo) * 2),
+      ...(input.signal ? [input.signal] : []),
       stop.signal,
       cleanStop.signal,
     ]),
-  });
-  clean.catch(() => undefined);
+  }).catch(
+    // Сбой прохода (не провал gate): без находок и без набора — прежние
+    // находки прохода держатся как были.
+    (e: unknown): CleanEnvOutcome => ({
+      findings: [],
+      unknown: [],
+      cleanEnv: {
+        gates: [],
+        passed: false,
+        durationMs: 0,
+        error: (e instanceof Error ? e.message : String(e)).slice(0, 2000),
+        passedGates: [],
+      },
+    }),
+  );
   try {
     return await reviewBranch(
       ctx,
@@ -577,7 +590,10 @@ async function cleanPass(
   const ids = fallback.length ? fallback.map((g) => g.id) : cleanEnvGatesOf(ctx.policy, repo);
   if (!ids.length) return { set: [], findings: [], unknown };
   const started = Date.now();
-  const head = await cleanRun(ctx, repo, fallback, o.sha, ids, o.signal);
+  // Предел прохода — от его начала (после полного прогона): голова и
+  // merge-base, по пределу полного прогона на каждый.
+  const signal = withTimeout(o.signal, fullGatesBudgetMs(ctx.policy, repo) * 2);
+  const head = await cleanRun(ctx, repo, fallback, o.sha, ids, signal);
   if ('error' in head || head.run.interrupted)
     return {
       set: ids,
@@ -611,7 +627,7 @@ async function cleanPass(
       .map((g) => g.gate)
       .filter((id) => !fallbackIds.has(id) || baseFallback.some((b) => b.id === id));
     const r = present.length
-      ? await cleanRun(ctx, repo, baseFallback, o.mergeBase, present, o.signal)
+      ? await cleanRun(ctx, repo, baseFallback, o.mergeBase, present, signal)
       : undefined;
     if (!r || (!('error' in r) && !r.run.interrupted))
       baseRun = {
