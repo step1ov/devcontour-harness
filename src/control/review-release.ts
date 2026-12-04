@@ -368,32 +368,39 @@ export async function reviewRelease(
   gates?.catch(() => undefined);
   // Проход в чистом окружении (alpha.85, R3): после полного прогона (или
   // сразу, если годный прогон уже есть), параллельно с проходами reviewer.
+  // Начинает его обзор — только после сверки с прежним одобренным раундом
+  // (ревью R2-S1): возвращённый прежний раунд прохода не запускает, и в
+  // фоне после выхода ничего не остаётся.
   const cleanStop = new AbortController();
-  const mergeBase = await git(path, 'merge-base', base, sha).catch(() => undefined);
-  const clean = cleanPass(ctx, repo, {
-    sha,
-    ...(mergeBase ? { mergeBase } : {}),
-    full: gates,
-    signal: AbortSignal.any([
-      ...(input.signal ? [input.signal] : []),
-      stop.signal,
-      cleanStop.signal,
-    ]),
-  }).catch(
-    // Сбой прохода (не провал gate): без находок и без набора — прежние
-    // находки прохода держатся как были.
-    (e: unknown): CleanEnvOutcome => ({
-      findings: [],
-      unknown: [],
-      cleanEnv: {
-        gates: [],
-        passed: false,
-        durationMs: 0,
-        error: (e instanceof Error ? e.message : String(e)).slice(0, 2000),
-        passedGates: [],
-      },
-    }),
-  );
+  let clean: Promise<CleanEnvOutcome> | undefined;
+  const startClean = () =>
+    (clean ??= (async () => {
+      const mergeBase = await git(path, 'merge-base', base, sha).catch(() => undefined);
+      return cleanPass(ctx, repo, {
+        sha,
+        ...(mergeBase ? { mergeBase } : {}),
+        full: gates,
+        signal: AbortSignal.any([
+          ...(input.signal ? [input.signal] : []),
+          stop.signal,
+          cleanStop.signal,
+        ]),
+      });
+    })().catch(
+      // Сбой прохода (не провал gate): без находок и без набора — прежние
+      // находки прохода держатся как были.
+      (e: unknown): CleanEnvOutcome => ({
+        findings: [],
+        unknown: [],
+        cleanEnv: {
+          gates: [],
+          passed: false,
+          durationMs: 0,
+          error: (e instanceof Error ? e.message : String(e)).slice(0, 2000),
+          passedGates: [],
+        },
+      }),
+    ));
   try {
     return await reviewBranch(
       ctx,
@@ -419,7 +426,7 @@ export async function reviewRelease(
           };
         },
         ...(gates ? { gates } : {}),
-        clean,
+        clean: startClean,
         ...(input.subject ? { subject: input.subject } : {}),
         // Поток pair (alpha.84, решение владельца): ревью сдачи не было, меток
         // у поручений драйвера нет — второй проход ревью выпуска строгий
@@ -457,9 +464,14 @@ export async function reviewRelease(
     // Проход в чистом окружении не нужен раунду, которого не будет: он
     // прерывается, и его дерево и стек убираются до выхода (N1).
     cleanStop.abort();
-    await clean.catch(() => undefined);
+    await clean?.catch(() => undefined);
     if (failed && stop.signal.aborted) throw failed;
     throw error;
+  } finally {
+    // Ни один путь выхода не оставляет проход в фоне (ревью R2-S1): начатый
+    // и не дождавшийся обзором — прерван и дождан (дерево и стек убраны).
+    cleanStop.abort();
+    await clean?.catch(() => undefined);
   }
 }
 

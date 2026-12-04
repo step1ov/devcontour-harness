@@ -12,7 +12,14 @@ import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { digestOf, type CodeReviewRecord } from '../src/contracts/index.ts';
@@ -564,6 +571,48 @@ test('alpha.85 R3 (ревью B-B1): красный в чистом окруже
   assert.ok(note.message.startsWith(OUTSIDE_RELEASE_NOTE + ':'), note.message);
   assert.deepEqual(r1.cleanEnv?.preexisting, ['unit']);
   assert.equal(r1.approved, true, r1.summary);
+});
+
+test('ревью R2-S1: одобренный прежний раунд возвращается без прохода в чистом окружении — ни прогона в фоне, ни дерева', async () => {
+  const runs = (f: { scenarioPath: string }) => {
+    try {
+      return readFileSync(f.scenarioPath + '.runs', 'utf8').length;
+    } catch {
+      return 0;
+    }
+  };
+  const f = fixture((p) => {
+    p.release.cleanEnvGates = ['unit'];
+    p.repositories[0].gates[0].command = [
+      process.execPath,
+      '-e',
+      `require('fs').appendFileSync(process.env.FIXTURE_SCENARIO + '.runs', 'x'); ${junit('<testcase classname="app" name="ok"/>')}`,
+    ];
+  });
+  ready(f.engine, graphOf({ a: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({ reviewer: verdict(true) });
+  const r1 = await f.review();
+  assert.equal(r1.approved, true, r1.summary);
+  assert.deepEqual(r1.cleanEnv && { gates: r1.cleanEnv.gates, passed: r1.cleanEnv.passed }, {
+    gates: ['unit'],
+    passed: true,
+  });
+  const gatesAt = () => readdirSync(join(f.dir, 'gates-at')).length;
+  const before = { dirs: gatesAt(), runs: runs(f) };
+  assert.equal(before.runs, 2, 'полный прогон и проход в чистом окружении');
+
+  const r2 = await f.review();
+  assert.equal(r2.round, r1.round, 'прежний одобренный раунд');
+  assert.equal(r2.approved, true);
+  // Проход, оставленный в фоне, успел бы создать каталог прогона и исполнить gate.
+  await new Promise((resolve) => setTimeout(resolve, 750));
+  assert.deepEqual({ dirs: gatesAt(), runs: runs(f) }, before, 'проход не начат');
+  const trees = f
+    .git('worktree', 'list', '--porcelain')
+    .split('\n')
+    .filter((l) => l.startsWith('worktree '));
+  assert.equal(trees.length, 1, trees.join('\n'));
 });
 
 test('alpha.85 I3: запасные gates чистого прохода — сценарии check/test корневого package.json, менеджер по packageManager или lockfile', () => {

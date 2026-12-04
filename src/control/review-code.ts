@@ -185,8 +185,11 @@ export interface ReleaseContract {
    * Проход в чистом окружении (alpha.85, R3): после полного прогона (или
    * сразу при годном прежнем), параллельно с проходами; его находки —
    * раунда. Обещание не отказывает (отказ прохода — в `cleanEnv.error`).
+   * Запуск — функция: обзор начинает проход только после сверки с прежним
+   * одобренным раундом (ревью R2-S1), возвращённый прежний раунд прохода
+   * не оставляет.
    */
-  clean?: Promise<CleanEnvOutcome>;
+  clean?: () => Promise<CleanEnvOutcome>;
 }
 
 /** Правило находки провалившегося gate раунда выпуска: `controller-gate:<id>`. */
@@ -535,6 +538,8 @@ export async function reviewBranch(
       `Обзор ${repo.id}: открытых находок больше предела ${REVIEW_ITEMS_LIMIT}; нового вызова нет`,
     );
   const round = before + 1;
+  // Проход в чистом окружении (ревью R2-S1): только для нового раунда.
+  const cleanStarted = release?.clean?.();
   // Раунд 2+ ревью выпуска (alpha.82, P16a-1): изменения с head прошлого
   // раунда — исправления его находок — отдельным разделом. В пилоте первая
   // правка ввела новую настройку и не дописала её в пример окружения,
@@ -977,7 +982,7 @@ export async function reviewBranch(
   const reviewMs = Date.now() - reviewStarted;
   // Полный прогон gates, шедший параллельно с проходами (alpha.84, A4).
   const gatesRun = release?.gates ? await release.gates : undefined;
-  const cleanRun = release?.clean ? await release.clean : undefined;
+  const cleanRun = cleanStarted ? await cleanStarted : undefined;
   // Находки controller этого раунда: явный ID (провал gate — по gate, пропуск
   // настройки — по переменной и месту), не по тексту: тот же провал с другим
   // выводом — та же находка.
