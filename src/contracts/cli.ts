@@ -2088,6 +2088,20 @@ export const cliCommands = {
         description:
           'Каталог журналов: session-N.prompt.md, session-N.out (stdout), session-N.err (stderr)',
       },
+      {
+        name: '--brief',
+        value: 'path',
+        required: false,
+        description:
+          'Только thinFlow: pair (alpha.84): постановка выпуска. Работ в состоянии нет, репозиторий один и настроен (test gate, doctor без problems) — драйвер сам регистрирует поручение по постановке (критерии — из её раздела Acceptance или пунктов списков) в .harness/work рядом с политикой и запускает run --detach без сессии ведущего и ревью плана; smoke --writer-probe идёт параллельно, его провал снимает run и будит ведущего. Иначе (первая настройка) — ведущий, как обычно',
+      },
+      {
+        name: '--owner-answers',
+        value: 'path',
+        required: false,
+        description:
+          'Только с --brief: ответы владельца на вопросы о постановке — в цель поручения и в постановку выпуска',
+      },
     ],
     refusals: ['NOT_FOUND', 'INVALID_INPUT'],
   },

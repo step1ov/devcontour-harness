@@ -60,6 +60,13 @@ export function soloWriterText(
 }
 
 /**
+ * Исправление находки — по классу (alpha.84, поток pair): тот же дефект в
+ * других местах выпуска следующий раунд ревью выпуска найдёт снова.
+ */
+export const PAIR_SAME_CLASS_TEXT =
+  'For every finding, fix the defect by class, not only at the cited line: find the same class of defect everywhere else in the release (other files, routes, settings, tables and places of the same kind) and fix each instance in this handover. A test you weaken, skip or bypass with a fallback does not fix a finding.';
+
+/**
  * Правило потока pair (alpha.84) в запросе новой сессии: нить solo, но сдача
  * — коммит и слияние без gates и без ревью сдачи; полный прогон gates и
  * ревью — у раунда выпуска, его находки приходят в эту же сессию.

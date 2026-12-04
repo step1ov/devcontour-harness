@@ -19,7 +19,10 @@ import {
   handoverReviewOn,
   pairReleaseRounds,
   policyIssues,
+  WORKSPACE_OWNER,
 } from '../src/contracts/index.ts';
+import { pairFixGraph, pairRoundDecision } from '../src/control/pair.ts';
+import { PAIR_SAME_CLASS_TEXT, RELEASE_FIX_SETTING_TEXT } from '../src/thin/prompt.ts';
 import { modeReport } from '../src/control/doctor.ts';
 import { runResult } from '../src/engine/result.ts';
 import { resultProblems } from '../src/verification/acceptance.ts';
@@ -242,4 +245,90 @@ test('pair: правило сдачи, политика и doctor', () => {
   assert.match(modeReport(pair).lineEn, /pair flow/);
   assert.match(modeReport(pair).lineEn, /at most 4 release rounds/);
   assert.match(modeReport(solo).line, /поток solo/);
+});
+
+test('pair: находки раунда выпуска — поручение исправлений продолжает ту же сессию исполнителя без ревью и gates', async () => {
+  const ctx = flow('pair', {
+    second: false,
+    scenario: {
+      writer: [rec(implement()), rec(implement({ 'src/greet.js': wrong }))],
+      reviewer: approve(),
+    },
+  });
+  await ctx.run();
+  const [a] = ctx.attempts('add-greeting');
+  assert.equal(a!.status, 'succeeded', a!.error);
+  // Раунд ревью выпуска на принятой цели с блокирующей находкой.
+  const head = ctx.head();
+  const digest = (c: string) => c.repeat(64);
+  const record = {
+    id: 'release-round-1',
+    kind: 'release' as const,
+    acceptance: false as const,
+    subject: digest('a'),
+    repositoryId: ctx.policy.repositories[0]!.id,
+    role: 'developer',
+    refs: { base: head, head },
+    base: head,
+    head,
+    mergeBase: head,
+    files: [],
+    filesTotal: 0,
+    commits: 0,
+    diffDigest: digest('b'),
+    round: 1,
+    at: new Date().toISOString(),
+    approved: false,
+    summary: 'blockers',
+    authorRuntime: 'claude' as const,
+    reviewerRuntime: 'codex' as const,
+    sameVendor: false,
+    reviewerBinding: digest('c'),
+    findings: [
+      {
+        id: digest('d'),
+        severity: 'blocking' as const,
+        message: 'PORT falls back to 3000 when unset',
+        path: 'src/greet.js',
+        line: 1,
+        status: 'open' as const,
+        openedIn: 1,
+        changedIn: 1,
+      },
+    ],
+    artifact: 'release-review.md',
+  };
+  ctx
+    .h()
+    .store.transact('lead.recorded', (tx) =>
+      tx.putLocal('code-reviews', WORKSPACE_OWNER, record.id, record),
+    );
+  const decision = ctx.h().engine.read((v) => pairRoundDecision(v, ctx.policy, head));
+  assert.equal(decision.kind, 'fix');
+  const fix = decision.kind === 'fix' ? decision.graph : pairFixGraph(ctx.policy, record);
+  // Неверная реализация в исправлении прошла бы только без gates на сдаче.
+  await ctx.h().run({ graph: fix, author: 'claude' });
+  const workId = fix.orders[0]!.id;
+  const [b] = ctx.attempts(workId);
+  assert.equal(b!.status, 'succeeded', b!.error);
+  assert.equal(
+    ctx.h().engine.read((v) => v.local('work-seen', WORKSPACE_OWNER, workId)?.releaseFix),
+    'release-round-1',
+    'исправление выпуска',
+  );
+  assert.equal(b!.writerSession?.mode, 'resumed', 'продолжение той же сессии');
+  assert.equal(b!.writerSession?.id, a!.writerSession?.id);
+  assert.equal(b!.worktree, a!.worktree);
+  assert.equal(
+    b!.evidence.some((e) => e.kind === 'review' || e.kind === 'test'),
+    false,
+    'ни ревью, ни gates на сдаче',
+  );
+  assert.equal(ctx.calls('codex', 'reviewer'), 0, 'ни ревью плана исправлений, ни ревью сдачи');
+  const next = ctx.prompt(1);
+  assert.match(next, /Your previous work order add-greeting was accepted and merged/);
+  assert.match(next, /PORT falls back to 3000 when unset/);
+  assert.match(next, /src\/greet\.js:1/);
+  assert.ok(next.includes(PAIR_SAME_CLASS_TEXT), '«тот же класс — везде»');
+  assert.ok(next.includes(RELEASE_FIX_SETTING_TEXT), '«настройку — во все места»');
 });

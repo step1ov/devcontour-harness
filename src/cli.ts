@@ -43,6 +43,7 @@ import {
   type CliEnvelope,
   type ExecutionPolicy,
   harnessModeOf,
+  pairFlowOn,
 } from './contracts/index.ts';
 import { HARNESS_VERSION } from './package.ts';
 import { validateInputs } from './validate.ts';
@@ -520,6 +521,7 @@ const options = {
   model: { type: 'string' },
   draft: { type: 'string' },
   brief: { type: 'string' },
+  'owner-answers': { type: 'string' },
   basis: { type: 'string' },
   contracts: { type: 'string' },
   requirements: { type: 'string', multiple: true },
@@ -619,7 +621,8 @@ const flagOwners = {
   json: ['guide'],
   draft: ['plan-check'],
   basis: ['plan-check'],
-  brief: ['plan-request', 'plan-check'],
+  brief: ['plan-request', 'plan-check', 'lead-drive'],
+  'owner-answers': ['lead-drive'],
   contracts: ['plan-request', 'plan-check'],
   requirements: ['plan-request'],
   'dry-run': ['worktree-cleanup'],
@@ -1712,6 +1715,31 @@ async function run(
         ]);
       const maxSessions = count('max-sessions', 500);
       const idleSessions = count('idle-sessions', 20);
+      // Поток pair (alpha.84): постановка выпуска — старт без сессии ведущего.
+      if ((v.brief !== undefined || v['owner-answers'] !== undefined) && !pairFlowOn(b.policy))
+        throw new HarnessError(
+          'INVALID_INPUT',
+          '--brief и --owner-answers действуют только в потоке pair (harnessMode: thin, thinFlow: pair)',
+          [{ path: ['--brief'], message: v.brief ?? v['owner-answers'] ?? '' }],
+        );
+      if (v['owner-answers'] !== undefined && v.brief === undefined)
+        throw new HarnessError('INVALID_INPUT', '--owner-answers требует --brief', [
+          { path: ['--owner-answers'], message: v['owner-answers'] },
+        ]);
+      const pair =
+        v.brief === undefined
+          ? undefined
+          : {
+              brief: readText(v.brief, '--brief'),
+              briefPath: resolve(v.brief),
+              ...(v['owner-answers'] !== undefined
+                ? { answers: readText(v['owner-answers'], '--owner-answers') }
+                : {}),
+            };
+      if (pair && !pair.brief.trim())
+        throw new HarnessError('INVALID_INPUT', '--brief: пустая постановка', [
+          { path: ['--brief'], message: v.brief! },
+        ]);
       const abort = new AbortController();
       const stop = () => abort.abort(new Error('Драйвер прерван сигналом'));
       process.once('SIGINT', stop);
@@ -1724,6 +1752,7 @@ async function run(
           baseDir: b.baseDir,
           agent: parseAgentTemplate(need('agent')),
           goals,
+          ...(pair ? { pair } : {}),
           harness: harnessInvocation(),
           ...optional('maxSessions', maxSessions),
           ...optional('idleSessions', idleSessions),
