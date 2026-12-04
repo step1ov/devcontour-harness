@@ -14,6 +14,7 @@
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -23,7 +24,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   agentLoopSchema,
   agentReleaseRounds,
@@ -37,6 +38,7 @@ import {
   type RuntimeBinding,
   type Usage,
 } from '../contracts/index.ts';
+import { stateHash } from '../environment/checkout-root.ts';
 import { processAlive } from '../environment/lifecycle.ts';
 import {
   PAIR_SAME_CLASS_TEXT,
@@ -53,6 +55,19 @@ export const loopFile = (stateDir: string, id: string) => join(loopDir(stateDir,
 /** Метка идущего драйвера цикла: pid процесса `agent drive`. */
 export const driveLockFile = (stateDir: string, id: string) =>
   join(loopDir(stateDir, id), 'drive.pid');
+/**
+ * Каталог дерева агента (`<state>/agent/<id>/hx-agent-<id>`): имя каталога —
+ * не общее `worktree`, чтобы проект compose по умолчанию не совпал с чужим.
+ */
+export const agentWorktreeName = (id: string) => `hx-agent-${id}`;
+/**
+ * Имя проекта compose цикла (`COMPOSE_PROJECT_NAME` окружения агента):
+ * `hx-agent-<id>-<хэш состояния>` — ID цикла выводится из постановки, и та же
+ * постановка в другом каталоге состояния даёт тот же ID; хэш делает имя
+ * уникальным для этого состояния.
+ */
+export const agentProjectName = (stateDir: string, id: string) =>
+  `hx-agent-${id}-${stateHash(stateDir).slice(0, 8)}`;
 /** Ветка агента цикла. */
 export const agentBranch = (id: string) => `harness/agent-${id}`;
 
@@ -108,14 +123,66 @@ export function listLoops(stateDir: string): AgentLoop[] {
     .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
 }
 
+const lockPid = (file: string): number | undefined => {
+  try {
+    const pid = Number(readFileSync(file, 'utf8').trim());
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 /** Идёт ли драйвер цикла: метка с живым pid. */
 export function driveRunning(stateDir: string, id: string): boolean {
-  try {
-    const pid = Number(readFileSync(driveLockFile(stateDir, id), 'utf8').trim());
-    return Number.isSafeInteger(pid) && pid > 0 && processAlive(pid);
-  } catch {
-    return false;
+  const pid = lockPid(driveLockFile(stateDir, id));
+  return pid !== undefined && processAlive(pid);
+}
+
+/**
+ * Занять метку драйвера цикла атомарно: создание `wx` (два драйвера не
+ * займут её оба). Метка мёртвого процесса забирается: она переносится под
+ * уникальное имя (перенос одного файла удаётся одному процессу), и если
+ * перенесённая метка оказалась живой (её успел занять другой), она
+ * возвращается ссылкой без перезаписи. Занята живым — `false`.
+ */
+export function acquireDriveLock(stateDir: string, id: string, pid = process.pid): boolean {
+  const file = driveLockFile(stateDir, id);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  for (let i = 0; i < 5; i++) {
+    try {
+      writeFileSync(file, `${pid}\n`, { flag: 'wx', mode: 0o600 });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    const held = lockPid(file);
+    if (held !== undefined && processAlive(held)) return false;
+    const stale = `${file}.${pid}.${randomUUID()}.stale`;
+    try {
+      renameSync(file, stale);
+    } catch {
+      continue; // её уже забрал другой — снова попытка создания
+    }
+    const moved = lockPid(stale);
+    if (moved !== undefined && moved !== held && processAlive(moved)) {
+      // Перенесена чужая живая метка: вернуть её, не перезаписывая.
+      try {
+        linkSync(stale, file);
+      } catch {
+        /* метку уже заняли снова */
+      }
+      rmSync(stale, { force: true });
+      return false;
+    }
+    rmSync(stale, { force: true });
   }
+  return false;
+}
+
+/** Снять метку драйвера — только свою (с этим pid). */
+export function releaseDriveLock(stateDir: string, id: string, pid = process.pid): void {
+  const file = driveLockFile(stateDir, id);
+  if (lockPid(file) === pid) rmSync(file, { force: true });
 }
 
 /* ------------------------------------------------------------------ */
@@ -237,6 +304,18 @@ export function gatesText(repo: ExecutionPolicy['repositories'][number]): string
       `- ${g.id} (${g.kind}${g.cwd ? `, in ${g.cwd}` : ''}): ${g.command.join(' ')}`.slice(0, 1000),
     )
     .join('\n');
+}
+
+/**
+ * Ответы владельца изменились после того, как сессия их видела (N3): новый
+ * текст файла ответов дописывается к следующему сообщению той же сессии —
+ * ревью выпуска судит по ним.
+ */
+export function answersUpdateText(answers: string): string {
+  return `## The owner's answers to questions about the brief changed\nThe release review now judges your branch against these answers; follow them:\n\n${answers.trim()}`.slice(
+    0,
+    60_000,
+  );
 }
 
 /** Первый запрос сессии агента (Z3). */

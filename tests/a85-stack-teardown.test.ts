@@ -73,7 +73,8 @@ test('alpha.85 R6: снимаются проекты из корней сост�
   const live = composeProjectName('A3', 'app');
   const fake: Fake = {
     containers: [
-      // Кандидат исполнителя: свой проект из дерева попытки (имя по умолчанию).
+      // Кандидат исполнителя: свой проект из дерева попытки (имя не harness:
+      // только контейнеры, тома, сети и образы с этой меткой могут быть чужими).
       { id: 'aaaaaa01', project: 'writer-a2', dir: worktree },
       { id: 'aaaaaa02', project: 'writer-a2', dir: worktree },
       // Проект попытки этого состояния — по имени.
@@ -121,7 +122,7 @@ test('alpha.85 R6: снимаются проекты из корней сост�
     [
       [done, 'harness-name', 1, 0, 1, 1],
       ['worktree', 'partial', 1, 0, 0, 0],
-      ['writer-a2', 'working-dir', 2, 1, 1, 1],
+      ['writer-a2', 'partial', 2, 0, 0, 0],
     ],
   );
   assert.deepEqual(report.kept, [live]);
@@ -132,18 +133,18 @@ test('alpha.85 R6: снимаются проекты из корней сост�
   );
   assert.deepEqual(
     fake.networks.map((n) => n.id),
-    ['nnnnnn02', 'nnnnnn03'],
+    ['nnnnnn01', 'nnnnnn02', 'nnnnnn03'],
   );
   assert.deepEqual(
     fake.volumes.map((v) => v.name),
-    ['hx-app-0123456789ab_pg'],
+    ['writer-a2_db', 'hx-app-0123456789ab_pg'],
   );
   assert.deepEqual(
     fake.images.map((i) => i.id),
-    ['ffffff03', 'ffffff04', 'ffffff05'],
+    ['ffffff02', 'ffffff03', 'ffffff04', 'ffffff05'],
   );
   assert.equal(lines.length, 3);
-  assert.match(lines.join('\n'), /убран стек docker writer-a2 .*контейнеров 2/);
+  assert.match(lines.join('\n'), /убран стек docker writer-a2 .*контейнеров 2, сетей 0, томов 0/);
   assert.ok(!calls.some((c) => c[0] === 'compose'), 'compose не вызывается');
 });
 
@@ -182,7 +183,7 @@ test('alpha.85 R6: область состояния — каталог сост
         { id: 'A2', repositoryId: 'app', status: 'active', worktree: '/w/A2' },
       ] as never,
   };
-  const scope = stateStackScope(view, '/states/s1');
+  const scope = stateStackScope(view, '/states/s1', { repositories: ['/states/s1/app'] });
   assert.equal(scope.roots[0], '/states/s1');
   assert.match(scope.roots[1]!, /devcontour-harness[/\\][0-9a-f]{16}$/);
   assert.deepEqual(scope.roots.slice(2), ['/w/A1', '/w/A2']);
@@ -191,5 +192,64 @@ test('alpha.85 R6: область состояния — каталог сост
     composeProjectName('A2', 'app'),
   ]);
   assert.deepEqual(scope.keepProjects, [composeProjectName('A2', 'app')]);
-  assert.deepEqual(scope.keepDirs, ['/w/A2']);
+  assert.deepEqual(scope.keepDirs, ['/w/A2', '/states/s1/app'], 'каталоги репозиториев — в keep');
+});
+
+test('alpha.85 review A-B1, S6: общее имя проекта из корней состояния — только контейнеры, чужой том того же имени цел; проект hx-* из корней — целиком; стек из каталога репозитория внутри состояния не тронут', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'harness-a85-teardown-')));
+  const state = join(root, 'work');
+  const repo = join(state, 'app');
+  const tree = join(state, 'agent', 'abcdefabcdef', 'worktree');
+  const agentTree = join(state, 'agent', '0123456789ab', 'hx-agent-0123456789ab');
+  const fake: Fake = {
+    containers: [
+      // Прежнее дерево агента с именем `worktree`: все контейнеры — из корня,
+      // а том `worktree_pgdata` (после compose down) — другого цикла машины.
+      { id: 'aaaaaa01', project: 'worktree', dir: tree },
+      { id: 'bbbbbb01', project: 'hx-agent-0123456789ab-1234abcd', dir: agentTree },
+      // Собственный стек владельца из репозитория внутри каталога состояния.
+      { id: 'cccccc01', project: 'app', dir: repo },
+    ],
+    networks: [
+      { id: 'nnnnnn01', project: 'worktree' },
+      { id: 'nnnnnn02', project: 'hx-agent-0123456789ab-1234abcd' },
+      { id: 'nnnnnn03', project: 'app' },
+    ],
+    volumes: [
+      { name: 'worktree_pgdata', project: 'worktree' },
+      { name: 'hx-agent-0123456789ab-1234abcd_db', project: 'hx-agent-0123456789ab-1234abcd' },
+      { name: 'app_pgdata', project: 'app' },
+    ],
+    images: [{ id: 'ffffff01', repo: 'worktree-web', project: 'worktree' }],
+  };
+  const { docker } = fakeDocker(fake);
+  const report = await teardownStacks(
+    { roots: [state], projects: [], keepDirs: [repo] },
+    { docker },
+  );
+  assert.equal(report.ok, true, report.errors.join('; '));
+  assert.deepEqual(
+    report.removed.map((r) => [r.project, r.reason, r.containers, r.networks, r.volumes, r.images]),
+    [
+      ['hx-agent-0123456789ab-1234abcd', 'working-dir', 1, 1, 1, 0],
+      ['worktree', 'partial', 1, 0, 0, 0],
+    ],
+  );
+  assert.ok(
+    !report.removed.some((r) => r.project === 'app'),
+    'стек каталога репозитория не тронут',
+  );
+  assert.deepEqual(
+    fake.volumes.map((v) => v.name),
+    ['worktree_pgdata', 'app_pgdata'],
+    'чужой том общего имени и том владельца целы',
+  );
+  assert.deepEqual(
+    fake.containers.map((c) => c.id),
+    ['cccccc01'],
+  );
+  assert.deepEqual(
+    fake.images.map((i) => i.id),
+    ['ffffff01'],
+  );
 });

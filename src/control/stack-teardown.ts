@@ -15,16 +15,22 @@
 //   него остались только сети, тома или образы;
 // - проект, у которого из корней этого состояния — только часть
 //   контейнеров (общее имя вроде `worktree`), — снимаются только эти
-//   контейнеры, без его сетей, томов и образов.
-// Идущие попытки (`keep`: их проекты и деревья) не трогаются. Образы — только
+//   контейнеры, без его сетей, томов и образов;
+// - проект из корней этого состояния, чьё имя не уникально для harness (не
+//   `hx-*` и не имя попытки или цикла agent этого состояния: например
+//   `worktree` или имя, заданное файлом compose), — тоже только его
+//   контейнеры: тома, сети и образы с той же меткой могут быть чужими.
+// Идущие попытки (`keep`: их проекты и деревья), деревья циклов agent с
+// идущим драйвером и каталоги репозиториев политики не трогаются. Образы — только
 // с меткой проекта или, для имени harness (`hx-*`, уникально по хэшу),
 // с репозиторием `<проект>-…`. Отказ docker — в `errors`, без исключения.
 
-import { join, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { type ExecutionView } from '../contracts/index.ts';
 import { composeProjectName } from '../environment/attempt-ports.ts';
 import { checkoutCacheBase, realish, stateHash } from '../environment/checkout-root.ts';
 import { dockerRun, type DockerRun } from '../environment/compose-env.ts';
+import { agentProjectName, agentRoot, driveRunning, listLoops } from './agent.ts';
 
 const PROJECT_LABEL = 'com.docker.compose.project';
 const DIR_LABEL = 'com.docker.compose.project.working_dir';
@@ -68,21 +74,52 @@ const within = (path: string, root: string) =>
 
 const norm = (path: string) => realish(resolve(path));
 
-/** Корни и имена проектов этого состояния по виду состояния. */
-export function stateStackScope(view: Pick<ExecutionView, 'attempts'>, stateDir: string) {
+/** Пути репозиториев политики (относительные — от каталога политики). */
+export const policyRepositoryPaths = (
+  policy: { repositories: readonly { path: string }[] },
+  baseDir: string,
+): string[] =>
+  policy.repositories.map((r) => (isAbsolute(r.path) ? r.path : resolve(baseDir, r.path)));
+
+/**
+ * Корни и имена проектов этого состояния по виду состояния. Не трогаются:
+ * идущие попытки, деревья циклов agent с идущим драйвером (кроме `loop` —
+ * цикла, который убирает сам) и каталоги репозиториев (`repositories`:
+ * собственный стек владельца, если каталог состояния их содержит).
+ */
+export function stateStackScope(
+  view: Pick<ExecutionView, 'attempts'>,
+  stateDir: string,
+  options: { repositories?: readonly string[]; loop?: string } = {},
+) {
   const attempts = view.attempts();
   const active = attempts.filter((a) => a.status === 'active');
+  const loops = listLoops(stateDir).filter((l) =>
+    within(norm(l.worktree), norm(agentRoot(stateDir))),
+  );
+  const busy = loops.filter((l) => l.id !== options.loop && driveRunning(stateDir, l.id));
   return {
     roots: [
       stateDir,
       join(checkoutCacheBase(), stateHash(stateDir)),
       ...attempts.flatMap((a) => (a.worktree ? [a.worktree] : [])),
     ],
-    projects: attempts.map((a) => composeProjectName(a.id, a.repositoryId)),
+    projects: [
+      ...attempts.map((a) => composeProjectName(a.id, a.repositoryId)),
+      ...loops.filter((l) => !busy.includes(l)).map((l) => agentProjectName(stateDir, l.id)),
+    ],
     keepProjects: active.map((a) => composeProjectName(a.id, a.repositoryId)),
-    keepDirs: active.flatMap((a) => (a.worktree ? [a.worktree] : [])),
+    keepDirs: [
+      ...active.flatMap((a) => (a.worktree ? [a.worktree] : [])),
+      ...busy.map((l) => l.worktree),
+      ...(options.repositories ?? []),
+    ],
   } satisfies StackTeardownScope;
 }
+
+/** Имя проекта уникально для harness: `hx-*` (попытки, циклы agent) или имя из области. */
+const harnessUnique = (project: string, known: ReadonlySet<string>) =>
+  known.has(project) || /^hx-[a-z0-9_-]+$/.test(project);
 
 /**
  * Снять стеки docker этого состояния (см. начало файла). `docker` — запуск
@@ -175,7 +212,9 @@ export async function teardownStacks(
     const list = containers.get(project) ?? [];
     const mine = list.filter((c) => ours(c.dir));
     const byName = known.has(project);
-    const byDir = list.length > 0 && mine.length === list.length;
+    // Все контейнеры — из корней состояния, но имя общее (не harness): тома,
+    // сети и образы с этой меткой могут принадлежать чужому стеку того же имени.
+    const byDir = list.length > 0 && mine.length === list.length && harnessUnique(project, known);
     if (
       keep.has(project) ||
       list.some((c) => keepDirs.some((k) => c.dir && within(norm(c.dir), k)))

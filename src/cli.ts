@@ -146,7 +146,11 @@ import {
   readInputFile,
 } from './control/agent-drive.ts';
 import { activeReleaseReview, detachRun, harnessInvocation } from './control/detach.ts';
-import { stateStackScope, teardownStateStacks } from './control/stack-teardown.ts';
+import {
+  policyRepositoryPaths,
+  stateStackScope,
+  teardownStateStacks,
+} from './control/stack-teardown.ts';
 import { guideSection } from './guide/guide.ts';
 import { recordGatesRun } from './control/release-gates.ts';
 
@@ -2152,8 +2156,9 @@ async function run(
         // Стеки docker попыток выпуска (alpha.85): сняты; сбой уборки итог не меняет.
         if (command === 'release-done') {
           const state = resolve(need('state'));
+          const repositories = policyRepositoryPaths(h.policy, binding(state).baseDir);
           await teardownStateStacks(
-            h.engine.read((view) => stateStackScope(view, state)),
+            h.engine.read((view) => stateStackScope(view, state, { repositories })),
             {
               busy: !!activeReleaseReview(state),
               log: (line) => process.stderr.write(`harness: ${line}\n`),

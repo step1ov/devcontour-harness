@@ -100,7 +100,7 @@ import {
 } from './detach.ts';
 import { releaseReviewRequired, releaseReviewState } from './release-review-state.ts';
 import { pairReleaseGraph, pairRoundDecision, pairSetupProblem } from './pair.ts';
-import { stateStackScope, teardownStateStacks } from './stack-teardown.ts';
+import { policyRepositoryPaths, stateStackScope, teardownStateStacks } from './stack-teardown.ts';
 import type { DockerRun } from '../environment/compose-env.ts';
 import { pendingKind, releaseReady, waitForEvents, waitStatusLine, type WaitData } from './wait.ts';
 
@@ -1974,7 +1974,9 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
     // состояния сняты, если ничего не идёт; сбой уборки выход не меняет.
     if (harnessModeOf(input.policy) === 'thin') {
       const scope = readState(input.stateDir, (view) =>
-        stateStackScope(view, resolve(input.stateDir)),
+        stateStackScope(view, resolve(input.stateDir), {
+          repositories: policyRepositoryPaths(input.policy, input.baseDir),
+        }),
       );
       if (scope)
         await teardownStateStacks(scope, {
