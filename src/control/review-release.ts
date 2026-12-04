@@ -36,6 +36,8 @@ import { pairReleaseReviewCap } from './pair.ts';
 import { failureSummaryLine } from '../verification/failure-summary.ts';
 import { checkGates, commitOf } from './gates-check.ts';
 import {
+  cleanEnvFallbackGate,
+  cleanEnvFallbackGates,
   cleanEnvGatesOf,
   foldHeldBack,
   fullGatesProblem,
@@ -332,11 +334,7 @@ export async function reviewRelease(
   if (!input.inputs) {
     const docs = ctx.engine.read((v) => {
       checkDocsWorks(v, input.docsWorks, 'review-release');
-      return releaseDocsState(
-        v,
-        ctx.policy,
-        input.docsWorks ? { docsWorks: input.docsWorks } : {},
-      );
+      return releaseDocsState(v, ctx.policy, input.docsWorks ? { docsWorks: input.docsWorks } : {});
     });
     const docsLine = releaseDocsLine(docs);
     if (docs.mode === 'required' && releaseDocsOpen(docs) && docsLine)
@@ -399,8 +397,7 @@ export async function reviewRelease(
               pair: {
                 strict: true,
                 maxRounds:
-                  input.maxRounds ??
-                  ctx.engine.read((v) => pairReleaseReviewCap(v, ctx.policy)),
+                  input.maxRounds ?? ctx.engine.read((v) => pairReleaseReviewCap(v, ctx.policy)),
               },
             }
           : // Договор из файлов (alpha.85, поток agent): ни gates, ни ревью
@@ -451,11 +448,22 @@ async function releaseGates(
   // Проход в чистом окружении (alpha.85, R3): собственные проверки проекта
   // ещё раз — без переменных harness и без `.env`, одновременно с полным
   // прогоном. Его отказ (не провал gate) раунд не останавливает.
-  const cleanIds = cleanEnvGatesOf(ctx.policy, repo);
+  // Нет ни `release.cleanEnvGates`, ни gate по умолчанию (gates — сценарии
+  // пакетов) — запасные: сценарии `check`/`test` корневого package.json на
+  // голове выпуска (I3), синтетическими gates `clean-env:<сценарий>`.
+  const fallback = await cleanEnvFallbackAt(ctx, repo, sha);
+  const cleanRepo = fallback.length ? { ...repo, gates: [...repo.gates, ...fallback] } : repo;
+  const cleanPolicy = fallback.length
+    ? {
+        ...ctx.policy,
+        repositories: ctx.policy.repositories.map((r) => (r.id === repo.id ? cleanRepo : r)),
+      }
+    : ctx.policy;
+  const cleanIds = fallback.length ? fallback.map((g) => g.id) : cleanEnvGatesOf(ctx.policy, repo);
   const cleanStarted = Date.now();
   const clean = cleanIds.length
     ? checkGates({
-        policy: ctx.policy,
+        policy: cleanPolicy,
         baseDir: '',
         repoPath: (r) => ctx.repoPath(r.path),
         stateDir: ctx.stateDir,
@@ -533,7 +541,7 @@ async function releaseGates(
       `review-release: ${problem}. Приёмка выпуска опирается на полный прогон всех gates на цели (без неприменимости и переноса); после исправления повторите review-release`,
     );
   const evidence = await gatesEvidenceFor(ctx.stateDir, repo.id, sha);
-  const cleanOutcome = clean ? cleanEnvOutcome(repo, run, cleanIds, await clean) : undefined;
+  const cleanOutcome = clean ? cleanEnvOutcome(cleanRepo, run, cleanIds, await clean) : undefined;
   return {
     ...(evidence ? { evidence } : {}),
     ...(cleanOutcome ?? {}),
@@ -583,8 +591,15 @@ function cleanEnvOutcome(
   );
   const failed = clean.gates.filter((g) => g.status !== 'passed');
   const { roots, held } = foldHeldBack(repo, failed);
+  // Синтетический gate (сценарий корневого package.json, I3) — без пары в
+  // полном прогоне: красный в чистом окружении — находка, если провал не
+  // окружения или инструмента (тот — только в записи прохода).
   const cleanFindings = failed
-    .filter((g) => roots.includes(g.gate) && green.has(g.gate))
+    .filter(
+      (g) =>
+        roots.includes(g.gate) &&
+        (green.has(g.gate) || (cleanEnvFallbackGate(g.gate) && !g.environment)),
+    )
     .map((g) => ({
       gate: g.gate,
       message: cleanEnvFindingText(repo, clean, g, held.get(g.gate) ?? []),
@@ -598,6 +613,30 @@ function cleanEnvOutcome(
       passedGates: clean.gates.filter((g) => g.status === 'passed').map((g) => g.gate),
     },
   };
+}
+
+/**
+ * Запасные gates прохода в чистом окружении на `sha` (I3): корневой
+ * package.json и имена файлов корня из git; не прочитались — запасных нет.
+ */
+async function cleanEnvFallbackAt(
+  ctx: CodeReviewContext,
+  repo: ExecutionPolicy['repositories'][number],
+  sha: string,
+): Promise<ExecutionPolicy['repositories'][number]['gates']> {
+  if (ctx.policy.release?.cleanEnvGates !== undefined || cleanEnvGatesOf(ctx.policy, repo).length)
+    return [];
+  const path = ctx.repoPath(repo.path);
+  const pkg = await rawGit(path, ['show', `${sha}:package.json`]).then(
+    (b) => b.toString('utf8'),
+    () => undefined,
+  );
+  if (pkg === undefined) return [];
+  const files = await rawGit(path, ['ls-tree', '--name-only', sha]).then(
+    (b) => b.toString('utf8').split('\n').filter(Boolean),
+    () => [] as string[],
+  );
+  return cleanEnvFallbackGates(ctx.policy, repo, pkg, files);
 }
 
 /** Текст находки прохода в чистом окружении (alpha.85). */
@@ -614,8 +653,11 @@ function cleanEnvFindingText(
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 2000);
+  const where = cleanEnvFallbackGate(g.gate)
+    ? `The project's root package.json script "${g.gate.slice(g.gate.indexOf(':') + 1)}" (no gate of the policy runs it as is)`
+    : `Gate ${g.gate} passes in the full gates run but`;
   return [
-    `Gate ${g.gate} passes in the full gates run but ${g.status === 'failed' ? 'fails' : `does not pass (${g.status})`} in a clean environment (no harness or policy variables, no .env files; only PATH, HOME, locale and the pinned toolchain; run ${run.id}) on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
+    `${where} ${g.status === 'failed' ? 'fails' : `does not pass (${g.status})`} in a clean environment (no harness or policy variables, no .env files; only PATH, HOME, locale and the pinned toolchain; run ${run.id}) on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
     command ? `Command: ${command.join(' ')}.` : '',
     held.length ? `It held back: ${held.join(', ')}.` : '',
     g.environment

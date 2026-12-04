@@ -19,7 +19,12 @@ import { digestOf, type CodeReviewRecord } from '../src/contracts/index.ts';
 import type { Engine } from '../src/engine/engine.ts';
 import { cliAdapter } from '../src/agents/cli-adapter.ts';
 import { reviewRelease, type ReleaseReviewInput } from '../src/control/review-release.ts';
-import { cleanEnvGatesOf, foldHeldBack } from '../src/control/release-gates.ts';
+import {
+  cleanEnvFallbackGates,
+  cleanEnvGatesOf,
+  foldHeldBack,
+  packageManagerOf,
+} from '../src/control/release-gates.ts';
 import { briefFrameConditions, pairFixGraph, roundBalance } from '../src/control/pair.ts';
 import {
   OUTSIDE_RELEASE_NOTE,
@@ -439,4 +444,92 @@ ${junit('<testcase classname="app" name="ok"/>')}`;
   const closed = r2.findings.find((x) => x.id === clean.id)!;
   assert.equal(closed.status, 'closed');
   assert.match(closed.basis ?? '', /^controller: gate passed in a clean environment/);
+});
+
+test('alpha.85 I3: запасные gates чистого прохода — сценарии check/test корневого package.json, менеджер по packageManager или lockfile', () => {
+  const repo = {
+    gates: [
+      { id: 'unit', command: ['pnpm', '--filter', 'api', 'test'], timeoutMs: 120_000 },
+      { id: 'web', command: ['pnpm', '--filter', 'web', 'build'], timeoutMs: 600_000 },
+    ],
+  } as any;
+  const pkg = (x: unknown) => JSON.stringify(x);
+  const scripts = { scripts: { check: 'tsc', test: 'vitest run', build: 'vite build' } };
+  assert.deepEqual(cleanEnvFallbackGates({}, repo, pkg(scripts), ['pnpm-lock.yaml']), [
+    { id: 'clean-env:check', kind: 'check', command: ['pnpm', 'run', 'check'], timeoutMs: 600_000 },
+    { id: 'clean-env:test', kind: 'check', command: ['pnpm', 'run', 'test'], timeoutMs: 600_000 },
+  ]);
+  assert.equal(packageManagerOf({ packageManager: 'yarn@4.1.0' }, ['pnpm-lock.yaml']), 'yarn');
+  assert.equal(packageManagerOf({ packageManager: 'bun@1' }, ['yarn.lock']), 'yarn');
+  assert.equal(packageManagerOf({}, ['package-lock.json']), 'npm');
+  assert.equal(packageManagerOf({}, []), 'npm');
+  // Только test — один gate; нет сценариев, нет файла, не JSON — ничего.
+  assert.deepEqual(
+    cleanEnvFallbackGates({}, repo, pkg({ scripts: { test: 'x' } }), []).map((g) => g.id),
+    ['clean-env:test'],
+  );
+  assert.deepEqual(cleanEnvFallbackGates({}, repo, pkg({ scripts: { build: 'x' } }), []), []);
+  assert.deepEqual(cleanEnvFallbackGates({}, repo, undefined, []), []);
+  assert.deepEqual(cleanEnvFallbackGates({}, repo, '{', []), []);
+  // Явный список (и пустой) или gate по умолчанию — запасных нет.
+  assert.deepEqual(
+    cleanEnvFallbackGates({ release: { cleanEnvGates: [] } }, repo, pkg(scripts), []),
+    [],
+  );
+  assert.deepEqual(
+    cleanEnvFallbackGates({ release: { cleanEnvGates: ['unit'] } }, repo, pkg(scripts), []),
+    [],
+  );
+  const withCheck = { gates: [...repo.gates, { id: 'check', command: ['make'], timeoutMs: 1 }] };
+  assert.deepEqual(cleanEnvFallbackGates({}, withCheck as any, pkg(scripts), []), []);
+});
+
+test('alpha.85 I3: gates — только сценарии пакетов: чистый проход исполняет корневые check/test, красный check — блокирующая находка без пары в полном прогоне; исправление закрывает; cleanEnvGates: [] — прохода нет', async () => {
+  const check = `if (!process.env.APP_MODE && !require('fs').existsSync('DEFAULTS')) { console.error('APP_MODE is not set'); process.exit(1); }`;
+  const f = fixture((p) => {
+    p.repositories[0].environment = { values: { APP_MODE: 'dev' } };
+  });
+  const head = f.move(
+    {
+      'package.json': JSON.stringify({
+        name: 'app',
+        private: true,
+        scripts: { check: 'node check.js', test: 'node -e "process.exit(0)"' },
+      }),
+      'check.js': check + '\n',
+    },
+    'root scripts',
+  );
+  ready(f.engine, graphOf({ a: [] }));
+  accept(f.engine, f.base, head);
+  f.scenario({ reviewer: verdict(true) });
+  const r1 = await f.review();
+  assert.deepEqual(r1.gatesRun?.cleanEnv?.gates, ['clean-env:check', 'clean-env:test']);
+  assert.equal(r1.gatesRun?.cleanEnv?.passed, false, JSON.stringify(r1.gatesRun));
+  assert.equal(r1.gatesRun?.passed, true, 'полный прогон зелёный');
+  const clean = r1.findings.find((x) => x.rule === 'controller-clean-env:clean-env:check')!;
+  assert.ok(clean, JSON.stringify(r1.findings));
+  assert.equal(clean.severity, 'blocking');
+  assert.match(clean.message, /root package\.json script "check"/);
+  assert.match(clean.message, /\(exit 1\)/);
+  assert.match(clean.message, /Command: npm run check\./);
+  assert.ok(!r1.findings.some((x) => x.rule === 'controller-clean-env:clean-env:test'));
+  assert.equal(r1.approved, false);
+
+  f.move({ DEFAULTS: '1\n' }, 'defaults');
+  f.scenario({ reviewer: verdict(true) });
+  const r2 = await f.review();
+  assert.equal(r2.approved, true, r2.summary);
+  assert.equal(r2.findings.find((x) => x.id === clean.id)?.status, 'closed');
+
+  const g = fixture((p) => {
+    p.release.cleanEnvGates = [];
+  });
+  const gHead = g.move({ 'package.json': JSON.stringify({ scripts: { check: 'exit 1' } }) }, 'pkg');
+  ready(g.engine, graphOf({ a: [] }));
+  accept(g.engine, g.base, gHead);
+  g.scenario({ reviewer: verdict(true) });
+  const off = await g.review();
+  assert.equal(off.gatesRun?.cleanEnv, undefined, 'пустой список выключает проход');
+  assert.equal(off.approved, true, off.summary);
 });

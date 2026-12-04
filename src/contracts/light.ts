@@ -281,7 +281,9 @@ export const releasePolicySchema = z.strictObject({
    * переменных harness и без файлов `.env` (только PATH, HOME, локаль и
    * toolchain). Нет поля — gates с ID `check` или `test` и gates, чья команда
    * — сценарий `check`/`test` менеджера пакетов (`pnpm check`, `npm test`,
-   * `npm run check`…); пустой список — прохода нет.
+   * `npm run check`…); ни один не подошёл — сценарии `check`/`test`
+   * корневого package.json (gates `clean-env:check`, `clean-env:test`);
+   * пустой список — прохода нет.
    */
   cleanEnvGates: z.array(idSchema).max(50).optional(),
 });

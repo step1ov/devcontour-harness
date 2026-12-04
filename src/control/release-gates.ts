@@ -235,3 +235,71 @@ export function cleanEnvGatesOf(policy: Pick<ExecutionPolicy, 'release'>, repo: 
     .filter((g) => g.id === 'check' || g.id === 'test' || packageCheckScript(g.command))
     .map((g) => g.id);
 }
+
+/** Префикс ID синтетических gates прохода в чистом окружении (alpha.85, I3). */
+export const CLEAN_ENV_FALLBACK_PREFIX = 'clean-env:';
+
+/** Синтетический gate прохода в чистом окружении (сценарий корневого package.json). */
+export const cleanEnvFallbackGate = (id: string) => id.startsWith(CLEAN_ENV_FALLBACK_PREFIX);
+
+/**
+ * Менеджер пакетов корня репозитория: поле `packageManager` package.json
+ * (`pnpm@9…`, `yarn@4…`, `npm@10…`), иначе lockfile корня (`pnpm-lock.yaml`,
+ * `yarn.lock`, `package-lock.json`/`npm-shrinkwrap.json`), иначе npm.
+ */
+export function packageManagerOf(
+  pkg: { packageManager?: unknown },
+  rootFiles: readonly string[],
+): 'pnpm' | 'npm' | 'yarn' {
+  const declared =
+    typeof pkg.packageManager === 'string'
+      ? /^(pnpm|npm|yarn)@/.exec(pkg.packageManager.trim())?.[1]
+      : undefined;
+  if (declared === 'pnpm' || declared === 'npm' || declared === 'yarn') return declared;
+  const has = (f: string) => rootFiles.includes(f);
+  if (has('pnpm-lock.yaml')) return 'pnpm';
+  if (has('yarn.lock')) return 'yarn';
+  return 'npm';
+}
+
+/**
+ * Запасные gates прохода в чистом окружении (alpha.85, I3): когда
+ * `release.cleanEnvGates` нет, а умолчание не нашло ни одного gate (gates —
+ * сценарии пакетов), — сценарии `check` и `test` корневого package.json на
+ * голове выпуска, если они есть: gates `clean-env:check`, `clean-env:test`
+ * (вид `check`, команда `<менеджер> run <сценарий>` в корне дерева, предел —
+ * самый долгий предел gates репозитория). `packageJson` — текст файла на
+ * голове (нет файла — undefined), `rootFiles` — имена файлов корня там же.
+ */
+export function cleanEnvFallbackGates(
+  policy: Pick<ExecutionPolicy, 'release'>,
+  repo: Repo,
+  packageJson: string | undefined,
+  rootFiles: readonly string[],
+): Repo['gates'] {
+  if (policy.release?.cleanEnvGates !== undefined || cleanEnvGatesOf(policy, repo).length)
+    return [];
+  if (packageJson === undefined) return [];
+  let pkg: { scripts?: unknown; packageManager?: unknown };
+  try {
+    const parsed: unknown = JSON.parse(packageJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    pkg = parsed;
+  } catch {
+    return [];
+  }
+  const scripts =
+    pkg.scripts && typeof pkg.scripts === 'object' && !Array.isArray(pkg.scripts)
+      ? (pkg.scripts as Record<string, unknown>)
+      : {};
+  const manager = packageManagerOf(pkg, rootFiles);
+  const timeoutMs = Math.max(120_000, ...repo.gates.map((g) => g.timeoutMs));
+  return (['check', 'test'] as const)
+    .filter((s) => typeof scripts[s] === 'string' && scripts[s].trim())
+    .map((s) => ({
+      id: CLEAN_ENV_FALLBACK_PREFIX + s,
+      kind: 'check' as const,
+      command: [manager, 'run', s],
+      timeoutMs,
+    }));
+}
