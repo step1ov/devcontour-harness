@@ -1209,14 +1209,14 @@ async function runUpdate(
 /** `init --harness-mode light|strict|thin` (alpha.69, thin — alpha.73): режим новой политики. */
 function harnessModeFlag(
   value: string | undefined,
-  /** `--thin-flow works|solo` (alpha.79): поток тонкого режима, только с `--harness-mode thin`. */
+  /** `--thin-flow works|solo|pair` (alpha.79, pair — alpha.84): поток тонкого режима, только с `--harness-mode thin`. */
   flow?: string,
 ): {
   harnessMode?: 'light' | 'strict' | 'thin';
-  thinFlow?: 'works' | 'solo';
+  thinFlow?: 'works' | 'solo' | 'pair';
 } {
-  if (flow !== undefined && flow !== 'works' && flow !== 'solo')
-    throw new HarnessError('INVALID_INPUT', '--thin-flow: ожидается works или solo', [
+  if (flow !== undefined && flow !== 'works' && flow !== 'solo' && flow !== 'pair')
+    throw new HarnessError('INVALID_INPUT', '--thin-flow: ожидается works, solo или pair', [
       { path: ['--thin-flow'], message: flow },
     ]);
   if (flow !== undefined && value !== 'thin')

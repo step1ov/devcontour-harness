@@ -6,6 +6,7 @@ import {
   digestOf,
   integrationReuseOn,
   acceptancePhases,
+  handoverGatesOn,
   handoverReviewOn,
   expandGateRefs,
   orderGateScope,
@@ -769,7 +770,11 @@ export function resultProblems(result: RunResult, context: ReceiverContext): str
     problems.push(
       `область результата [${declared.join(', ')}] — ожидалась ровно [${own.join(', ')}]`,
     );
-  const required = [...new Set([...own, ...(gates.byGate?.keys() ?? [])])];
+  // Поток pair (alpha.84, `handoverGatesOn`): gates на сдаче нет — из
+  // области решает только проверка требований, как у сдачи и приёмки движка.
+  const required = [...new Set([...own, ...(gates.byGate?.keys() ?? [])])].filter(
+    (gate) => handoverGatesOn(policy) || gate === REQUIREMENT_GATE,
+  );
   // Обычный gate с `when` закрывается и записью неприменимости
   // (`notApplicableProblem` по политике получателя); доказательства
   // требований и договоров — только PASS.

@@ -173,10 +173,11 @@ export function generatePolicy(input: {
    */
   harnessMode?: 'light' | 'strict' | 'thin';
   /**
-   * Поток тонкого режима (`init --thin-flow`, alpha.79): `solo` записывается
-   * полем `thinFlow` (только при `thin`); `works` — умолчание, поля нет.
+   * Поток тонкого режима (`init --thin-flow`, alpha.79): `solo` и `pair`
+   * (alpha.84) записываются полем `thinFlow` (только при `thin`); `works` —
+   * умолчание, поля нет.
    */
-  thinFlow?: 'works' | 'solo';
+  thinFlow?: 'works' | 'solo' | 'pair';
   /** Закреплённый node (`policy.toolchain`): предложение init. */
   toolchainPin?: { node: string };
 }): GeneratedPolicy {
@@ -264,8 +265,8 @@ export function generatePolicy(input: {
     ...(input.harnessMode === 'strict' || input.harnessMode === 'thin'
       ? { harnessMode: input.harnessMode }
       : {}),
-    ...(input.harnessMode === 'thin' && input.thinFlow === 'solo'
-      ? { thinFlow: 'solo' as const }
+    ...(input.harnessMode === 'thin' && (input.thinFlow === 'solo' || input.thinFlow === 'pair')
+      ? { thinFlow: input.thinFlow }
       : {}),
     ...(input.recovery
       ? {

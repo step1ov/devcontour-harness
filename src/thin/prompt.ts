@@ -59,6 +59,37 @@ export function soloWriterText(
     .join(' ');
 }
 
+/**
+ * Правило потока pair (alpha.84) в запросе новой сессии: нить solo, но сдача
+ * — коммит и слияние без gates и без ревью сдачи; полный прогон gates и
+ * ревью — у раунда выпуска, его находки приходят в эту же сессию.
+ * `heavy` — прочие gates репозитория с командами (замаскированными);
+ * `settingNote` — правило «настройку — во все места» (исправление выпуска).
+ */
+export function pairWriterText(
+  thread: boolean,
+  heavy: readonly { id: string; command: readonly string[] }[],
+  settingNote = false,
+): string {
+  return [
+    thread
+      ? 'Pair flow: you own the whole release in this repository. This is the one writer session for it: it is resumed with the findings of every release review round, in this same worktree.'
+      : 'Pair flow: this is the one writer session for this work order; it is resumed with the reason if a handover is rejected.',
+    'Your attempt environment has real services: ports, the compose project and test secrets (read HARNESS_ATTEMPT_ENV_FILE). Work like a developer in this worktree: run the gates listed above yourself (the exact commands), and before you hand back also run the heavy suites that your change touches (end-to-end, browser, full integration) yourself and fix what fails. The harness does not rerun any gate at the handover and does not review it: it commits your worktree and merges it into the current target on a clean checkout (untracked and ignored files such as build output do not travel). The full gates and the independent release review run once, on the merged target, and their findings come back to this session. A test you weaken, skip or bypass with a fallback, a setting that silently falls back to a standard port or value, and untrusted input that is not decoded and validated are blocking findings there.' +
+      (settingNote ? ' ' + RELEASE_FIX_SETTING_TEXT : '') +
+      ' Hand back (completed=true) only when your gates and the heavy suites you ran pass. Do not switch branches or rewrite history.',
+    heavy.length
+      ? 'Other checks of this repository (heavy suites; run the ones your change touches): ' +
+        heavy
+          .map((g) => `${g.id}: ${g.command.join(' ')}`)
+          .join('; ')
+          .slice(0, 3000)
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
 const list = (items: readonly string[]) => items.map((x, i) => `${i + 1}. ${x}`).join('\n');
 
 /** Постановка работы целиком, коротко: для продолжения сессии новой работой нити. */

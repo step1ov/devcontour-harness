@@ -142,7 +142,7 @@ export function crossIssues(graph: WorkGraph, policy: ExecutionPolicy): CodedIss
       add(
         'INVALID_INPUT',
         at('regressionGates'),
-        'thinFlow: solo не исполняет regressionGates: полный прогон gates и ревью выпуска — у выпуска (review-release), правило одно для всех работ потока, и для чувствительных с ревью сдачи; уберите regressionGates, а тяжёлые наборы исполнитель гоняет сам перед сдачей',
+        `thinFlow: ${policy.thinFlow ?? 'solo'} не исполняет regressionGates: полный прогон gates и ревью выпуска — у выпуска (review-release), правило одно для всех работ потока, и для чувствительных с ревью сдачи; уберите regressionGates, а тяжёлые наборы исполнитель гоняет сам перед сдачей`,
       );
     if (order.regressionGates) {
       try {
