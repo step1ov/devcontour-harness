@@ -420,9 +420,13 @@ test('pair: выход драйвера тонкого режима снимае
   const policy = pairPolicy((p) => (p.release = { maxRounds: 1 }));
   const env = releaseReadyPair(policy);
   const calls: string[][] = [];
+  // Репозиторий политики (`.` от каталога политики) — сам каталог состояния
+  // (ревью R2-N1): снимается только стек подкаталога harness (`agent/`),
+  // стек владельца из другого подкаталога остаётся.
   const containers = [
-    ['aaaaaa1', 'mine', join(env.dir, 'tree')],
+    ['aaaaaa1', 'mine', join(env.dir, 'agent', 'L1', 'tree')],
     ['aaaaaa2', 'foreign', join(tmpdir(), 'someone-else')],
+    ['aaaaaa3', 'owner', join(env.dir, 'tree')],
   ];
   const docker: DockerRun = (args) => {
     calls.push(args);
@@ -439,7 +443,7 @@ test('pair: выход драйвера тонкого режима снимае
   assert.deepEqual(
     calls.filter((c) => c[0] === 'rm'),
     [['rm', '-f', '-v', 'aaaaaa1']],
-    'снят только контейнер из каталога состояния',
+    'снят только контейнер из подкаталога harness каталога состояния',
   );
   assert.ok(
     lines.some((l) => /убран стек docker mine/.test(l)),
