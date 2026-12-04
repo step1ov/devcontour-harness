@@ -22,6 +22,7 @@ import {
 import type { Engine } from '../engine/engine.ts';
 import { gateBasis } from '../verification/applicability.ts';
 import { explicitPrerequisites } from '../verification/gate-scope.ts';
+import { isDependencyInstall } from '../environment/dependency-network.ts';
 import { GATES_RESULT_FILE, type checkGates } from './gates-check.ts';
 
 type Repo = ExecutionPolicy['repositories'][number];
@@ -279,8 +280,10 @@ export function packageManagerOf(
  * `release.cleanEnvGates` нет, а умолчание не нашло ни одного gate (gates —
  * сценарии пакетов), — сценарии `check` и `test` корневого package.json на
  * голове выпуска, если они есть: gates `root-check`, `root-test` (вид
- * `check`, команда `<менеджер> run <сценарий>` в корне дерева, без
- * предпосылок, предел — самый долгий предел gates репозитория; gate
+ * `check`, команда `<менеджер> run <сценарий>` в корне дерева, предел —
+ * самый долгий предел gates репозитория; предпосылки — gates установки
+ * зависимостей репозитория (`isDependencyInstall`: однозначный argv
+ * менеджера пакетов, ревью R2-N3), иначе без предпосылок; gate
  * репозитория с таким ID — запасного нет). `packageJson` — текст файла на
  * голове (нет файла — undefined), `rootFiles` — имена файлов корня там же.
  */
@@ -306,6 +309,7 @@ export function cleanEnvFallbackGates(
       ? (pkg.scripts as Record<string, unknown>)
       : {};
   const manager = packageManagerOf(pkg, rootFiles);
+  const installs = repo.gates.filter((g) => isDependencyInstall(g.command)).map((g) => g.id);
   const timeoutMs = Math.max(120_000, ...repo.gates.map((g) => g.timeoutMs));
   return (['check', 'test'] as const)
     .filter(
@@ -319,8 +323,9 @@ export function cleanEnvFallbackGates(
       kind: 'check' as const,
       command: [manager, 'run', s],
       timeoutMs,
-      // Только сам сценарий: без неявных предпосылок порядка репозитория.
-      dependsOn: [],
+      // Без неявных предпосылок порядка репозитория — только установка
+      // зависимостей, если она gate (иначе сценарий шёл бы без node_modules).
+      dependsOn: installs,
     }));
 }
 

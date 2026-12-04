@@ -751,6 +751,24 @@ test('alpha.85 I3: запасные gates чистого прохода — сц
       dependsOn: [],
     },
   ]);
+  // Ревью R2-N3: установка зависимостей — gate репозитория: запасные зависят от неё.
+  const withInstall = {
+    gates: [
+      { id: 'deps', command: ['pnpm', 'install', '--frozen-lockfile'], timeoutMs: 1 },
+      { id: 'script', command: ['pnpm', 'run', 'install-deps'], timeoutMs: 1 },
+      ...repo.gates,
+    ],
+  } as any;
+  assert.deepEqual(
+    cleanEnvFallbackGates({}, withInstall, pkg(scripts), ['pnpm-lock.yaml']).map((g) => [
+      g.id,
+      g.dependsOn,
+    ]),
+    [
+      ['root-check', ['deps']],
+      ['root-test', ['deps']],
+    ],
+  );
   assert.equal(packageManagerOf({ packageManager: 'yarn@4.1.0' }, ['pnpm-lock.yaml']), 'yarn');
   assert.equal(packageManagerOf({ packageManager: 'bun@1' }, ['yarn.lock']), 'bun');
   assert.equal(packageManagerOf({}, ['bun.lockb']), 'bun');
