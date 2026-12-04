@@ -1990,7 +1990,9 @@ const envelopeData = (out: string): Record<string, unknown> | undefined => {
 };
 
 /** Doctor pair по умолчанию (alpha.84): репозиторий настроен — нет problems. */
-async function pairDoctor(input: DriveInput): Promise<PairCheck> {
+export async function pairDoctor(
+  input: Pick<DriveInput, 'harness' | 'cwd' | 'env' | 'policyPath'>,
+): Promise<PairCheck> {
   const r = await harnessCommand(input, ['doctor', '--policy', resolve(input.policyPath)]);
   const data = envelopeData(r.out);
   const problems = Array.isArray(data?.problems) ? (data.problems as string[]) : undefined;

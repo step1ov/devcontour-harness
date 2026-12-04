@@ -37,7 +37,7 @@ export const PAIR_CONNECTOR = 'pair';
 const short = (text: string, n = 10) => createHash('sha256').update(text).digest('hex').slice(0, n);
 
 /** Роль исполнителя репозитория: первая роль репозитория, иначе политики. */
-function pairRole(policy: ExecutionPolicy, repositoryId: string): string | undefined {
+export function pairRole(policy: ExecutionPolicy, repositoryId: string): string | undefined {
   const repo = policy.repositories.find((r) => r.id === repositoryId);
   return Object.keys(repo?.roles ?? {})[0] ?? Object.keys(policy.roles)[0];
 }
@@ -49,6 +49,14 @@ function pairRole(policy: ExecutionPolicy, repositoryId: string): string | undef
  */
 export function pairSetupProblem(policy: ExecutionPolicy): string | undefined {
   if (!pairFlowOn(policy)) return 'поток не pair (harnessMode: thin, thinFlow: pair)';
+  return briefSetupProblem(policy);
+}
+
+/**
+ * Настроен ли репозиторий для выпуска по одной постановке без ведущего (pair,
+ * agent): один репозиторий, у него есть test gate и роль. Иначе — причина.
+ */
+export function briefSetupProblem(policy: ExecutionPolicy): string | undefined {
   if (policy.repositories.length !== 1)
     return `репозиториев ${policy.repositories.length}: поручение по постановке драйвер собирает только для одного — план выпуска делает ведущий`;
   const repo = policy.repositories[0]!;

@@ -47,7 +47,7 @@ test('view и status: режим thin, режимы сессии writer у по�
     harnessView({ stateDir: ctx.state, policyPath: ctx.policyPath }),
   );
   assert.equal(view.viewRevision, OPERATOR_VIEW_REVISION);
-  assert.equal(OPERATOR_VIEW_REVISION, 11);
+  assert.equal(OPERATOR_VIEW_REVISION, 12);
   assert.equal(view.settings.harnessMode?.mode, 'thin');
   const detail = workDetailViewSchema.parse(
     harnessView({ stateDir: ctx.state, policyPath: ctx.policyPath, workId: ctx.work }),

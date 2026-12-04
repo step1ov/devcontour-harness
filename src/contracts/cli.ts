@@ -39,6 +39,7 @@ import { updateDataSchema, updateCheckStates } from './update.ts';
 import { sourceRefSchema } from './work.ts';
 import { setupProgressSchema } from './setup-progress.ts';
 import { leadDataSchema } from './lead.ts';
+import { agentDriveDataSchema, agentLoopViewSchema } from './agent.ts';
 import { outlineDataSchema } from './outline.ts';
 import { profilePinSchema, resolvedProfileSchema } from './profiles.ts';
 import {
@@ -272,6 +273,20 @@ const releaseReviewArgs: CliArgument[] = [
     description: 'ID репозитория политики; нужен, если их несколько',
   },
   docsWorkArg,
+  {
+    name: '--brief',
+    value: 'path',
+    required: false,
+    description:
+      'Договор выпуска из файла постановки (0.1.0-alpha.85, поток agent): вместо работ и постановок графов состояния; путь и sha256 файла — в записи раунда (inputs), текст — в prompt.txt раунда. Только с --base; второй проход строгий, как в pair',
+  },
+  {
+    name: '--owner-answers',
+    value: 'path',
+    required: false,
+    description:
+      'Только с --brief: ответы владельца на вопросы о постановке — раздел договора выпуска',
+  },
 ];
 
 export const cliCommands = {
@@ -2112,6 +2127,68 @@ export const cliCommands = {
     ],
     refusals: ['NOT_FOUND', 'INVALID_INPUT', 'NOT_READY'],
   },
+  'agent-drive': {
+    description:
+      'Поток agent (0.1.0-alpha.85): выпуск по одной постановке без ведущего, работ и попыток. Одна обычная сессия агента (writer роли политики: codex или claude, без песочницы runtime, без переменных HARNESS_*) пишет весь выпуск в ветке harness/agent-<id> в своём рабочем дереве под каталогом состояния и коммитит сама (незакоммиченное после хода коммитит harness). После каждого хода — review-release с договором из --brief/--owner-answers на base..HEAD ветки (полный прогон gates параллельно с проходами reviewer, второй проход строгий); блокирующие находки (и красные gates) уходят той же сессии агента одним сообщением с рамками постановки, неблокирующие только записываются. Одобренный раунд — выпуск готов сам: target ref репозитория продвигается на HEAD ветки (fast-forward с CAS), никого не будят; стеки compose, начатые из дерева агента, снимаются при каждом выходе. Вопрос агента владельцу — блок harness-question в его последнем сообщении. Синоним: harness agent drive',
+    writes: true,
+    idempotency:
+      'Цикл — по репозиторию и тексту постановки (<state>/agent/<id>/loop.json): повтор продолжает его с записанного места (ход агента, ревью, вопрос, остановка); выпуск готов — повтор отвечает тем же итогом без вызовов. Коды выхода — исходы (ok: true, решает outcome): 0 release-done, 20 owner (вопрос агента — ответ --answer или правка файла --owner-answers; предел раундов release.maxRounds, по умолчанию 3; раунд, принёсший больше новых блокирующих находок, чем закрыл, — продолжение --continue-round; цель ушла вбок от ветки), 21 no-progress (ход без коммитов или ревью не дало раунда — повтор повторит), 23 agent-error (агент не запустился, упал или превысил --session-timeout — повтор повторит ход), 16 aborted (сигнал)',
+    args: [
+      state,
+      {
+        ...policy,
+        required: true,
+        description: 'ExecutionPolicy JSON: один репозиторий с test gate, doctor без problems',
+      },
+      {
+        name: '--brief',
+        value: 'path',
+        required: true,
+        description: 'Постановка выпуска: весь договор вместе с ответами владельца',
+      },
+      {
+        name: '--owner-answers',
+        value: 'path',
+        required: false,
+        description:
+          'Ответы владельца на вопросы о постановке; правка файла после вопроса агента — ответ на него',
+      },
+      {
+        name: '--base',
+        value: 'text',
+        required: false,
+        description: 'База выпуска (SHA или ref) при создании цикла; нет — target ref репозитория',
+      },
+      {
+        name: '--agent',
+        value: 'text',
+        required: false,
+        description:
+          "Команда агента одной строкой без оболочки (кавычки склеивают аргументы), prompt — на stdin, события — JSON в stdout; продолжение сессии harness добавляет сам (codex: exec resume <id>, claude: --session-id/--resume). Нет — writer роли политики: 'codex exec --json -c approval_policy=\"never\" --sandbox danger-full-access -' или 'claude --print --output-format stream-json --verbose --permission-mode bypassPermissions'",
+      },
+      {
+        name: '--answer',
+        value: 'text',
+        required: false,
+        description: 'Ответ владельца на вопрос агента, которого ждёт цикл',
+      },
+      {
+        name: '--continue-round',
+        value: 'flag',
+        required: false,
+        description:
+          'Решение владельца после остановки на пределе раундов или раунде «новых больше, чем закрытых»: ещё один ход исправлений находок этого раунда (записывается в цикле); следующий раунд снова проверяет пределы',
+      },
+      {
+        name: '--session-timeout',
+        value: 'duration',
+        required: false,
+        description:
+          'Предел одного хода агента (по умолчанию 4h): дольше — SIGTERM, через 10 с SIGKILL',
+      },
+    ],
+    refusals: ['NOT_FOUND', 'INVALID_INPUT', 'NOT_READY'],
+  },
   'lead-outline': {
     description:
       'План выпуска ведущего до первого графа (и до первого run — с --policy): этапы × компоненты с грубым размером (S/M/L или число задач) и тем, кто их делает (writers, environment, owner). Прогноз считает незарегистрированные части плана объёмом выпуска; без плана status и панель подсказывают RELEASE_OUTLINE_MISSING, run не блокируется (0.1.0-alpha.68). Синоним: harness lead outline --file F',
@@ -2727,6 +2804,13 @@ export const statusDataSchema = z.strictObject({
    * ранняя попытка), раунд и блокирующие находки. Нет поля — принятых работ
    * нет или `status --graph`.
    */
+  /**
+   * 0.1.0-alpha.85: последний цикл потока agent (`harness agent drive`) —
+   * пишет агент, ревью раунда, ждёт владельца или готово; раунд, предел,
+   * блокирующие находки последнего раунда и вопрос агента. Нет поля —
+   * циклов agent в каталоге состояния нет.
+   */
+  agent: agentLoopViewSchema.optional(),
   releaseReview: z
     .strictObject({
       required: z.boolean(),
@@ -4137,6 +4221,7 @@ export const cliDataSchemas = {
   events: eventsDataSchema,
   wait: waitDataSchema,
   'lead-drive': leadDriveDataSchema,
+  'agent-drive': agentDriveDataSchema,
   'run-detach': runDetachDataSchema,
   'review-release-detach': runDetachDataSchema,
   guide: guideDataSchema,

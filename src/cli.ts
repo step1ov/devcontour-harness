@@ -139,6 +139,12 @@ import {
   type WaitKind,
 } from './control/wait.ts';
 import { DRIVE_EXIT_CODES, driveLead, parseAgentTemplate } from './control/drive.ts';
+import {
+  AGENT_DRIVE_EXIT_CODES,
+  agentDrive,
+  harnessReviewPort,
+  readInputFile,
+} from './control/agent-drive.ts';
 import { detachRun, harnessInvocation } from './control/detach.ts';
 import { guideSection } from './guide/guide.ts';
 import { recordGatesRun } from './control/release-gates.ts';
@@ -624,9 +630,16 @@ const flagOwners = {
   json: ['guide'],
   draft: ['plan-check'],
   basis: ['plan-check'],
-  brief: ['plan-request', 'plan-check', 'lead-drive'],
-  'owner-answers': ['lead-drive'],
-  'continue-round': ['lead-drive'],
+  brief: [
+    'plan-request',
+    'plan-check',
+    'lead-drive',
+    'agent-drive',
+    'review-release',
+    'review-release-detach',
+  ],
+  'owner-answers': ['lead-drive', 'agent-drive', 'review-release', 'review-release-detach'],
+  'continue-round': ['lead-drive', 'agent-drive'],
   contracts: ['plan-request', 'plan-check'],
   requirements: ['plan-request'],
   'dry-run': ['worktree-cleanup'],
@@ -636,11 +649,11 @@ const flagOwners = {
   since: ['report'],
   until: ['report', 'wait'],
   timeout: ['wait', 'lead-drive'],
-  agent: ['lead-drive'],
+  agent: ['lead-drive', 'agent-drive'],
   'prompt-file': ['lead-drive'],
   'max-sessions': ['lead-drive'],
   'idle-sessions': ['lead-drive'],
-  'session-timeout': ['lead-drive'],
+  'session-timeout': ['lead-drive', 'agent-drive'],
   'repeat-wait': ['lead-drive'],
   'network-wait': ['lead-drive'],
   'network-probe-host': ['lead-drive'],
@@ -691,7 +704,7 @@ const flagOwners = {
   'docs-work': ['review-release', 'review-release-detach', 'release-done'],
   'request-version': ['input-answer', 'input-apply', 'input-cancel', 'input-supersede'],
   'context-digest': ['input-target', 'input-apply'],
-  answer: ['input-apply'],
+  answer: ['input-apply', 'agent-drive'],
   target: ['input-apply'],
   successor: ['input-supersede'],
   sha: ['gates', 'smoke'],
@@ -702,7 +715,7 @@ const flagOwners = {
   'apply-loopback': ['smoke'],
   watch: ['status'],
   interval: ['status'],
-  base: ['review-code', 'review-release', 'review-release-detach'],
+  base: ['review-code', 'review-release', 'review-release-detach', 'agent-drive'],
   head: ['review-code', 'review-release', 'review-release-detach'],
   role: ['review-code', 'review-release', 'review-release-detach'],
   check: ['update'],
@@ -1849,6 +1862,62 @@ async function run(
         process.off('SIGTERM', stop);
       }
     }
+    case 'agent-drive': {
+      // Поток agent (alpha.85): одна сессия агента пишет, harness ревьюирует.
+      const state = need('state');
+      const policyPath = need('policy');
+      const b = binding(state, policyPath);
+      const brief = readInputFile(need('brief'), '--brief');
+      const answers =
+        v['owner-answers'] !== undefined
+          ? readInputFile(v['owner-answers'], '--owner-answers')
+          : undefined;
+      const abort = new AbortController();
+      const stop = () => abort.abort(new Error('Драйвер прерван сигналом'));
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+      try {
+        const data = await agentDrive({
+          stateDir: resolve(state),
+          policy: b.policy,
+          policyPath: resolve(policyPath),
+          baseDir: b.baseDir,
+          brief,
+          ...optional('answers', answers),
+          ...optional('base', v.base),
+          ...(v['continue-round'] ? { continueRound: true } : {}),
+          ...optional('answer', v.answer),
+          ...(v.agent !== undefined ? { agent: parseAgentTemplate(v.agent) } : {}),
+          executables: {
+            ...optional('codex', process.env.HARNESS_CODEX_BIN || undefined),
+            ...optional('claude', process.env.HARNESS_CLAUDE_BIN || undefined),
+          },
+          ...(v['session-timeout'] === undefined
+            ? {}
+            : {
+                sessionTimeoutMs: parseDurationFlag('session-timeout', v['session-timeout'], {
+                  minMs: 1000,
+                  maxMs: 48 * 3_600_000,
+                }),
+              }),
+          harness: harnessInvocation(),
+          review: harnessReviewPort(() => {
+            const h = open(state, binding(state, policyPath, true), false);
+            return {
+              engine: h.engine,
+              reviewRelease: (input) => h.reviewRelease(input),
+              close: () => h.close(),
+            };
+          }),
+          signal: abort.signal,
+          onLog: (line) => process.stderr.write(`harness agent drive: ${line}\n`),
+        });
+        return { command, data, code: AGENT_DRIVE_EXIT_CODES[data.outcome] };
+      } finally {
+        process.off('SIGINT', stop);
+        process.off('SIGTERM', stop);
+      }
+    }
     case 'status':
     case 'events':
     case 'result': {
@@ -2706,7 +2775,22 @@ async function run(
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
       try {
+        // Договор из файлов (alpha.85, поток agent): постановка и ответы владельца.
+        if (v['owner-answers'] !== undefined && v.brief === undefined)
+          throw new HarnessError('INVALID_INPUT', '--owner-answers требует --brief', [
+            { path: ['--owner-answers'], message: v['owner-answers'] },
+          ]);
+        const inputs =
+          v.brief === undefined
+            ? undefined
+            : {
+                brief: readInputFile(v.brief, '--brief'),
+                ...(v['owner-answers'] !== undefined
+                  ? { answers: readInputFile(v['owner-answers'], '--owner-answers') }
+                  : {}),
+              };
         const record = await h.reviewRelease({
+          ...optional('inputs', inputs),
           ...optional('base', v.base),
           ...optional('head', v.head),
           ...optional('role', v.role),
@@ -3106,6 +3190,8 @@ function leadAlias(args: string[]): string[] {
   if (a === 'lead' && b === 'note') return ['lead-note', ...lifted('--text')];
   if (a === 'lead' && b === 'outline') return ['lead-outline', ...rest];
   if (a === 'lead' && b === 'drive') return ['lead-drive', ...rest];
+  // Поток agent (alpha.85): `harness agent drive`.
+  if (a === 'agent' && b === 'drive') return ['agent-drive', ...rest];
   // `run --detach` (alpha.72): отдельная команда договора, прежний run не меняется.
   if (a === 'run' && args.includes('--detach'))
     return ['run-detach', ...args.slice(1).filter((x) => x !== '--detach')];

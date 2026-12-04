@@ -9,6 +9,7 @@ import {
 } from './operator-view-limits.ts';
 
 import { resourcesViewSchema } from './view-resources.ts';
+import { agentLoopViewSchema } from './agent.ts';
 import { setupProgressSchema } from './setup-progress.ts';
 import {
   OUTLINE_ACTORS,
@@ -1267,6 +1268,13 @@ export const operatorViewSchema = z.strictObject({
     .min(1)
     .max(L.previews)
     .optional(),
+  /**
+   * Ревизия 12 (harness 0.1.0-alpha.85): последний цикл потока agent
+   * (`harness agent drive`) — пишет агент, ревью раунда, ждёт владельца или
+   * готово; раунд, предел, блокирующие находки последнего раунда, вопрос
+   * агента и строка. Нет поля — циклов agent нет.
+   */
+  agent: agentLoopViewSchema.optional(),
   truncated: z
     .strictObject({
       scope: truncatedCount.optional(),
