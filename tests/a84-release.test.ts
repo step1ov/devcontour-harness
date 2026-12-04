@@ -105,6 +105,28 @@ test('alpha.84 review (D7): короткий заголовок и абзац о
     ),
     false,
   );
+  // Общие только служебные слова («the», «is», «not», «when») — тоже разные.
+  assert.equal(
+    sameDefect(
+      's',
+      f({ path: 'a.ts', line: 5, rule: 'security', message: 'the token is logged to the console' }),
+      f({
+        path: 'a.ts',
+        line: 6,
+        rule: 'security',
+        message: 'the CSRF check is missing on the form',
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    sameDefect(
+      's',
+      f({ path: 'a.ts', line: 5, message: 'Token is not validated when the header is missing' }),
+      f({ path: 'a.ts', line: 6, message: 'Response body is not closed when the request fails' }),
+    ),
+    false,
+  );
 });
 
 test('alpha.84 B3: защита от лишнего слияния — другой путь, строки дальше 3, находка без строки с находкой со строкой', () => {

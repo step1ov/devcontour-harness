@@ -1180,10 +1180,27 @@ export const SAME_DEFECT_LINES = 3;
 /** Похожесть, ниже которой текст поглощённой находки дописывается к оставленной. */
 const SAME_TEXT = 0.8;
 
-/** Похожесть двух сообщений: Жаккар по словам. */
-function similarity(a: string, b: string): number {
-  const x = words(a);
-  const y = words(b);
+/**
+ * Служебные слова (en/ru), которые не говорят о дефекте: у находок в близких
+ * строках общее «the» или «для» — не общий дефект (ревью alpha.84, раунд 2).
+ */
+const STOP_WORDS = new Set(
+  (
+    'the and for not but are was were has have had been can could will would should ' +
+    'its this that these those with when then than from into onto over under also only ' +
+    'any all does did doing done which while where what who how why there here their ' +
+    'они она оно его её для что как это эта эти при или если нет без уже так там тут ' +
+    'все всё был была были быть после перед когда чтобы только также ещё может'
+  ).split(' '),
+);
+/** Содержательные слова сообщения: `words` без служебных. */
+const contentWords = (message: string) =>
+  new Set([...words(message)].filter((w) => !STOP_WORDS.has(w)));
+
+/** Похожесть двух сообщений: Жаккар по словам (`content` — без служебных). */
+function similarity(a: string, b: string, content = false): number {
+  const x = content ? contentWords(a) : words(a);
+  const y = content ? contentWords(b) : words(b);
   const common = [...x].filter((w) => y.has(w)).length;
   const union = x.size + y.size - common;
   return union > 0 ? common / union : a.trim() === b.trim() ? 1 : 0;
@@ -1205,7 +1222,7 @@ function ruleSimilarity(a: string | null | undefined, b: string | null | undefin
 
 /**
  * Две находки в близких строках одного файла — один дефект (alpha.84): у
- * сообщений есть общие слова, и либо похожесть слов не ниже
+ * сообщений есть общие содержательные слова (не служебные), и либо похожесть не ниже
  * `SAME_PLACE_SIMILARITY` (второй проход пишет заголовок в одну фразу,
  * первый — абзац о том же), либо правила совпадают или похожи
  * (`SAME_PLACE_RULE_SIMILARITY`). Сообщения без единого общего слова — разные
@@ -1213,7 +1230,8 @@ function ruleSimilarity(a: string | null | undefined, b: string | null | undefin
  * класс, а не дефект (ревью alpha.83 S2).
  */
 function samePlaceDefect(a: ReviewResult['findings'][number], b: ReviewResult['findings'][number]) {
-  const text = similarity(a.message, b.message);
+  // Общие слова — содержательные: служебные («the», «для») дефект не называют.
+  const text = similarity(a.message, b.message, true);
   if (text <= 0) return false;
   return (
     text >= SAME_PLACE_SIMILARITY || ruleSimilarity(a.rule, b.rule) >= SAME_PLACE_RULE_SIMILARITY
