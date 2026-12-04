@@ -508,6 +508,14 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
           await mkdir(artifacts, { recursive: true });
           await writeFile(envFile, JSON.stringify(variables, null, 2) + '\n', { mode: 0o600 });
         }
+        // Чистое окружение вне облегчённого режима (ревью R2-S2): одно имя
+        // проекта compose на весь прогон — и lifecycle (env-up), и gates;
+        // иначе стек lifecycle шёл под именем каталога дерева, а gates
+        // искали его под своим.
+        const cleanProject =
+          input.cleanEnvironment && !variables.COMPOSE_PROJECT_NAME
+            ? composeProjectName(id, repo.id)
+            : undefined;
         const execution = executionEnvironment(
           [ctx.policy.environment, repo.environment],
           {
@@ -521,12 +529,13 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
               [repo.id]: cwd,
             }),
             ...variables,
+            ...(cleanProject ? { COMPOSE_PROJECT_NAME: cleanProject } : {}),
           },
           source,
           ctx.policy.toolchain,
         );
-        if (variables.COMPOSE_PROJECT_NAME)
-          compose = { project: variables.COMPOSE_PROJECT_NAME, env: execution.env };
+        const project = variables.COMPOSE_PROJECT_NAME ?? cleanProject;
+        if (project) compose = { project, env: execution.env };
         if (input.onStep) execution.onStep = (step) => input.onStep!(step);
         const boundary = ctx.boundary();
         const prepared = preparation.guard(
@@ -592,9 +601,8 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
                 if (harnessVariable(k) || attemptKeys.has(k)) delete clean.env[k];
               for (const k of CLEAN_ENV_LOCALE)
                 if (source[k] !== undefined) clean.env[k] = source[k];
-              const project = variables.COMPOSE_PROJECT_NAME ?? composeProjectName(id, repo.id);
-              clean.env.COMPOSE_PROJECT_NAME = project;
-              compose ??= { project, env: clean.env };
+              // Имя проекта — то же, что у lifecycle этого прогона.
+              clean.env.COMPOSE_PROJECT_NAME = project ?? composeProjectName(id, repo.id);
               gateExecution = { ...clean, redact: execution.redact };
               const removed = await removeDotenvFiles(cwd);
               if (removed.length)
