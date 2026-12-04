@@ -1103,8 +1103,12 @@ export class Harness {
           ?.sources.find((s) => s.id === inputSourceId(r.id));
         if (source && still(source)) out.set(source.id, source);
       }
-      // Источник того же ID в переданном снимке — решение ведущего: не заменяется.
-      return [...out.values()].filter((s) => !context?.sources.some((c) => c.id === s.id));
+      // Применённый ответ — действующий (как `withInput`): источник того же ID
+      // в переданном снимке с другим содержанием — прежняя копия ответа (новый
+      // ответ сделал бы запрос неприменённым, и источника здесь бы не было).
+      return [...out.values()].filter(
+        (s) => !context?.sources.some((c) => c.id === s.id && c.digest === s.digest),
+      );
     });
     if (!applied.length) return context;
     const carried = applied.reduce<ContextSnapshot | undefined>(

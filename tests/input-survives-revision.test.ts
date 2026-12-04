@@ -1,8 +1,9 @@
 import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { WORKSPACE_OWNER, workGraphSchema } from '../src/contracts/index.ts';
-import { inputSourceId } from '../src/contracts/input.ts';
+import { API_VERSION, WORKSPACE_OWNER, digestOf, workGraphSchema } from '../src/contracts/index.ts';
+import { inputSourceId, latestAnswer } from '../src/contracts/input.ts';
+import { inputContextSource } from '../src/engine/input-requests.ts';
 import { approve, implement } from './runner-fixture.ts';
 import { hsetup } from './harness-fixture.ts';
 import { ready, trustNone } from './engine-fixture.ts';
@@ -95,5 +96,41 @@ test('alpha.84: новая редакция графа сразу через run
   assert.equal(h.inputRequest(id).stale, undefined);
   const last = h.engine.read((v) => v.attempts(workId).at(-1)!);
   assert.equal(last.input?.requestId, id);
+  h.close();
+});
+
+test('alpha.84 review: an older copy of an applied answer in the passed snapshot does not beat the applied answer', async () => {
+  const { h, id, revised } = await answeredAndApplied();
+  const request = h.inputRequest(id);
+  const answer = latestAnswer(request)!;
+  // Прежняя копия того же источника: другой текст и digest ответа.
+  const older = inputContextSource(request, {
+    ...answer,
+    text: 'Hi <name>',
+    digest: digestOf('older answer'),
+  });
+  const applied = h.engine.read((v) =>
+    v
+      .local('context-snapshots', WORKSPACE_OWNER, request.target!.contextDigest!)
+      ?.sources.find((s) => s.id === inputSourceId(id)),
+  );
+  assert.ok(applied);
+  assert.equal(older.id, applied.id);
+  assert.notEqual(older.digest, applied.digest);
+  h.engine.register(revised, trustNone);
+  const review = await h.review({
+    kind: 'plan',
+    graph: revised,
+    author: 'claude',
+    context: { apiVersion: API_VERSION, sources: [older], missing: [] },
+  });
+  const reviewed = h.engine.read((v) =>
+    v.local('context-snapshots', WORKSPACE_OWNER, review.contextDigest!),
+  );
+  assert.equal(
+    reviewed?.sources.find((s) => s.id === inputSourceId(id))?.digest,
+    applied.digest,
+    'ревью видит применённый ответ, а не прежнюю копию',
+  );
   h.close();
 });
