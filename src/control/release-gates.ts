@@ -322,3 +322,24 @@ export function cleanEnvFallbackGates(
       dependsOn: [],
     }));
 }
+
+/** Итог одного gate прохода в чистом окружении с ID прогона, который его дал. */
+export type CleanGateResult = GatesData['gates'][number] & { run: string };
+
+/**
+ * Gate превысил свой предел времени (`GateTimeout`: «Проверка прервана или
+ * превысила timeout»): исход не о коде — ни «провал там тоже», ни кэш.
+ */
+export const gateTimedOut = (g: { message?: string; summary?: string }) =>
+  /превысила timeout|превышен timeout/.test(`${g.message ?? ''} ${g.summary ?? ''}`);
+
+/**
+ * Настоящий провал gate (ревью R2-S3): gate исполнен и упал сам — не
+ * окружение или инструмент, не предел времени, не `not-run`, не отмена.
+ */
+export const conclusiveFailure = (g: {
+  status: string;
+  environment?: string;
+  message?: string;
+  summary?: string;
+}) => g.status === 'failed' && !g.environment && !gateTimedOut(g);

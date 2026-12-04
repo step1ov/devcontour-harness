@@ -39,6 +39,8 @@ import { checkGates, commitOf } from './gates-check.ts';
 import {
   cleanEnvFallbackGates,
   cleanEnvGatesOf,
+  conclusiveFailure,
+  gateTimedOut,
   unknownCleanEnvGates,
   foldHeldBack,
   fullGatesProblem,
@@ -564,6 +566,8 @@ async function releaseGates(
 }
 
 type GatesRun = Awaited<ReturnType<typeof checkGates>>;
+/** Исход gate на merge-base выпуска (ревью R2-S3): `inconclusive` — сравнения нет. */
+type BaseState = 'passes' | 'fails' | 'absent' | 'inconclusive';
 type CleanRun = { run: GatesRun; durationMs: number } | { error: string; durationMs: number };
 
 /**
@@ -631,8 +635,12 @@ async function cleanPass(
   );
   const environment = candidates.filter((g) => g.environment);
   const code = candidates.filter((g) => !g.environment);
-  // Сравнение с merge-base: красный и там — не дефект выпуска.
-  let baseRun: { passed: Set<string>; absent: Set<string>; sha: string } | undefined;
+  // Сравнение с merge-base: красный и там — не дефект выпуска. Только
+  // настоящий провал на базе (gate исполнен и упал сам, ревью R2-S3); отказ
+  // окружения или инструмента, предел времени, `not-run` и gate без итога —
+  // сравнения нет: находка остаётся блокирующей, текст называет причину.
+  let baseRun:
+    { sha: string; state: Map<string, BaseState>; reason: Map<string, string> } | undefined;
   if (code.length && o.mergeBase && o.mergeBase !== o.sha) {
     const baseFallback = fallbackIds.size ? await cleanEnvFallbackAt(ctx, repo, o.mergeBase) : [];
     const present = code
@@ -641,33 +649,52 @@ async function cleanPass(
     const r = present.length
       ? await cleanRun(ctx, repo, baseFallback, o.mergeBase, present, signal)
       : undefined;
-    if (!r || (!('error' in r) && !r.run.interrupted))
-      baseRun = {
-        sha: o.mergeBase,
-        passed: new Set(
-          r && !('error' in r)
-            ? r.run.gates.filter((g) => g.status === 'passed').map((g) => g.gate)
-            : [],
-        ),
-        absent: new Set(code.map((g) => g.gate).filter((id) => !present.includes(id))),
-      };
+    if (!r || (!('error' in r) && !r.run.interrupted)) {
+      const state = new Map<string, BaseState>();
+      const reason = new Map<string, string>();
+      for (const g of code) {
+        if (!present.includes(g.gate)) {
+          state.set(g.gate, 'absent');
+          continue;
+        }
+        const at = r && !('error' in r) ? r.run.gates.find((x) => x.gate === g.gate) : undefined;
+        if (at?.status === 'passed') state.set(g.gate, 'passes');
+        else if (at && conclusiveFailure(at)) state.set(g.gate, 'fails');
+        else {
+          state.set(g.gate, 'inconclusive');
+          reason.set(
+            g.gate,
+            !at
+              ? 'no result'
+              : at.environment
+                ? `environment or tool failure: ${at.environment}`
+                : at.status === 'failed' && gateTimedOut(at)
+                  ? 'timed out'
+                  : at.status,
+          );
+        }
+      }
+      baseRun = { sha: o.mergeBase, state, reason };
+    }
   }
   // Без сравнения (нет merge-base, его прогон отказал) — блокирующая, как прежде.
-  const releaseCaused = (gate: string) =>
-    !baseRun || baseRun.passed.has(gate) || baseRun.absent.has(gate);
+  const releaseCaused = (gate: string) => baseRun?.state.get(gate) !== 'fails';
   const findings: CleanEnvOutcome['findings'] = [
     ...code.map((g) => {
       const blocking = releaseCaused(g.gate);
+      const baseState = baseRun?.state.get(g.gate);
       return {
         gate: g.gate,
         severity: blocking ? ('blocking' as const) : ('note' as const),
         message: cleanEnvFindingText(cleanRepo, head.run, g, held.get(g.gate) ?? [], {
           fallback: fallbackIds.has(g.gate),
-          ...(blocking
-            ? baseRun
-              ? { base: baseRun.sha, baseState: baseRun.absent.has(g.gate) ? 'absent' : 'passes' }
-              : {}
-            : { base: baseRun!.sha, baseState: 'fails' }),
+          ...(baseRun && baseState
+            ? {
+                base: baseRun.sha,
+                baseState,
+                ...(baseRun.reason.has(g.gate) ? { baseReason: baseRun.reason.get(g.gate)! } : {}),
+              }
+            : {}),
         }),
         ...(held.get(g.gate)?.length ? { heldBack: held.get(g.gate)! } : {}),
       };
@@ -765,7 +792,7 @@ function cleanEnvFindingText(
   run: GatesRun,
   g: GatesRun['gates'][number],
   held: readonly string[],
-  o: { fallback: boolean; base?: string; baseState?: 'passes' | 'fails' | 'absent' },
+  o: { fallback: boolean; base?: string; baseState?: BaseState; baseReason?: string },
 ): string {
   const command = repo.gates.find((x) => x.id === g.gate)?.command;
   const detail = (
@@ -789,7 +816,9 @@ function cleanEnvFindingText(
       ? `The same check passes in the same clean environment at the merge base ${base}: the release made it depend on what the harness injects.`
       : o.baseState === 'absent'
         ? `The check does not exist at the merge base ${base}: the release added it.`
-        : '',
+        : o.baseState === 'inconclusive'
+          ? `At the merge base ${base} the same check gave no conclusive result in the same clean environment (${o.baseReason ?? 'no result'}), so it cannot count as failing before the release: kept blocking.`
+          : '',
     g.environment
       ? `${GATE_ENVIRONMENT_TEXT} (${g.environment}), not a code defect: recorded as a note; fix the environment or the gate definition.`
       : o.baseState === 'fails'

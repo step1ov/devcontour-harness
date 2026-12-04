@@ -29,6 +29,7 @@ import { reviewRelease, type ReleaseReviewInput } from '../src/control/review-re
 import {
   cleanEnvFallbackGates,
   cleanEnvGatesOf,
+  conclusiveFailure,
   foldHeldBack,
   packageManagerOf,
 } from '../src/control/release-gates.ts';
@@ -571,6 +572,67 @@ test('alpha.85 R3 (ревью B-B1): красный в чистом окруже
   assert.ok(note.message.startsWith(OUTSIDE_RELEASE_NOTE + ':'), note.message);
   assert.deepEqual(r1.cleanEnv?.preexisting, ['unit']);
   assert.equal(r1.approved, true, r1.summary);
+});
+
+test('ревью R2-S3: на merge-base gate не исполнен (не прошла предпосылка) — сравнения нет, находка блокирующая с причиной; провал окружения и предел времени — не «провал там тоже»', async () => {
+  const f = fixture((p) => {
+    p.repositories[0].environment = { values: { APP_MODE: 'dev' } };
+    const unit = p.repositories[0].gates[0];
+    unit.command = [
+      process.execPath,
+      '-e',
+      `require(require('path').resolve('check.js')); ${junit('<testcase classname="app" name="ok"/>')}`,
+    ];
+    unit.dependsOn = ['prep'];
+    p.repositories[0].gates.unshift({
+      ...structuredClone(unit),
+      id: 'prep',
+      dependsOn: [],
+      command: [
+        process.execPath,
+        '-e',
+        `if (!require('fs').existsSync('PREP_OK')) { console.error('no PREP_OK'); process.exit(1); } ${junit('<testcase classname="app" name="prep"/>')}`,
+      ],
+    });
+    p.repositories[0].prepare = [
+      {
+        id: 'dotenv',
+        command: [
+          process.execPath,
+          '-e',
+          "const fs = require('fs'); fs.writeFileSync('.env','X=1\\n'); fs.mkdirSync('node_modules/pkg', { recursive: true }); fs.writeFileSync('node_modules/pkg/.env','Y=1\\n'); fs.writeFileSync('.env.stack','Z=1\\n');",
+        ],
+      },
+    ];
+    p.release.cleanEnvGates = ['unit'];
+  });
+  // На базе предпосылка не проходит — unit там не исполняется (not-run).
+  const base = f.move({ ...CLEAN_BASE_FILES, 'check.js': cleanCheck(true) }, 'check');
+  const head = f.move({ PREP_OK: '1\n', 'src/photos.js': 'exports.x = 1;\n' }, 'rel');
+  ready(f.engine, graphOf({ a: [] }));
+  accept(f.engine, base, head);
+  f.scenario({ reviewer: verdict(true) });
+  const r1 = await f.review();
+  const clean = r1.findings.find((x) => x.rule === 'controller-clean-env:unit')!;
+  assert.ok(clean, JSON.stringify(r1.findings));
+  assert.equal(clean.severity, 'blocking', clean.message);
+  assert.match(clean.message, /gave no conclusive result .*\(not-run\).*kept blocking/);
+  assert.doesNotMatch(clean.message, new RegExp(OUTSIDE_RELEASE_NOTE));
+  assert.equal(r1.cleanEnv?.preexisting, undefined);
+  assert.equal(r1.approved, false);
+
+  // Только настоящий провал — «провал там тоже».
+  assert.equal(conclusiveFailure({ status: 'failed' }), true);
+  assert.equal(conclusiveFailure({ status: 'failed', environment: 'sandbox-launch' }), false);
+  assert.equal(
+    conclusiveFailure({
+      status: 'failed',
+      message: 'Проверка прервана или превысила timeout: предел gate 120 с',
+    }),
+    false,
+  );
+  for (const status of ['not-run', 'cancelled', 'skipped', 'passed'])
+    assert.equal(conclusiveFailure({ status }), false, status);
 });
 
 test('ревью R2-S1: одобренный прежний раунд возвращается без прохода в чистом окружении — ни прогона в фоне, ни дерева', async () => {
