@@ -70,4 +70,6 @@ woken for writer questions, failures, budget, the approved release
 reasons (`controller-gate:*` saying so: your repair, not the writer's) and
 the round-cap stop (`release.maxRounds`, default 4, or
 a round with more new blocking findings than it closed: the driver exits
-`owner`). First-time setup is yours as in solo.
+`owner`; the owner continues with `$H lead drive … --continue-round`, one
+more fixes order for that round). The release review second pass is always
+strict in pair. First-time setup is yours as in solo.
