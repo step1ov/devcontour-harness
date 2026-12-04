@@ -122,9 +122,11 @@ import {
   leadSessionOpen,
   leadTtlMs,
   recordLeadCommand,
+  recordPairContinue,
   releaseDone,
   type LeadCommandArgs,
 } from './control/lead.ts';
+import { lastReleaseRecord, openBlocking } from './control/pair.ts';
 import { leadOutline } from './control/outline.ts';
 import { parseDurationFlag } from './control/duration.ts';
 import { readyNotRunning } from './control/lead-end-warning.ts';
@@ -522,6 +524,7 @@ const options = {
   draft: { type: 'string' },
   brief: { type: 'string' },
   'owner-answers': { type: 'string' },
+  'continue-round': { type: 'boolean' },
   basis: { type: 'string' },
   contracts: { type: 'string' },
   requirements: { type: 'string', multiple: true },
@@ -623,6 +626,7 @@ const flagOwners = {
   basis: ['plan-check'],
   brief: ['plan-request', 'plan-check', 'lead-drive'],
   'owner-answers': ['lead-drive'],
+  'continue-round': ['lead-drive'],
   contracts: ['plan-request', 'plan-check'],
   requirements: ['plan-request'],
   'dry-run': ['worktree-cleanup'],
@@ -1740,6 +1744,34 @@ async function run(
         throw new HarnessError('INVALID_INPUT', '--brief: пустая постановка', [
           { path: ['--brief'], message: v.brief! },
         ]);
+      // Продолжение выпуска pair после остановки драйвера (alpha.84): решение
+      // владельца — ещё одно поручение исправлений последнего раунда.
+      if (v['continue-round']) {
+        if (!pairFlowOn(b.policy) || b.policy.repositories.length !== 1)
+          throw new HarnessError(
+            'INVALID_INPUT',
+            '--continue-round действует только в потоке pair с одним репозиторием (harnessMode: thin, thinFlow: pair)',
+            [{ path: ['--continue-round'], message: 'true' }],
+          );
+        const h = open(state, binding(state, policyPath), false);
+        try {
+          const record = h.engine.read((view) =>
+            lastReleaseRecord(view, b.policy.repositories[0]!.id),
+          );
+          if (!record || !openBlocking(record).length)
+            throw new HarnessError(
+              'NOT_READY',
+              '--continue-round: в нынешнем выпуске нет раунда ревью выпуска с открытыми блокирующими находками — продолжать нечего',
+              [{ path: ['--continue-round'], message: record?.id ?? 'нет раунда' }],
+            );
+          const { recorded } = recordPairContinue(h.engine, record);
+          process.stderr.write(
+            `harness: lead drive: ${recorded ? 'записано решение владельца' : 'решение владельца уже записано'} — ещё одно поручение исправлений раунда ${record.round} (${record.id})\n`,
+          );
+        } finally {
+          h.close();
+        }
+      }
       const abort = new AbortController();
       const stop = () => abort.abort(new Error('Драйвер прерван сигналом'));
       process.once('SIGINT', stop);

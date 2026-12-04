@@ -225,6 +225,52 @@ export function leadEnd(
   });
 }
 
+/** Код записи «владелец продолжил выпуск pair после остановки драйвера» (alpha.84). */
+export const LEAD_CONTINUE_ROUND = 'lead.continue-round';
+
+const continuedRecordOf = (entry: LeadEntry) =>
+  entry.action === LEAD_CONTINUE_ROUND ? /\(запись ([^\s)]+)\)$/.exec(entry.plain)?.[1] : undefined;
+
+/**
+ * Раунды ревью выпуска нынешнего выпуска (после прежнего `release done`),
+ * после которых владелец продолжил поток pair (`lead drive --continue-round`):
+ * ID записей раундов.
+ */
+export function pairContinuedRecords(log: LeadLog | undefined): Set<string> {
+  const done = log?.release?.doneAt;
+  return new Set(
+    (log?.entries ?? [])
+      .filter((e) => !done || e.at > done)
+      .flatMap((e) => {
+        const id = continuedRecordOf(e);
+        return id ? [id] : [];
+      }),
+  );
+}
+
+/**
+ * Решение владельца продолжить поток pair после остановки драйвера (предел
+ * раундов или «новых больше, чем закрытых»; alpha.84): ещё одно поручение
+ * исправлений находок раунда `record`. Повтор для той же записи ничего не
+ * меняет (`recorded: false`).
+ */
+export function recordPairContinue(
+  engine: Engine,
+  record: { id: string; round: number },
+): { recorded: boolean } {
+  return engine.recordLead<{ recorded: boolean }>((log, now) => {
+    if (pairContinuedRecords(log).has(record.id)) return { log, result: { recorded: false } };
+    const entry: LeadEntry = {
+      at: iso(now),
+      kind: 'command',
+      action: LEAD_CONTINUE_ROUND,
+      plain: `владелец продолжил выпуск pair после раунда ${record.round}: ещё одно поручение исправлений (запись ${record.id})`,
+      plainEn: `the owner continued the pair release after round ${record.round}: one more fixes order (record ${record.id})`,
+    };
+    return { log: append(log, entry, now), result: { recorded: true } };
+  });
+}
+
 /** Работы, которые ещё не приняты: открытые (в том числе открытые доработки). */
 function unfinished(view: ExecutionView) {
   return view
