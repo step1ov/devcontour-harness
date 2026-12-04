@@ -466,6 +466,9 @@ test('P7-6: CLI review-release — договор команды и данные
       ['--author', false],
       ['--repository', false],
       ['--docs-work', false],
+      // alpha.85: договор выпуска из файлов постановки и ответов (поток agent).
+      ['--brief', false],
+      ['--owner-answers', false],
     ],
   );
   assert.equal(cliDataSchemas['review-release'], codeReviewRecordSchema);
