@@ -71,6 +71,10 @@ import { CODEX_CONTEXT_PATTERNS } from '../agents/cli-adapter.ts';
 import { runtimeEvents } from '../agents/runtime-events.ts';
 import { providerLimit, providerRefusal, providerUnreachable } from '../engine/classify.ts';
 import { diagnoseState } from '../explain/diagnose.ts';
+import {
+  controllerTempSweepDisabled,
+  sweepControllerTemp,
+} from '../environment/controller-temp.ts';
 import { SqliteExecutionStore } from '../storage/sqlite.ts';
 import { LEAD_WAITING_OWNER } from './lead.ts';
 import {
@@ -267,6 +271,11 @@ export interface DriveInput {
   onLog?: (line: string) => void;
   /** Продление сессии ведущего во время ожидания (CLI). */
   onTick?: () => void;
+  /**
+   * Каталог корней controller для уборки при старте (тесты); нет — системный,
+   * если уборка не выключена (`HARNESS_TEMP_SWEEP=off`).
+   */
+  tempBase?: string;
 }
 
 /**
@@ -916,6 +925,15 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   /** pid ревью выпуска, о котором драйвер уже написал «жду». */
   let reviewWaitLogged: number | undefined;
   const log = input.onLog ?? (() => {});
+  // Брошенные корни controller (alpha.84): lead drive — долгий процесс без
+  // своего run, и уборка старта Runner в нём не шла. Те же условия, что у
+  // старта Runner: только корни с меткой, без живого процесса-владельца.
+  if (input.tempBase !== undefined || !controllerTempSweepDisabled()) {
+    const swept = await sweepControllerTemp(
+      input.tempBase !== undefined ? { base: input.tempBase } : {},
+    ).catch(() => undefined);
+    if (swept?.removed) log(`убраны брошенные корни controller в ${swept.base}: ${swept.removed}`);
+  }
   const sessions: DriveSession[] = [];
   const notices: DriveNotice[] = [];
   /** Вопросы владельца, о которых уже сообщено (оператору и ведущему). */

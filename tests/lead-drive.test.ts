@@ -8,12 +8,13 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { digestOf, type InputOutcome } from '../src/contracts/index.ts';
@@ -2479,3 +2480,42 @@ for (const [name, policy] of [
     assert.doesNotMatch(rec.stdin, /Ревью выпуска: раунд/, 'раунда нет');
     env.store.close();
   });
+
+test('alpha.84: lead drive при старте убирает брошенный корень controller с меткой; корень без метки и корень живого процесса остаются', async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'sweep-base-')));
+  const uid = userInfo().uid;
+  const marker = (stateDir: string) =>
+    JSON.stringify({ owner: 'devcontour-harness', kind: 'controller-temp', stateDir });
+  const root = (hex: string, files: Record<string, string>) => {
+    const path = join(base, `hx-${hex}-${uid}`);
+    mkdirSync(path);
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(path, name), text);
+    return path;
+  };
+  const statesParent = mkdtempSync(join(tmpdir(), 'states-'));
+  const dead = root('aaaaaaaaaaa1', {
+    '.hx-controller-temp.json': marker(join(statesParent, 'gone')),
+    '.hx-pid-2147483001': '',
+    'dc-gate-x': '',
+  });
+  const unmarked = root('aaaaaaaaaaa2', { 'dc-gate-x': '' });
+  const live = root('aaaaaaaaaaa3', {
+    '.hx-controller-temp.json': marker(join(statesParent, 'gone-too')),
+    [`.hx-pid-${process.pid}`]: '',
+  });
+  const dir = join(mkdtempSync(join(tmpdir(), 'harness-drive-sweep-')), 'state');
+  const lines: string[] = [];
+  const { promise } = driveOf(
+    { dir, engine: { policy: policyOf() } },
+    {},
+    { idleSessions: 1, tempBase: base, onLog: (line) => lines.push(line) },
+  );
+  await promise;
+  assert.ok(!existsSync(dead), 'брошенный корень с меткой убран');
+  assert.ok(existsSync(unmarked), 'корень без метки остаётся');
+  assert.ok(existsSync(live), 'корень живого процесса остаётся');
+  assert.ok(
+    lines.some((l) => l === `убраны брошенные корни controller в ${base}: 1`),
+    lines.join('\n'),
+  );
+});
