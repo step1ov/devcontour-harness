@@ -85,7 +85,8 @@ export const agentRoundSchema = z.strictObject({
   added: z.number().int().nonnegative(),
   closed: z.number().int().nonnegative(),
   /** Что решил драйвер: выпуск готов, исправления агенту, остановка владельцу. */
-  decision: z.enum(['done', 'fix', 'owner']),
+  /** `refused` — все провалы gates — окружение или инструмент (выход 21). */
+  decision: z.enum(['done', 'fix', 'owner', 'refused']),
   /** Расход reviewer раунда (вызовы `code-reviews` этого предмета). */
   reviewer: tokensSchema.optional(),
 });

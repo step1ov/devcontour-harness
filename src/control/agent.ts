@@ -46,6 +46,7 @@ import {
   RELEASE_FRAME_FIX_TEXT,
 } from '../thin/prompt.ts';
 import { briefFrameConditions, openBlocking, roundBalance } from './pair.ts';
+import { CLEAN_ENV_RULE_PREFIX, GATE_RULE_PREFIX, environmentGateFinding } from './review-code.ts';
 
 /** Каталог циклов agent в каталоге состояния. */
 export const AGENT_DIR = 'agent';
@@ -457,14 +458,16 @@ export function parseQuestion(text: string | undefined): ParsedQuestion | undefi
 export type AgentRoundDecision =
   | { kind: 'done' }
   | { kind: 'fix'; continued: boolean }
-  | { kind: 'owner'; stop: 'round-cap' | 'not-converging'; reason: string };
+  | { kind: 'owner'; stop: 'round-cap' | 'not-converging'; reason: string }
+  | { kind: 'refused'; reason: string };
 
 /**
  * Решение драйвера после раунда ревью выпуска (Z4): одобренный раунд без
  * открытых блокирующих находок — выпуск готов (Z-D3); иначе исправления той
  * же сессии, если владелец продолжил после этого раунда или не исчерпан
  * предел раундов и раунд не принёс больше новых блокирующих находок, чем
- * закрыл (правило pair, `roundBalance`); иначе — владельцу.
+ * закрыл (правило pair, `roundBalance`); иначе — владельцу. Все провалы
+ * gates — окружение или инструмент — отказ (`refused`, выход 21).
  */
 export function agentRoundDecision(
   record: CodeReviewRecord,
@@ -474,6 +477,16 @@ export function agentRoundDecision(
 ): AgentRoundDecision {
   const open = openBlocking(record);
   if (record.approved && !open.length) return { kind: 'done' };
+  // Правило pair (ревью B-S4): каждый провал gate — окружение или
+  // инструмент; агент его не исправит — отказ NOT_READY (выход 21).
+  const gates = open.filter(
+    (f) => f.rule?.startsWith(GATE_RULE_PREFIX) || f.rule?.startsWith(CLEAN_ENV_RULE_PREFIX),
+  );
+  if (gates.length && gates.every((f) => environmentGateFinding(record.subject, f)))
+    return {
+      kind: 'refused',
+      reason: `NOT_READY: раунд ревью выпуска ${record.round}: провалы gates только по окружению или инструменту (${gates.map((f) => f.rule).join(', ')}) — агент их не исправит; исправьте окружение или определение gate и повторите harness agent drive (раунд ревью повторится)`,
+    };
   if (continued) return { kind: 'fix', continued: true };
   if (record.round >= cap)
     return {

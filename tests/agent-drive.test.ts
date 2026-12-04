@@ -34,6 +34,7 @@ import { fileURLToPath } from 'node:url';
 import {
   HarnessError,
   WORKSPACE_OWNER,
+  digestOf,
   agentDriveDataSchema,
   agentLoopSchema,
   codeReviewRecordSchema,
@@ -67,6 +68,7 @@ import {
   readLoop,
 } from '../src/control/agent.ts';
 import { teardownStacks } from '../src/control/stack-teardown.ts';
+import { GATE_ENVIRONMENT_TEXT } from '../src/control/review-code.ts';
 import type { DockerRun } from '../src/environment/compose-env.ts';
 import { harnessView } from '../src/control/operator-view.ts';
 import { RELEASE_FRAME_FIX_TEXT } from '../src/thin/prompt.ts';
@@ -814,6 +816,36 @@ test('alpha.85 Z: разбор вопроса, команда продолжен
   assert.equal(
     (agentRoundDecision(rec(2, false, 2), rec(1, false, 1), 3, false) as any).stop,
     'not-converging',
+  );
+});
+
+test('alpha.85 review B-S4: все провалы gates — окружение или инструмент — отказ refused (выход 21), не исправления агенту; провал кода рядом — исправления', () => {
+  const subject = sha256('subject');
+  const gate = (id: string, environment: boolean) => ({
+    id: digestOf({ subject, controller: 'gate', gate: id }),
+    severity: 'blocking' as const,
+    rule: `controller-gate:${id}`,
+    path: `gate:${id}`,
+    message: environment
+      ? `Gate ${id} failed. ${GATE_ENVIRONMENT_TEXT} (sandbox), not a code defect.`
+      : `Gate ${id} failed: assertion.`,
+    status: 'open' as const,
+    openedIn: 1,
+    changedIn: 1,
+  });
+  const record = (findings: unknown[]) =>
+    ({ round: 1, approved: false, subject, findings, summary: 's', head: 'a'.repeat(40) }) as any;
+  const env = agentRoundDecision(record([gate('unit', true)]), undefined, 3, false);
+  assert.equal(env.kind, 'refused');
+  assert.match((env as any).reason, /^NOT_READY: .*только по окружению или инструменту/);
+  assert.equal(
+    agentRoundDecision(record([gate('unit', true), gate('lint', false)]), undefined, 3, false).kind,
+    'fix',
+  );
+  assert.equal(
+    agentRoundDecision(record([gate('unit', true)]), undefined, 3, true).kind,
+    'refused',
+    'и после продолжения владельца',
   );
 });
 

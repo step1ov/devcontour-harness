@@ -769,6 +769,7 @@ async function driveLoop(input: AgentDriveInput, c: LoopCtx): Promise<AgentDrive
         return result('release-done', done.message);
       }
       if (decision.kind === 'owner') return result('owner', decision.reason, { record });
+      if (decision.kind === 'refused') return result('no-progress', decision.reason, { record });
       continue;
     }
     return result('owner', `ждёт владельца: ${loop.stop?.reason ?? loop.phase}`);
@@ -1166,9 +1167,7 @@ async function finishRelease(
       return stop(
         `раунд ${record.round} одобрен, но ${repo.targetRef} открыта в рабочем дереве репозитория: fast-forward оставил бы его индекс и файлы на прежнем дереве (следующий коммит там откатил бы выпуск) — переключите то дерево на другую ветку (или отсоедините HEAD) и повторите harness agent drive`,
       );
-    c.log(
-      `продвигаю ${repo.targetRef}: ${target?.slice(0, 12) ?? 'нет'} → ${head.slice(0, 12)}`,
-    );
+    c.log(`продвигаю ${repo.targetRef}: ${target?.slice(0, 12) ?? 'нет'} → ${head.slice(0, 12)}`);
     // CAS: нет цели — создание только при её отсутствии (пустое прежнее значение).
     const moved = await git(c.repoPath, 'update-ref', repo.targetRef, head, target ?? '')
       .then(() => false)
