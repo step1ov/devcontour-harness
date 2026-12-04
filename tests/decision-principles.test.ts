@@ -44,6 +44,10 @@ test('principle: таблица правил документа — та же, �
   assert.match(doc, /## Кто принимает решения/);
   assert.match(readme, /docs\/principles\.md/, 'README ссылается на принцип');
   assert.match(agents, /docs\/principles\.md/, 'AGENTS.md: правило правки принципа');
+  // alpha.85: поток agent без ведущего — владельцу те же продуктовые и
+  // бюджетные решения; документ и AGENTS.md называют это.
+  assert.match(doc, /### Поток agent: ведущего нет/);
+  assert.match(agents, /В потоке agent \(`harness agent drive`\) ведущего нет/);
 });
 
 test('principle: техническое восстановление — у ведущего, остальное — у человека', () => {

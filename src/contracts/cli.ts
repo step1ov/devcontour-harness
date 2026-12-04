@@ -1957,7 +1957,7 @@ export const cliCommands = {
         value: 'text',
         required: true,
         description:
-          'Тема: session, setup, plan, review, run, recovery, release, relay, thin, solo; можно позиционно: `harness guide run`',
+          'Тема: session, setup, plan, review, run, recovery, release, relay, thin, solo, agent; можно позиционно: `harness guide run`',
       },
       { name: '--json', value: 'flag', required: false, description: 'JSON-конверт вместо текста' },
     ],
@@ -2848,6 +2848,7 @@ export const guideDataSchema = z.strictObject({
     'relay',
     'thin',
     'solo',
+    'agent',
   ]),
   title: z.string().min(1).max(300),
   headings: z.array(z.string().max(300)).max(100),
