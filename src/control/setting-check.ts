@@ -9,18 +9,29 @@
 // (ложная находка хуже пропуска; не уверены — пропуск):
 // - семейство — переменные одного файла-источника на прошлом head раунда
 //   (`.env.example`, `env.example`, `*.env.example`, `.env.<имя>.example`;
-//   compose: имена подстановок `${NAME}` и сквозных записей `environment`
-//   без значения — жёстко заданные значения сервисов в семейство не входят);
+//   compose: имена подстановок `${NAME}` и `${NAME?ошибка}` / `${NAME:?ошибка}`
+//   и сквозных записей `environment` без значения — жёстко заданные значения
+//   сервисов и подстановки со значением по умолчанию или заменой (`${NAME:-x}`,
+//   `${NAME-x}`, `${NAME:+x}`, `${NAME+x}`: без переменной compose работает) в
+//   семейство не входят; переменные оболочки и хоста (`HOME`, `PATH`, `USER`,
+//   `COMPOSE_*`, `DOCKER_*` и подобные) — тоже);
 //   источника не было или в нём меньше `SETTING_FAMILY_MIN` переменных — пропуск;
 //   источник переписан (осталось меньше половины прежних) — пропуск;
 // - место — любой другой отслеживаемый текстовый файл (пример окружения,
 //   схема конфигурации, генератор окружения, документ), где на прошлом head
 //   есть не меньше `SETTING_PLACE_SHARE` переменных семейства (и не меньше
-//   `SETTING_FAMILY_MIN`) целым словом. Тесты, зависимости, сборка,
+//   `SETTING_FAMILY_MIN`) целым словом. Другой compose-файл — место только для
+//   примера окружения, не для compose-источника: compose разных окружений
+//   (dev и prod) не обязаны совпадать. Тесты, зависимости, сборка,
 //   lock-файлы и журналы изменений местами не считаются: перечень в них не
 //   обязан быть полным;
 // - находка — добавленная переменная, которой нет целым словом в месте на
 //   нынешнем head (файл места удалён — пропуск).
+//
+// Выход из ложной находки — тот же, что закрывает настоящую: упомянуть
+// переменную целым словом в месте (хотя бы комментарием, что здесь она не
+// нужна) или убрать её из источника. Отозвать находку controller reviewer
+// не может.
 
 import { rawGit } from './review-code.ts';
 
@@ -32,6 +43,32 @@ export const SETTING_FAMILY_MIN = 4;
 export const SETTING_RULE_PREFIX = 'controller-setting:';
 
 const KEY = '[A-Z][A-Z0-9_]{2,}';
+
+/** Переменные оболочки, хоста и самих compose и docker: не настройки продукта. */
+const HOST_KEYS = new Set([
+  'HOME',
+  'PWD',
+  'OLDPWD',
+  'USER',
+  'LOGNAME',
+  'UID',
+  'GID',
+  'EUID',
+  'PATH',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'SHELL',
+  'HOSTNAME',
+  'HOST',
+  'LANG',
+  'LANGUAGE',
+  'TERM',
+  'TZ',
+]);
+/** Переменная оболочки или хоста (`HOME`, `LC_*`, `COMPOSE_*`, `DOCKER_*`…). */
+export const hostKey = (key: string) =>
+  HOST_KEYS.has(key) || /^(?:LC|COMPOSE|DOCKER|XDG)_/.test(key);
 
 /** Файл примера окружения по имени. */
 export const isEnvExample = (path: string) =>
@@ -51,6 +88,11 @@ const notPlace = (path: string) =>
 
 /** Переменные файла-источника; не источник — undefined. */
 export function settingKeys(path: string, text: string): Set<string> | undefined {
+  const keys = sourceKeys(path, text);
+  return keys && new Set([...keys].filter((k) => !hostKey(k)));
+}
+
+function sourceKeys(path: string, text: string): Set<string> | undefined {
   if (isEnvExample(path))
     // `KEY=…`, `export KEY=…` и закомментированный `# KEY=…` (необязательная настройка).
     return new Set(
@@ -62,8 +104,11 @@ export function settingKeys(path: string, text: string): Set<string> | undefined
     );
   if (isComposeFile(path))
     return new Set([
-      // Подстановка из окружения: `${KEY}`, `${KEY:-x}`, `${KEY?err}`; `$${…}` — литерал.
-      ...[...text.matchAll(new RegExp(`(?<!\\$)\\$\\{(${KEY})(?:[:?+-][^}]*)?\\}`, 'g'))].map(
+      // Подстановка из окружения: `${KEY}`, обязательная `${KEY?err}` и
+      // `${KEY:?err}`; со значением по умолчанию или заменой (`${KEY:-x}`,
+      // `${KEY-x}`, `${KEY:+x}`, `${KEY+x}`) compose работает и без
+      // переменной — не настройка семейства; `$${…}` — литерал.
+      ...[...text.matchAll(new RegExp(`(?<!\\$)\\$\\{(${KEY})(?::?\\?[^}]*)?\\}`, 'g'))].map(
         (m) => m[1]!,
       ),
       // Сквозная запись `environment` без значения: `- KEY` или `KEY:`.
@@ -101,9 +146,22 @@ async function grepKeys(
   if (!keys.length) return out;
   let text: string;
   try {
-    text = (
+    text = // Разбор вывода — `<rev>:<путь>:<ПЕРЕМЕННАЯ>`: номера строк, колонки и
+    // цвет из настроек git пользователя его ломали бы.
+    (
       await rawGit(repo, [
+        '-c',
+        'grep.lineNumber=false',
+        '-c',
+        'grep.column=false',
+        '-c',
+        'color.grep=never',
+        '-c',
+        'core.quotePath=false',
         'grep',
+        '--no-line-number',
+        '--no-column',
+        '--no-color',
         '-I',
         '-o',
         '-w',
@@ -164,7 +222,14 @@ export async function settingMisses(
     const need = Math.max(SETTING_FAMILY_MIN, Math.ceil(old.size * SETTING_PLACE_SHARE));
     const seen = await grepKeys(repo, from, [...old]);
     const places = [...seen]
-      .filter(([path, keys]) => path !== source && !notPlace(path) && keys.size >= need)
+      .filter(
+        ([path, keys]) =>
+          path !== source &&
+          !notPlace(path) &&
+          // Compose другого окружения — не место compose-источника.
+          !(isComposeFile(source) && isComposeFile(path)) &&
+          keys.size >= need,
+      )
       .map(([path, keys]) => ({ path, matched: keys.size }))
       .sort((a, b) => a.path.localeCompare(b.path));
     if (!places.length) continue;

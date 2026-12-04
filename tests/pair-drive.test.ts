@@ -499,13 +499,19 @@ test('pair: решение после раунда — исправление, �
   // Gate упал по окружению (находка controller) — раунд решает ведущий, не
   // исполнитель; gate, упавший по коду, — обычное исправление.
   const envGate = {
+    id: digestOf({ subject: digestOf('subject'), controller: 'gate', gate: 'unit' }),
     rule: 'controller-gate:unit',
+    path: 'gate:unit',
     message: `Gate unit did not pass. ${GATE_ENVIRONMENT_TEXT} (tool-missing), not a code defect.`,
   };
   assert.equal(
     pairRoundDecision(viewOf([round(1, head, [envGate, {}])]), policy, head).kind,
     'none',
   );
+  // Ревью alpha.84: находка reviewer с правилом и текстом controller, но со
+  // своим ID — обычная находка: исправление, не ведущему.
+  const mimic = { ...envGate, id: digestOf('reviewer text') };
+  assert.equal(pairRoundDecision(viewOf([round(1, head, [mimic, {}])]), policy, head).kind, 'fix');
   const codeGate = { rule: 'controller-gate:unit', message: 'Gate unit failed (exit 1).' };
   assert.equal(pairRoundDecision(viewOf([round(1, head, [codeGate])]), policy, head).kind, 'fix');
   // Вне pair — никогда.
