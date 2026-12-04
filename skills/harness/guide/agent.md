@@ -57,7 +57,9 @@ $H agent drive --brief brief.md [--owner-answers answers.md] [--base <ref>] \
   `--answer '<text>'` or an edit of the `--owner-answers` file answers a
   question and resumes the same session. A rerun after `target-moved` with
   the same branch HEAD repeats only the finish, with no new round; a new
-  HEAD gets a new review.
+  HEAD gets a new review. When the target already contains the branch HEAD
+  (the owner merged the release and moved on), the finish records the
+  release as done and leaves the target alone.
 - **Release done is automatic:** when a round is approved the harness
   fast-forwards the target ref to the branch HEAD (compare-and-swap; a
   missing target is only created if it is still missing), tears down the
@@ -68,11 +70,14 @@ done`; the agent's worktree lies under the state directory), removes the
   names the teardown of that exit. The teardown leaves running attempts,
   worktrees of loops whose driver runs and the policy's repository
   directories alone; a project whose name is not unique to the harness
-  loses only its own containers.
+  loses only its own containers. When a repository is the state directory
+  itself, only stacks started from attempt worktrees and `<state>/agent`
+  are torn down.
 - **Other exits:** 21 no progress (a turn without commits, the same HEAD as
   the previous round, a refused review, or a `NOT_READY` round whose every
   failed gate is an environment or tool failure the agent cannot fix —
-  rerun to retry), 23 agent error
+  rerun to retry; such a refused round does not count towards
+  `release.maxRounds`), 23 agent error
   (the agent CLI failed; the turn log is under `<state>/agent/<id>/turns/N`;
   rerun repeats the turn), 16 aborted. A lost session is replaced once by a
   fresh one with a summary of the release so far.
