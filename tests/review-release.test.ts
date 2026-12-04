@@ -104,6 +104,9 @@ function fixture(patch: (p: Record<string, any>) => void = () => {}) {
     {
       'deploy/Caddyfile': CADDY,
       'src/media.js': 'exports.mediaUrl = (id) => "http://localhost:3000/media/" + id;\n',
+      // Файл находок fixture reviewer (`finding`): часть diff выпуска — с
+      // alpha.85 находка о файле вне выпуска не блокирует.
+      'src/greet.js': 'exports.greet = (name) => "Hello, " + name;\n',
     },
     'media',
   );
@@ -1348,7 +1351,7 @@ test('alpha.82: первый раунд ревью выпуска — два н�
   assert.match(prompt, /New-setting check: .*\.env\.example/);
   assert.match(prompt, /Files changed since the previous round: \["deploy\/prod\.env"\]/);
   assert.match(prompt, /\+MEDIA_URL=https:\/\/example\.com\/media/);
-  assert.match(prompt, /closed only when the defect it describes is gone everywhere it applies/);
+  assert.match(prompt, /closed only when the defect it describes is gone everywhere in the release it applies/);
 });
 
 test('alpha.82: releaseFirstPasses: 1 — прежний один проход; второй ответ вне схемы — итог по первому с причиной', async () => {

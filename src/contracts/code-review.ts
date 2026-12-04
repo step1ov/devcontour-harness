@@ -134,6 +134,17 @@ export const codeReviewRecordSchema = z.strictObject({
       digest: digestSchema,
     })
     .optional(),
+  /**
+   * Страховка ревью выпуска (alpha.85): блокирующие находки reviewer о
+   * файлах вне diff выпуска, записанные заметками «existing, outside the
+   * release» (число и ID).
+   */
+  outsideRelease: z
+    .strictObject({
+      count: z.number().int().positive(),
+      ids: z.array(digestSchema).max(200),
+    })
+    .optional(),
   findings: z.array(reviewFindingSchema),
   artifact: z.string().max(1000),
 });

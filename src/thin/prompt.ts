@@ -64,7 +64,14 @@ export function soloWriterText(
  * других местах выпуска следующий раунд ревью выпуска найдёт снова.
  */
 export const PAIR_SAME_CLASS_TEXT =
-  'For every finding, fix the defect by class, not only at the cited line: find the same class of defect everywhere else in the release (other files, routes, settings, tables and places of the same kind) and fix each instance in this handover. A test you weaken, skip or bypass with a fallback does not fix a finding.';
+  'For every finding, fix the defect by class, not only at the cited line: find the same class of defect everywhere else in the code this release adds or changes (other changed files, routes, settings, tables and places of the same kind) and fix each instance in this handover. Do not change code that the release did not touch to fix a class: such instances are not part of this order. A test you weaken, skip or bypass with a fallback does not fix a finding.';
+
+/**
+ * Рамки постановки в поручении исправлений (alpha.85): исправление, которое
+ * их нарушает, — само блокирующая находка следующего раунда.
+ */
+export const RELEASE_FRAME_FIX_TEXT =
+  'Keep to the frame conditions of the release brief: do not touch the areas it says not to touch, keep existing sections and behaviour working as before, and keep its done-when checks green (run them in a plain checkout). A fix that breaks a frame condition is itself a blocking finding of the next release round.';
 
 /**
  * Правило потока pair (alpha.84) в запросе новой сессии: нить solo, но сдача

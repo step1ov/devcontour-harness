@@ -20,11 +20,17 @@ import type { Engine } from '../src/engine/engine.ts';
 import { cliAdapter } from '../src/agents/cli-adapter.ts';
 import { reviewRelease, type ReleaseReviewInput } from '../src/control/review-release.ts';
 import { foldHeldBack } from '../src/control/release-gates.ts';
-import { roundBalance } from '../src/control/pair.ts';
+import { briefFrameConditions, pairFixGraph, roundBalance } from '../src/control/pair.ts';
+import {
+  OUTSIDE_RELEASE_NOTE,
+  RELEASE_SCOPE_TEXT,
+  outsideReleaseFinding,
+} from '../src/control/review-code.ts';
+import { RELEASE_FRAME_FIX_TEXT } from '../src/thin/prompt.ts';
 import { engineOf, graphOf, policyOf, ready } from './engine-fixture.ts';
 import { bin } from './runner-fixture.ts';
 import { junit } from './git-fixture.ts';
-import { verdict } from './review-fixture.ts';
+import { recordedPrompt, verdict } from './review-fixture.ts';
 
 function fixture(patch: (p: Record<string, any>) => void = () => {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'harness-a85-release-')));
@@ -199,4 +205,128 @@ test('alpha.85 R2: каскад not-run — одна находка у корн�
   );
   assert.equal(r2.findings.find((x) => x.id === root.id)!.status, 'closed');
   assert.deepEqual(roundBalance(r2, r1), { added: 1, closed: 1 });
+});
+
+const at = (
+  path: string,
+  message: string,
+  severity: 'blocking' | 'note' = 'blocking',
+  rule = 'r',
+) => ({
+  severity,
+  message,
+  path,
+  line: 3,
+  rule,
+  consequence: null,
+  evidence: null,
+  reproduction: null,
+});
+
+test('alpha.85 R1: страховка — блокирующая находка о файле вне diff без связи с выпуском — вне выпуска', () => {
+  const changed = ['src/photos.js', 'apps/web/src/upload.tsx', 'docker-compose.yml'];
+  const outside = (path: string | null, message: string, rule = 'security') =>
+    outsideReleaseFinding({ severity: 'blocking', path, message, rule }, changed);
+  assert.equal(outside('src/images.js', 'Images accept any bytes without decoding'), true);
+  assert.equal(outside('./src/photos.js:12', 'x'), false, 'файл выпуска');
+  assert.equal(outside('/tmp/w/worktree/apps/web/src/upload.tsx', 'x'), false, 'абсолютный путь');
+  assert.equal(outside('apps/web', 'x'), false, 'каталог с файлами выпуска');
+  assert.equal(outside(null, 'x'), false, 'без пути');
+  assert.equal(
+    outside('infra/Caddyfile', 'The new /photos route in src/photos.js is not routed'),
+    false,
+    'называет изменённый файл',
+  );
+  assert.equal(outside('infra/Caddyfile', 'upload.tsx posts to /api/photos, not routed'), false);
+  assert.equal(outside('src/gallery.js', 'Acceptance criterion 3 is not met: no gallery'), false);
+  assert.equal(outside('src/images.js', 'Брифом запрещено: рамки нарушены'), false);
+  assert.equal(
+    outsideReleaseFinding({ severity: 'note', path: 'src/images.js', message: 'x' }, changed),
+    false,
+    'заметка не трогается',
+  );
+  assert.equal(
+    outsideReleaseFinding(
+      { severity: 'blocking', path: 'deploy/prod.env', message: 'no MEDIA_URL' },
+      changed,
+      (p) => p !== 'deploy/prod.env',
+    ),
+    false,
+    'файла не было до выпуска (или он в топологии) — выпуск отвечает за него',
+  );
+});
+
+test('alpha.85 R1: находка вне выпуска — заметка «existing, outside the release», раунд её не держит; запись считает понижения', async () => {
+  const f = fixture();
+  ready(f.engine, graphOf({ a: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({
+    reviewer: {
+      ...verdict(false, {
+        findings: [
+          at('src/images.js', 'Images verifier accepts any bytes without decoding'),
+          at('src/photos.js', 'Photos upload stores the payload without validation'),
+        ],
+      }),
+      recordPrompt: true,
+    },
+  });
+  const r1 = await f.review();
+  assert.ok(recordedPrompt(f.scenarioPath, 'reviewer', 1).includes(RELEASE_SCOPE_TEXT));
+  assert.match(RELEASE_SCOPE_TEXT, /Frame conditions/);
+  assert.match(RELEASE_SCOPE_TEXT, /HARNESS_\* variable/);
+  const images = r1.findings.find((x) => x.path === 'src/images.js')!;
+  const photos = r1.findings.find((x) => x.path === 'src/photos.js')!;
+  assert.equal(images.severity, 'note');
+  assert.ok(images.message.startsWith(OUTSIDE_RELEASE_NOTE + ': '));
+  assert.equal(photos.severity, 'blocking');
+  assert.equal(r1.approved, false);
+  assert.deepEqual(r1.outsideRelease, { count: 1, ids: [images.id] });
+  assert.match(r1.summary, /1 blocking finding about files outside the release diff/);
+
+  // Исправление: осталась только находка вне выпуска — раунд одобрен.
+  f.move({ 'src/photos.js': 'exports.upload = (b) => b;\n' }, 'fix');
+  f.scenario({
+    reviewer: verdict(false, {
+      findings: [at('src/images.js', 'Images verifier accepts any bytes without decoding')],
+      previous: [
+        { id: photos.id, status: 'closed', basis: 'validated' },
+        { id: images.id, status: 'open', basis: 'still there' },
+      ],
+    }),
+  });
+  const r2 = await f.review();
+  assert.equal(r2.approved, true, r2.summary);
+  assert.equal(r2.findings.find((x) => x.id === images.id)!.severity, 'note');
+
+  // Поручение исправлений — только блокирующие находки и рамки постановки.
+  const graph = pairFixGraph(f.policy, r1, ['Не трогать раздел «Изображения»']);
+  const goal = graph.orders[0]!.goal;
+  assert.ok(goal.includes(photos.message.trim()));
+  assert.ok(!goal.includes(OUTSIDE_RELEASE_NOTE), 'заметки вне выпуска — не в поручении');
+  assert.ok(goal.includes(RELEASE_FRAME_FIX_TEXT));
+  assert.match(goal, /Frame conditions found in the brief:\n- Не трогать раздел «Изображения»/);
+  assert.equal(graph.orders[0]!.acceptance.length, 1);
+});
+
+test('alpha.85 R1: рамки постановки — разделы «не трогать» и «Готово, когда», строки «как раньше»', () => {
+  const brief = [
+    '# Фото чая',
+    'Нужна загрузка фото к записи о чае.',
+    '- Раздел «Изображения» работает как раньше.',
+    '## Не трогать',
+    '- infra/ и docker-compose.yml',
+    '- админку',
+    '## Готово, когда',
+    '- pnpm check и pnpm test зелёные на чистом checkout',
+    '## Критерии',
+    '- фото видно в карточке',
+  ].join('\n');
+  assert.deepEqual(briefFrameConditions(brief), [
+    'Раздел «Изображения» работает как раньше.',
+    'infra/ и docker-compose.yml',
+    'админку',
+    'pnpm check и pnpm test зелёные на чистом checkout',
+  ]);
+  assert.deepEqual(briefFrameConditions('# X\n- do the thing\n'), []);
 });

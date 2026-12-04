@@ -562,6 +562,7 @@ export async function reviewBranch(
       release ? FAILURE_PATHS_RELEASE_TEXT : '',
       release ? RELEASE_REVIEW_COMPLETENESS_TEXT : '',
       release ? PLAIN_CHECKOUT_RELEASE_TEXT : '',
+      release ? RELEASE_SCOPE_TEXT : '',
       release ? RELEASE_DEFECT_CLASSES_TEXT : '',
       angle ?? '',
       'Report execution.commands or an empty list with execution.noCommandsReason. Findings need a message; use null where a field does not apply.',
@@ -930,7 +931,42 @@ export async function reviewBranch(
   // целиком валидным; иначе раунд неодобрен, прежние находки не меняются.
   const applied = parsed.success && !issues.length ? parsed.data : undefined;
   const transitions = new Map((applied?.previous ?? []).map((t) => [t.id, t]));
-  const reported = (applied?.findings ?? []).map((f) => ({ ...f, id: findingId(subject, f) }));
+  // Страховка «только дефекты выпуска» (alpha.85, R1): блокирующая находка
+  // reviewer о файле вне diff выпуска без связи с выпуском — заметка вне
+  // выпуска. ID — по исходному тексту: та же находка в следующем раунде —
+  // та же запись.
+  const outside = new Set<string>();
+  // Пути, которые были до выпуска (на merge-base), кроме файлов топологии:
+  // их проверку договор выпуска требует, даже если выпуск их не менял.
+  const topologyFiles = new Set(policy.release?.topology ?? []);
+  const preexisting = new Set<string>();
+  if (release)
+    for (const p of new Set(
+      (applied?.findings ?? [])
+        .filter((f) => outsideReleaseFinding(f, names))
+        .flatMap((f) => findingPaths(f.path)),
+    ))
+      if (
+        !topologyFiles.has(p) &&
+        !p.startsWith('/') &&
+        (await rawGit(path, ['cat-file', '-e', `${mergeBase}:${p}`]).then(
+          () => true,
+          () => false,
+        ))
+      )
+        preexisting.add(p);
+  const reported = (applied?.findings ?? []).map((f) => {
+    const id = findingId(subject, f);
+    if (!release || !outsideReleaseFinding(f, names, (p) => preexisting.has(p)))
+      return { ...f, id };
+    outside.add(id);
+    return {
+      ...f,
+      id,
+      severity: 'note' as const,
+      message: `${OUTSIDE_RELEASE_NOTE}: ${f.message}`,
+    };
+  });
   const clipped = (x: { message: string; rule: string; path: string }) => ({
     message: execution.redact(x.message).slice(0, 12000),
     rule: execution.redact(x.rule).slice(0, 200),
@@ -966,7 +1002,13 @@ export async function reviewBranch(
           basis: execution.redact(t.basis).slice(0, 4000),
         };
       if (f.status !== 'open' && reported.some((r) => r.id === f.id))
-        return { ...f, status: 'open' as const, changedIn: round, basis: 'найдена снова' };
+        return {
+          ...f,
+          ...(outside.has(f.id) ? { severity: 'note' as const } : {}),
+          status: 'open' as const,
+          changedIn: round,
+          basis: 'найдена снова',
+        };
       return f;
     }),
     ...reported
@@ -1019,9 +1061,12 @@ export async function reviewBranch(
     at: new Date().toISOString(),
     // Одобрение — и по итоговым находкам: повторно открытая блокирующая
     // находка (тот же текст, сообщённый заметкой) раунд не одобряет.
+    // Отказ reviewer только из-за находок вне выпуска (alpha.85) — не отказ:
+    // решают итоговые открытые блокирующие находки.
     approved:
       parsed.success &&
-      parsed.data.approved &&
+      (parsed.data.approved ||
+        (outside.size > 0 && !reported.some((f) => f.severity === 'blocking'))) &&
       !issues.length &&
       !findings.some((f) => f.status === 'open' && f.severity === 'blocking'),
     summary: redactThenClip(
@@ -1029,6 +1074,9 @@ export async function reviewBranch(
         (issues.length ? ' / ' + issues.join('; ') : '') +
         (controllerNow.size
           ? ` / controller: ${[...controllerNow.values()].map((x) => x.rule).join(', ')}`
+          : '') +
+        (outside.size
+          ? ` / controller: ${outside.size} blocking finding${outside.size === 1 ? '' : 's'} about files outside the release diff recorded as notes (${OUTSIDE_RELEASE_NOTE})`
           : ''),
       12000,
       execution.redact,
@@ -1053,6 +1101,9 @@ export async function reviewBranch(
     ...(passes ? { passes } : {}),
     ...(independent ? { independent } : {}),
     ...(delta ? { delta: { from: delta.from, files: delta.files, digest: delta.digest } } : {}),
+    ...(outside.size
+      ? { outsideRelease: { count: outside.size, ids: [...outside].slice(0, 200) } }
+      : {}),
     findings,
     artifact: join(dir, 'review.json'),
   });
@@ -1143,7 +1194,7 @@ export async function releaseDelta(
  * в соседних строках файла.
  */
 export const RELEASE_PREVIOUS_TEXT =
-  ' (a release finding is closed only when the defect it describes is gone everywhere it applies — every file, section and place of the same kind — not only at the cited path and line; check the whole class, and keep it open otherwise)';
+  ' (a release finding is closed only when the defect it describes is gone everywhere in the release it applies — every changed file, section and place of the same kind — not only at the cited path and line; check the whole class within the release, and keep it open otherwise)';
 
 /** Раздел запроса раунда 2+: изменения с прошлого раунда и проверка «новое — везде». */
 export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): string {
@@ -1154,8 +1205,8 @@ export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): st
       : delta.diff;
   return [
     `CHANGES SINCE THE PREVIOUS RELEASE REVIEW ROUND (round ${previousRound} reviewed ${delta.from}; ${delta.files} files changed since, usually the fixes of its findings). Fixes often introduce new defects: review this delta first and with extra care, then the whole release as usual.`,
-    'New-setting check: for every setting, environment variable, config key, route, command, file path or public name that this delta adds, renames or removes, find every place that must know it and check it is updated there too: environment examples (.env.example and its sections), setup, run and deploy docs and READMEs, config schemas and environment checks, worktree or environment generators and scripts, deploy topology (compose files, gateway or proxy routes, production env files), and tests. Each place left out is a blocking finding; name the file.',
-    'Fixed-class check: for every defect this delta fixes, find the same class of defect elsewhere in the release (other files, routes, settings, tables and places of the same kind), not only at the fixed line. Each remaining instance is a blocking finding; name the file and line.',
+    'New-setting check: for every setting, environment variable, config key, route, command, file path or public name that this delta adds, renames or removes and that product code reads, find every place that must know it and check it is updated there too: environment examples (.env.example and its sections), setup, run and deploy docs and READMEs, config schemas and environment checks, worktree or environment generators and scripts, deploy topology (compose files, gateway or proxy routes, production env files), and tests. Each place left out is a blocking finding caused by this release; name the file and the changed file that adds the setting.',
+    'Fixed-class check: for every defect this delta fixes, find the same class of defect elsewhere in the release diff (other changed files, routes, settings, tables and places of the same kind that this release adds or changes), not only at the fixed line. Each remaining instance in the release is a blocking finding; name the file and line. The same class in code the release did not touch is a note that starts with "existing, outside the release", not a blocking finding.',
     'Files changed since the previous round: ' + JSON.stringify(delta.names.slice(0, 200)),
     'Diff since the previous round:\n' + diff,
   ].join('\n\n');
@@ -1166,7 +1217,77 @@ export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): st
  * (поток pair, исправления выпуска) их ищет каждый проход ревью выпуска.
  */
 export const RELEASE_DEFECT_CLASSES_TEXT =
-  'Defect classes to search in every release round, everywhere they apply: tests weakened so that they pass without proving the behaviour — skipped, made conditional, or silently passing when the environment, a service or a setting is missing (a missing test environment must fail the run, not skip it); environment or config lookups that fall back to standard ports, default hosts or default services instead of failing when the setting is missing; untrusted input accepted without decoding or validating its content (for example an upload accepted by its container type or extension without a decodable image, a payload stored without validation). Each instance is a blocking finding with path, line and evidence.';
+  'Defect classes to search in every release round, in all the code this release adds or changes (the diff base..head): tests weakened so that they pass without proving the behaviour — skipped, made conditional, or silently passing when the environment, a service or a setting is missing (a missing test environment must fail the run, not skip it); environment or config lookups that fall back to standard ports, default hosts or default services instead of failing when the setting is missing; untrusted input accepted without decoding or validating its content (for example an upload accepted by its container type or extension without a decodable image, a payload stored without validation). Each instance in the release diff is a blocking finding with path, line and evidence; the same class in code the release did not touch is a note that starts with "existing, outside the release".';
+
+/** Начало заметки о дефекте вне выпуска (alpha.85): в поручения исправлений не попадает. */
+export const OUTSIDE_RELEASE_NOTE = 'existing, outside the release';
+
+/** Путь находки без `./`, `a/`/`b/` diff и `:строка[:колонка]`. */
+const findingPath = (path: string) =>
+  path
+    .trim()
+    .replace(/^\.\//, '')
+    .replace(/^[ab]\//, '')
+    .replace(/:\d+(?::\d+)?$/, '')
+    .replace(/\/+$/, '');
+
+/** Упоминание договора выпуска в правиле или тексте находки (alpha.85). */
+const CONTRACT_REFERENCE =
+  /\b(?:release-contract|acceptance criteri(?:on|a)|criteri(?:on|a)|brief|frame condition|regression)\b|критери|постановк|бриф|рамк|регресс/i;
+
+/** Пути находки (через запятую или пробел) без `./`, `a/` и `:строка`. */
+export const findingPaths = (path: string | null | undefined) =>
+  (path ?? '')
+    .split(/[,;]\s*|\s+/)
+    .map(findingPath)
+    .filter(Boolean);
+
+/**
+ * Страховка controller (alpha.85, R1): блокирующая находка reviewer о файле,
+ * которого выпуск не менял (`changed` — файлы diff базы выпуска..head), —
+ * дефект вне выпуска, если каждый её путь был до выпуска (`preexisting`:
+ * файл или каталог на базе выпуска, не файл топологии) и ни её текст, ни
+ * правило не называют изменённый файл выпуска (путь или отличимое имя
+ * файла) и не ссылаются на договор (критерий, постановку, рамки,
+ * регрессию). Находка без пути, о файле или каталоге выпуска, о файле,
+ * которого нет на базе (выпуск должен его создать), — не трогается.
+ */
+export function outsideReleaseFinding(
+  f: { severity: string; path?: string | null; message: string; rule?: string | null },
+  changed: readonly string[],
+  preexisting: (path: string) => boolean = () => true,
+): boolean {
+  if (f.severity !== 'blocking' || !f.path?.trim()) return false;
+  const names = changed.map((n) => n.replace(/^\.\//, ''));
+  const parts = findingPaths(f.path);
+  if (!parts.length || !parts.every(preexisting)) return false;
+  const inRelease = (p: string) =>
+    names.some((n) => n === p || p.endsWith('/' + n) || n.startsWith(p + '/'));
+  if (parts.some((p) => p === '.' || inRelease(p))) return false;
+  const text = `${f.rule ?? ''}\n${f.message}`;
+  if (CONTRACT_REFERENCE.test(text)) return false;
+  const word = (w: string) =>
+    new RegExp(`(?<![\\w./-])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(text);
+  return !names.some((n) => {
+    const base = n.split('/').at(-1) ?? n;
+    return text.includes(n) || (base.length >= 5 && base.includes('.') && word(base));
+  });
+}
+
+/**
+ * Что блокирует ревью выпуска (alpha.85): дефект в diff выпуска или
+ * поведение, которое выпуск ломает; тот же класс в нетронутом коде —
+ * заметка «existing, outside the release». Рамки постановки (что не
+ * трогать, что работает как раньше, «Готово, когда») reviewer выписывает
+ * сам и проверяет их; чтение `HARNESS_*` продуктом, добавленное выпуском, —
+ * блокирующая находка.
+ */
+export const RELEASE_SCOPE_TEXT = [
+  'Release scope: block only on defects of this release. A blocking finding is (1) a defect in code that the release diff adds or changes, or (2) behaviour that the release breaks: a gate or test it turns red, or existing behaviour it changes although the RELEASE CONTRACT does not ask for that change. A defect of the same class in code that the release did not touch is a note whose message starts with "existing, outside the release"; it is never a blocking finding and nobody fixes it in this release.',
+  `A blocking finding whose path is a file the release did not change must say why the release is responsible: name in its message the changed file of this release that causes or requires it (for example the new route in one file that an untouched gateway config does not serve), or the acceptance criterion, brief requirement or frame condition it fails (with that word: criterion, brief or frame condition). Otherwise the controller records it as a note "${OUTSIDE_RELEASE_NOTE}".`,
+  'Frame conditions: before reading the diff, write down the frame conditions of the briefs and owner answers — the areas not to touch, the existing sections and behaviour that must keep working as before, and the done-when checks («Готово, когда», for example the project checks that must stay green). Every change of this release in a forbidden area and every change of existing behaviour that the contract does not ask for is a blocking finding that names the frame condition; a done-when check that fails at head is a blocking finding too.',
+  'Harness independence: product code must not need the harness. A read of a HARNESS_* variable, or of the file HARNESS_ATTEMPT_ENV_FILE names, that this release adds to product code, its build or task configuration or its own documented check commands is a blocking finding; name the file and the variable.',
+].join('\n');
 
 /**
  * Угол второго независимого первого прохода раунда 1 ревью выпуска
@@ -1176,7 +1297,7 @@ export const RELEASE_DEFECT_CLASSES_TEXT =
 export const SECOND_FIRST_PASS_TEXT = [
   'Your angle in this independent pass: a checklist, not a read-through. Another reviewer reads the same release independently; do not repeat a general read.',
   '1. Contract checklist: before reading the diff, write down every item of the RELEASE CONTRACT above — each acceptance criterion of each order, each requirement of the briefs and each owner answer — and check each item against the code at head (where it is implemented, which path a user takes, what happens on its failure path). An item that is not met at head is a blocking finding that names the item.',
-  '2. Known defect classes: search the whole release for each of these, everywhere it applies: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives (environment examples, compose and deploy files, config schema and validation, docs, tests); a defect fixed at one line but not by class — when you find one instance, look for the same class in every other file and place.',
+  '2. Known defect classes: search all the code this release adds or changes for each of these: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives (environment examples, compose and deploy files, config schema and validation, docs, tests); a defect fixed at one line but not by class — when you find one instance, look for the same class in every other changed file and place of the release (in code the release did not touch it is a note "existing, outside the release").',
   'Report every instance as its own finding with path, line, rule and evidence.',
 ].join('\n');
 
