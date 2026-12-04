@@ -93,6 +93,7 @@ import { stageOfStep } from './stage.ts';
 import { setupProgress } from './setup-progress.ts';
 import { cachedUpdates, installedHarness, loadUpdatesConfig } from '../update/check.ts';
 import type { PreviewView, UpdatesView } from '../projections/operator-view.ts';
+import { latestLoopView } from './agent.ts';
 import { livePreviews } from './preview.ts';
 
 type StatusData = z.output<typeof statusDataSchema>;
@@ -2170,6 +2171,8 @@ export function harnessView(
   const updates = options.workId === undefined ? updatesInput(stateDir, policy.baseDir) : undefined;
   // Живые превью результата — из их receipt, только чтение (docs/previews.md).
   const previews = options.workId === undefined ? previewsInput(stateDir) : undefined;
+  // Последний цикл потока agent (alpha.85) — из его записи, только чтение.
+  const agent = options.workId === undefined ? latestLoopView(stateDir, policy.policy) : undefined;
   const project = (input: OperatorViewInput) => {
     if (options.workId !== undefined) return workDetailView(input, options.workId, projection);
     // Пока работ нет — ход настройки (ревизия 7).
@@ -2181,6 +2184,7 @@ export function harnessView(
         ...input,
         ...(updates ? { updates } : {}),
         ...(previews ? { previews } : {}),
+        ...(agent ? { agent } : {}),
         ...(progress ? { setup: progress } : {}),
       },
       projection,

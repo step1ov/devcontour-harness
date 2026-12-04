@@ -25,6 +25,7 @@ import {
   WORKSPACE_OWNER,
   INPUT_SOURCE_KIND,
   digestOf,
+  sha256,
   harnessModeOf,
   pairFlowOn,
 } from '../contracts/index.ts';
@@ -33,8 +34,22 @@ import { releaseBaseSha } from '../engine/runner.ts';
 import { recordDocsWorks } from './lead.ts';
 import { pairReleaseReviewCap } from './pair.ts';
 import { failureSummaryLine } from '../verification/failure-summary.ts';
+import { git } from '../environment/process.ts';
 import { checkGates, commitOf } from './gates-check.ts';
-import { fullGatesProblem, recordGatesRun } from './release-gates.ts';
+import { gateBasis } from '../verification/applicability.ts';
+import {
+  cleanEnvFallbackGates,
+  cleanEnvGatesOf,
+  conclusiveFailure,
+  gateTimedOut,
+  readCleanEnvCache,
+  writeCleanEnvCache,
+  type CleanGateResult,
+  unknownCleanEnvGates,
+  foldHeldBack,
+  fullGatesProblem,
+  recordGatesRun,
+} from './release-gates.ts';
 import {
   GATE_ENVIRONMENT_TEXT,
   gatesEvidenceFor,
@@ -42,7 +57,9 @@ import {
   reviewBranch,
   reviewRepository,
   type CodeReviewContext,
+  type CleanEnvOutcome,
   type CodeReviewInput,
+  OUTSIDE_RELEASE_NOTE,
   type ReleaseGatesOutcome,
 } from './review-code.ts';
 
@@ -60,6 +77,31 @@ export interface ReleaseReviewInput {
   signal?: AbortSignal;
   /** Явные работы документации выпуска (`--docs-work`, alpha.72, P9-6). */
   docsWorks?: readonly string[];
+  /**
+   * Договор выпуска из файлов (alpha.85, `--brief`/`--owner-answers`, поток
+   * agent): постановка и ответы владельца вместо работ и постановок графов
+   * состояния; база — только явная (`base`).
+   */
+  inputs?: ReleaseInputs;
+  /** Свой ключ предмета ревью (alpha.85, цикл agent): раунды цикла — свои. */
+  subject?: string;
+  /**
+   * Предел раундов предмета вместо `maxAttempts * 2` (alpha.85, цикл agent:
+   * `release.maxRounds` с продолжениями владельца); с `inputs` второй проход
+   * строгий, как в pair: ревью сдачи не было.
+   */
+  maxRounds?: number;
+}
+
+/** Файл договора выпуска (alpha.85): путь, как назван, и текст. */
+export interface ReleaseInputFile {
+  path: string;
+  text: string;
+}
+/** Договор выпуска из файлов: постановка и, если есть, ответы владельца. */
+export interface ReleaseInputs {
+  brief: ReleaseInputFile;
+  answers?: ReleaseInputFile;
 }
 
 /**
@@ -278,6 +320,14 @@ export async function reviewRelease(
   input: ReleaseReviewInput,
 ): Promise<CodeReviewRecord> {
   const repo = reviewRepository(ctx.policy, input.repositoryId);
+  // Договор из файлов (alpha.85): база только явная — база попыток
+  // состояния к постановке файла отношения не имеет.
+  if (input.inputs && !input.base)
+    throw new HarnessError(
+      'INVALID_INPUT',
+      'review-release --brief: назовите --base (база выпуска, от которой ветка постановки)',
+      [{ path: ['--base'], message: 'required with --brief' }],
+    );
   const base = input.base ?? ctx.engine.read((v) => releaseBaseOf(v, repo.id));
   if (!base)
     throw new HarnessError(
@@ -288,19 +338,23 @@ export async function reviewRelease(
   const head = input.head ?? repo.targetRef;
   // Шаг документации (alpha.70): до приёмки выпуска принята работа docs
   // после корневых работ; `required` — отказ без неё.
-  const docs = ctx.engine.read((v) => {
-    checkDocsWorks(v, input.docsWorks, 'review-release');
-    return releaseDocsState(v, ctx.policy, input.docsWorks ? { docsWorks: input.docsWorks } : {});
-  });
-  const docsLine = releaseDocsLine(docs);
-  if (docs.mode === 'required' && releaseDocsOpen(docs) && docsLine)
-    throw new HarnessError(
-      'NOT_READY',
-      `review-release: ${docsLine}; release.docs: required — сначала ${RELEASE_DOCS_HINT}`,
-    );
-  // Явно названная работа документации закрыла шаг — запись журнала ведущего.
-  if (input.docsWorks?.length && docs.declared?.length)
-    recordDocsWorks(ctx.engine, docs.declared, 'review-release');
+  // Договор из файлов (alpha.85): работ нет — шага работ документации тоже;
+  // документацию проверяет само ревью (раздел договора в тонком режиме).
+  if (!input.inputs) {
+    const docs = ctx.engine.read((v) => {
+      checkDocsWorks(v, input.docsWorks, 'review-release');
+      return releaseDocsState(v, ctx.policy, input.docsWorks ? { docsWorks: input.docsWorks } : {});
+    });
+    const docsLine = releaseDocsLine(docs);
+    if (docs.mode === 'required' && releaseDocsOpen(docs) && docsLine)
+      throw new HarnessError(
+        'NOT_READY',
+        `review-release: ${docsLine}; release.docs: required — сначала ${RELEASE_DOCS_HINT}`,
+      );
+    // Явно названная работа документации закрыла шаг — запись журнала ведущего.
+    if (input.docsWorks?.length && docs.declared?.length)
+      recordDocsWorks(ctx.engine, docs.declared, 'review-release');
+  }
   // Полный прогон gates на цели выпуска (alpha.71, ревью B): нет годного —
   // review-release исполняет его сам. С alpha.84 (A4) — одновременно с
   // проходами reviewer на том же коммите, а не до них: провалившийся gate —
@@ -318,6 +372,41 @@ export async function reviewRelease(
   const gates = problem() ? releaseGates(ctx, repo, sha, input.signal, stop) : undefined;
   // Обещание ждёт обзор; отказ до ожидания — не «необработанный».
   gates?.catch(() => undefined);
+  // Проход в чистом окружении (alpha.85, R3): после полного прогона (или
+  // сразу, если годный прогон уже есть), параллельно с проходами reviewer.
+  // Начинает его обзор — только после сверки с прежним одобренным раундом
+  // (ревью R2-S1): возвращённый прежний раунд прохода не запускает, и в
+  // фоне после выхода ничего не остаётся.
+  const cleanStop = new AbortController();
+  let clean: Promise<CleanEnvOutcome> | undefined;
+  const startClean = () =>
+    (clean ??= (async () => {
+      const mergeBase = await git(path, 'merge-base', base, sha).catch(() => undefined);
+      return cleanPass(ctx, repo, {
+        sha,
+        ...(mergeBase ? { mergeBase } : {}),
+        full: gates,
+        signal: AbortSignal.any([
+          ...(input.signal ? [input.signal] : []),
+          stop.signal,
+          cleanStop.signal,
+        ]),
+      });
+    })().catch(
+      // Сбой прохода (не провал gate): без находок и без набора — прежние
+      // находки прохода держатся как были.
+      (e: unknown): CleanEnvOutcome => ({
+        findings: [],
+        unknown: [],
+        cleanEnv: {
+          gates: [],
+          passed: false,
+          durationMs: 0,
+          error: (e instanceof Error ? e.message : String(e)).slice(0, 2000),
+          passedGates: [],
+        },
+      }),
+    ));
   try {
     return await reviewBranch(
       ctx,
@@ -335,21 +424,37 @@ export async function reviewRelease(
       },
       {
         contract: async ({ path, head: sha }) => {
-          const c = await releaseContract(ctx, repo.id, path, sha);
-          return { prompt: c.prompt, digest: c.digest };
+          const c = await releaseContract(ctx, repo.id, path, sha, input.inputs);
+          return {
+            prompt: c.prompt,
+            digest: c.digest,
+            ...(c.inputs ? { inputs: c.inputs } : {}),
+          };
         },
         ...(gates ? { gates } : {}),
+        clean: startClean,
+        ...(input.subject ? { subject: input.subject } : {}),
         // Поток pair (alpha.84, решение владельца): ревью сдачи не было, меток
         // у поручений драйвера нет — второй проход ревью выпуска строгий
         // всегда. Предел раундов — не ниже release.maxRounds (с продолжениями).
-        ...(pairFlowOn(ctx.policy)
+        ...(pairFlowOn(ctx.policy) && !input.inputs
           ? {
               pair: {
                 strict: true,
-                maxRounds: ctx.engine.read((v) => pairReleaseReviewCap(v, ctx.policy)),
+                maxRounds:
+                  input.maxRounds ?? ctx.engine.read((v) => pairReleaseReviewCap(v, ctx.policy)),
               },
             }
-          : {}),
+          : // Договор из файлов (alpha.85, поток agent): ни gates, ни ревью
+            // сдачи не было — второй проход строгий, как в pair.
+            input.inputs
+            ? {
+                pair: {
+                  strict: true,
+                  ...(input.maxRounds !== undefined ? { maxRounds: input.maxRounds } : {}),
+                },
+              }
+            : {}),
       },
     );
   } catch (error) {
@@ -362,8 +467,17 @@ export async function reviewRelease(
       () => undefined,
       (e: unknown) => (e instanceof Error ? e : new Error(String(e))),
     );
+    // Проход в чистом окружении не нужен раунду, которого не будет: он
+    // прерывается, и его дерево и стек убираются до выхода (N1).
+    cleanStop.abort();
+    await clean?.catch(() => undefined);
     if (failed && stop.signal.aborted) throw failed;
     throw error;
+  } finally {
+    // Ни один путь выхода не оставляет проход в фоне (ревью R2-S1): начатый
+    // и не дождавшийся обзором — прерван и дождан (дерево и стек убраны).
+    cleanStop.abort();
+    await clean?.catch(() => undefined);
   }
 }
 
@@ -401,10 +515,11 @@ async function releaseGates(
     throw error;
   }
   // Прерванный прогон не записывается и не провал кода (ревью final M3).
-  if (run.interrupted)
+  if (run.interrupted) {
     throw refuse(
       `review-release: полный прогон gates ${repo.id} на ${sha.slice(0, 12)} прерван (${run.interrupted}) — это не провал кода: повторите review-release (или harness gates --sha ${sha})`,
     );
+  }
   recordGatesRun(ctx.engine, ctx.policy, run);
   const failed = run.gates.filter(
     (g) =>
@@ -415,13 +530,18 @@ async function releaseGates(
         run.gates.some((x) => x.gate === g.coveredBy)
       ),
   );
+  // Каскад `not-run` (alpha.85): gate, не исполненный из-за провала своей
+  // предпосылки, — не находка; находка — у провалившегося корня, и она
+  // называет удержанные им gates.
+  const { roots, held } = foldHeldBack(repo, failed);
+  const rootGates = failed.filter((g) => roots.includes(g.gate));
   // Каждый провал — окружение или инструмент (alpha.84, решение D8): код
   // ни при чём, исправлять в раунде нечего — отказ `NOT_READY` с причиной
   // окружения, раунд не записывается, проходы останавливаются. Провал кода
   // рядом с провалом окружения — находки раунда, как прежде.
-  if (failed.length && failed.every((g) => g.environment))
+  if (rootGates.length && rootGates.every((g) => g.environment))
     throw refuse(
-      `review-release: полный прогон gates ${repo.id} на ${sha.slice(0, 12)} не прошёл только по окружению или инструменту (${failed.map((g) => `${g.gate}: ${g.environment}`).join('; ')}) — это не провал кода, раунд ревью не записан: исправьте окружение или определение gate и повторите review-release`,
+      `review-release: полный прогон gates ${repo.id} на ${sha.slice(0, 12)} не прошёл только по окружению или инструменту (${rootGates.map((g) => `${g.gate}: ${g.environment}`).join('; ')}) — это не провал кода, раунд ревью не записан: исправьте окружение или определение gate и повторите review-release`,
     );
   // Прогон прошёл, а запись состояния его не принимает (итог не записан,
   // основание другое) — не провал кода: прежний отказ до приёмки.
@@ -435,10 +555,336 @@ async function releaseGates(
   const evidence = await gatesEvidenceFor(ctx.stateDir, repo.id, sha);
   return {
     ...(evidence ? { evidence } : {}),
-    findings: failed.map((g) => ({ gate: g.gate, message: gateFindingText(repo, run, g) })),
+    findings: rootGates.map((g) => ({
+      gate: g.gate,
+      message: gateFindingText(repo, run, g, held.get(g.gate) ?? []),
+      ...(held.get(g.gate)?.length ? { heldBack: held.get(g.gate)! } : {}),
+    })),
+    heldBack: [...held.values()].flat(),
+    green: run.gates
+      .filter((g) => g.status === 'passed' || g.status === 'skipped-covered')
+      .map((g) => g.gate),
     run: { id: run.id, passed: run.passed, durationMs: run.durationMs },
     startedAt,
   };
+}
+
+type GatesRun = Awaited<ReturnType<typeof checkGates>>;
+/** Исход gate на merge-base выпуска (ревью R2-S3): `inconclusive` — сравнения нет. */
+type BaseState = 'passes' | 'fails' | 'absent' | 'inconclusive';
+/** Итог чистого набора на одном SHA: исполненные сейчас и взятые из кэша gates. */
+type CleanRun = { sha: string; gates: CleanGateResult[] } | { error: string };
+
+/**
+ * Проход в чистом окружении ревью выпуска (alpha.85, R3, ревью B): gates
+ * чистого набора (`release.cleanEnvGates`, умолчание или запасные сценарии
+ * корневого package.json) ещё раз — без переменных harness, DevContour,
+ * попытки и портов и без файлов `.env`, но с окружением, объявленным
+ * политикой. Идёт после полного прогона (`full`; нет — годный прогон уже
+ * есть, тогда сразу), под своим именем проекта compose, параллельно с
+ * проходами reviewer. Красный в чистом окружении gate (зелёный в полном
+ * прогоне или запасной) — блокирующая находка, только если тот же gate
+ * проходит в чистом окружении на merge-base выпуска (или его там нет);
+ * красный и там — заметка «existing, outside the release»; провал по
+ * окружению или инструменту — заметка окружения. Отказ прохода — без
+ * находок, с причиной в записи.
+ */
+async function cleanPass(
+  ctx: CodeReviewContext,
+  repo: ExecutionPolicy['repositories'][number],
+  o: {
+    sha: string;
+    mergeBase?: string;
+    full: Promise<ReleaseGatesOutcome> | undefined;
+    signal: AbortSignal;
+  },
+): Promise<CleanEnvOutcome> {
+  const unknown = unknownCleanEnvGates(ctx.policy, repo);
+  if (unknown.length)
+    process.stderr.write(
+      `harness: release.cleanEnvGates называет gates, которых нет в репозитории ${repo.id}: ${unknown.join(', ')} — проход в чистом окружении их не исполняет\n`,
+    );
+  // Полный прогон отказал — раунда не будет, проход не нужен.
+  const full = o.full ? await o.full.catch(() => undefined) : undefined;
+  if (o.full && !full) return { set: [], findings: [], unknown };
+  const fallback = await cleanEnvFallbackAt(ctx, repo, o.sha);
+  const ids = fallback.length ? fallback.map((g) => g.id) : cleanEnvGatesOf(ctx.policy, repo);
+  if (!ids.length) return { set: [], findings: [], unknown };
+  const started = Date.now();
+  // Полный прогон этого раунда — его зелёные; годный прежний — все gates.
+  // Красный в полном прогоне gate — уже находка полного прогона: в чистом
+  // окружении он не исполняется (ревью R2-S5), его прежняя находка прохода
+  // остаётся как была.
+  const green = new Set(full ? full.green : repo.gates.map((g) => g.id));
+  const fallbackIds = new Set(fallback.map((g) => g.id));
+  const runIds = ids.filter((id) => green.has(id) || fallbackIds.has(id));
+  if (!runIds.length) return { set: ids, findings: [], unknown };
+  // Предел прохода — от его начала (после полного прогона): голова и
+  // merge-base, по пределу полного прогона на каждый.
+  const signal = withTimeout(o.signal, fullGatesBudgetMs(ctx.policy, repo) * 2);
+  const head = await cleanRun(ctx, repo, fallback, o.sha, runIds, signal);
+  if ('error' in head)
+    return {
+      set: ids,
+      findings: [],
+      unknown,
+      cleanEnv: {
+        gates: runIds,
+        passed: false,
+        durationMs: Date.now() - started,
+        error: head.error.slice(0, 2000),
+        passedGates: [],
+      },
+    };
+  const cleanRepo = { ...repo, gates: [...repo.gates, ...fallback] };
+  const failed = head.gates.filter((g) => g.status !== 'passed');
+  const { roots, held } = foldHeldBack(cleanRepo, failed);
+  const candidates = failed.filter(
+    (g) => roots.includes(g.gate) && (green.has(g.gate) || fallbackIds.has(g.gate)),
+  );
+  const environment = candidates.filter((g) => g.environment);
+  const code = candidates.filter((g) => !g.environment);
+  // Сравнение с merge-base: красный и там — не дефект выпуска. Только
+  // настоящий провал на базе (gate исполнен и упал сам, ревью R2-S3); отказ
+  // окружения или инструмента, предел времени, `not-run` и gate без итога —
+  // сравнения нет: находка остаётся блокирующей, текст называет причину.
+  let baseRun:
+    { sha: string; state: Map<string, BaseState>; reason: Map<string, string> } | undefined;
+  if (code.length && o.mergeBase && o.mergeBase !== o.sha) {
+    const baseFallback = fallbackIds.size ? await cleanEnvFallbackAt(ctx, repo, o.mergeBase) : [];
+    const present = code
+      .map((g) => g.gate)
+      .filter((id) => !fallbackIds.has(id) || baseFallback.some((b) => b.id === id));
+    const r = present.length
+      ? await cleanRun(ctx, repo, baseFallback, o.mergeBase, present, signal)
+      : undefined;
+    if (!r || !('error' in r)) {
+      const state = new Map<string, BaseState>();
+      const reason = new Map<string, string>();
+      for (const g of code) {
+        if (!present.includes(g.gate)) {
+          state.set(g.gate, 'absent');
+          continue;
+        }
+        const at = r && !('error' in r) ? r.gates.find((x) => x.gate === g.gate) : undefined;
+        if (at?.status === 'passed') state.set(g.gate, 'passes');
+        else if (at && conclusiveFailure(at)) state.set(g.gate, 'fails');
+        else {
+          state.set(g.gate, 'inconclusive');
+          reason.set(
+            g.gate,
+            !at
+              ? 'no result'
+              : at.environment
+                ? `environment or tool failure: ${at.environment}`
+                : at.status === 'failed' && gateTimedOut(at)
+                  ? 'timed out'
+                  : at.status,
+          );
+        }
+      }
+      baseRun = { sha: o.mergeBase, state, reason };
+    }
+  }
+  // Без сравнения (нет merge-base, его прогон отказал) — блокирующая, как прежде.
+  const releaseCaused = (gate: string) => baseRun?.state.get(gate) !== 'fails';
+  const findings: CleanEnvOutcome['findings'] = [
+    ...code.map((g) => {
+      const blocking = releaseCaused(g.gate);
+      const baseState = baseRun?.state.get(g.gate);
+      return {
+        gate: g.gate,
+        severity: blocking ? ('blocking' as const) : ('note' as const),
+        message: cleanEnvFindingText(
+          cleanRepo,
+          { id: g.run, sha: head.sha },
+          g,
+          held.get(g.gate) ?? [],
+          {
+            fallback: fallbackIds.has(g.gate),
+            ...(baseRun && baseState
+              ? {
+                  base: baseRun.sha,
+                  baseState,
+                  ...(baseRun.reason.has(g.gate)
+                    ? { baseReason: baseRun.reason.get(g.gate)! }
+                    : {}),
+                }
+              : {}),
+          },
+        ),
+        ...(held.get(g.gate)?.length ? { heldBack: held.get(g.gate)! } : {}),
+      };
+    }),
+    ...environment.map((g) => ({
+      gate: g.gate,
+      severity: 'note' as const,
+      message: cleanEnvFindingText(
+        cleanRepo,
+        { id: g.run, sha: head.sha },
+        g,
+        held.get(g.gate) ?? [],
+        {
+          fallback: fallbackIds.has(g.gate),
+        },
+      ),
+    })),
+  ];
+  return {
+    set: ids,
+    findings,
+    unknown,
+    cleanEnv: {
+      gates: runIds,
+      passed: head.gates.every((g) => g.status === 'passed'),
+      durationMs: Date.now() - started,
+      passedGates: head.gates.filter((g) => g.status === 'passed').map((g) => g.gate),
+      ...(code.some((g) => !releaseCaused(g.gate))
+        ? { preexisting: code.filter((g) => !releaseCaused(g.gate)).map((g) => g.gate) }
+        : {}),
+      ...(environment.length ? { environment: environment.map((g) => g.gate) } : {}),
+    },
+  };
+}
+
+/**
+ * Чистый набор на `rev` (`fallback` — запасные gates на этом `rev`): gates с
+ * определённым исходом в кэше (ревью R2-S5: тот же репозиторий, SHA и
+ * основание gate) не исполняются снова — в том числе на merge-base от
+ * раунда к раунду; остальные — один прогон, его определённые исходы
+ * дописываются в кэш. Прерванный или отказавший прогон — `error`.
+ */
+async function cleanRun(
+  ctx: CodeReviewContext,
+  repo: ExecutionPolicy['repositories'][number],
+  fallback: ExecutionPolicy['repositories'][number]['gates'],
+  rev: string,
+  ids: readonly string[],
+  signal: AbortSignal,
+): Promise<CleanRun> {
+  const cleanRepo = { ...repo, gates: [...repo.gates, ...fallback] };
+  const basisOf = (id: string) => {
+    const gate = cleanRepo.gates.find((g) => g.id === id);
+    try {
+      return gate && gateBasis(ctx.policy, cleanRepo, gate, ctx.engine.version);
+    } catch {
+      return undefined;
+    }
+  };
+  const cache = readCleanEnvCache(ctx.stateDir, repo.id, rev);
+  const reused = ids.flatMap((id) => {
+    const hit = cache.get(id);
+    const basis = basisOf(id);
+    return hit && basis && hit.basis === basis ? [hit.result] : [];
+  });
+  const missing = ids.filter((id) => !reused.some((r) => r.gate === id));
+  if (!missing.length) return { sha: rev, gates: reused };
+  const policy = fallback.length
+    ? {
+        ...ctx.policy,
+        repositories: ctx.policy.repositories.map((r) => (r.id === repo.id ? cleanRepo : r)),
+      }
+    : ctx.policy;
+  let run: GatesRun;
+  try {
+    run = await checkGates({
+      policy,
+      baseDir: '',
+      repoPath: (r) => ctx.repoPath(r.path),
+      stateDir: ctx.stateDir,
+      repositoryId: repo.id,
+      rev,
+      gates: missing,
+      skipCovered: false,
+      cleanEnvironment: true,
+      signal,
+    });
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) };
+  }
+  if (run.interrupted) return { error: `прерван: ${run.interrupted}` };
+  const fresh: CleanGateResult[] = run.gates.map((g) => ({ ...g, run: run.id }));
+  writeCleanEnvCache(
+    ctx.stateDir,
+    repo.id,
+    run.sha,
+    fresh.flatMap((g) => {
+      const basis = basisOf(g.gate);
+      return basis ? [{ basis, result: g }] : [];
+    }),
+  );
+  return {
+    sha: run.sha,
+    gates: [...fresh, ...reused.filter((r) => !fresh.some((f) => f.gate === r.gate))],
+  };
+}
+
+/**
+ * Запасные gates прохода в чистом окружении на `sha` (I3): корневой
+ * package.json и имена файлов корня из git; не прочитались — запасных нет.
+ */
+async function cleanEnvFallbackAt(
+  ctx: CodeReviewContext,
+  repo: ExecutionPolicy['repositories'][number],
+  sha: string,
+): Promise<ExecutionPolicy['repositories'][number]['gates']> {
+  if (ctx.policy.release?.cleanEnvGates !== undefined || cleanEnvGatesOf(ctx.policy, repo).length)
+    return [];
+  const path = ctx.repoPath(repo.path);
+  const pkg = await rawGit(path, ['show', `${sha}:package.json`]).then(
+    (b) => b.toString('utf8'),
+    () => undefined,
+  );
+  if (pkg === undefined) return [];
+  const files = await rawGit(path, ['ls-tree', '--name-only', sha]).then(
+    (b) => b.toString('utf8').split('\n').filter(Boolean),
+    () => [] as string[],
+  );
+  return cleanEnvFallbackGates(ctx.policy, repo, pkg, files);
+}
+
+/** Текст находки прохода в чистом окружении (alpha.85). */
+function cleanEnvFindingText(
+  repo: ExecutionPolicy['repositories'][number],
+  run: { id: string; sha: string },
+  g: GatesRun['gates'][number],
+  held: readonly string[],
+  o: { fallback: boolean; base?: string; baseState?: BaseState; baseReason?: string },
+): string {
+  const command = repo.gates.find((x) => x.id === g.gate)?.command;
+  const detail = (
+    g.failureSummary ? failureSummaryLine(g.failureSummary) : (g.message ?? g.summary ?? '')
+  )
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 2000);
+  const where = o.fallback
+    ? `The project's root package.json script "${command?.at(-1) ?? g.gate}" (gate ${g.gate}; no gate of the policy runs it as is)`
+    : `Gate ${g.gate} passes in the full gates run but`;
+  const base = o.base?.slice(0, 12);
+  return [
+    o.baseState === 'fails'
+      ? `${OUTSIDE_RELEASE_NOTE}: the documented check fails without the environment the harness injects both on the release head and at the merge base ${base}, so the release did not cause it.`
+      : '',
+    `${where} ${g.status === 'failed' ? 'fails' : `does not pass (${g.status})`} in a clean environment (the environment the policy declares, without harness, DevContour, attempt or port variables and without .env files; PATH, HOME, TMPDIR, USER, locale, CI=1 and the pinned toolchain; run ${run.id}) on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
+    command ? `Command: ${command.join(' ')}.` : '',
+    held.length ? `It held back: ${held.join(', ')}.` : '',
+    o.baseState === 'passes'
+      ? `The same check passes in the same clean environment at the merge base ${base}: the release made it depend on what the harness injects.`
+      : o.baseState === 'absent'
+        ? `The check does not exist at the merge base ${base}: the release added it.`
+        : o.baseState === 'inconclusive'
+          ? `At the merge base ${base} the same check gave no conclusive result in the same clean environment (${o.baseReason ?? 'no result'}), so it cannot count as failing before the release: kept blocking.`
+          : '',
+    g.environment
+      ? `${GATE_ENVIRONMENT_TEXT} (${g.environment}), not a code defect: recorded as a note; fix the environment or the gate definition.`
+      : o.baseState === 'fails'
+        ? ''
+        : 'The documented check fails without the environment the harness injects: make the check self-sufficient without adding default hosts, ports or services, or document the setup it needs in the check command itself.',
+    '(Recorded by the controller from the clean-environment run, no model call.)',
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 /** Текст находки провалившегося gate: команда, исход и выжимка провала. */
@@ -446,6 +892,7 @@ function gateFindingText(
   repo: ExecutionPolicy['repositories'][number],
   run: Awaited<ReturnType<typeof checkGates>>,
   g: Awaited<ReturnType<typeof checkGates>>['gates'][number],
+  held: readonly string[] = [],
 ): string {
   const command = repo.gates.find((x) => x.id === g.gate)?.command;
   const detail = (
@@ -457,6 +904,9 @@ function gateFindingText(
   return [
     `Gate ${g.gate} ${g.status === 'failed' ? 'failed' : `did not pass (${g.status})`} in the full gates run ${run.id} on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
     command ? `Command: ${command.join(' ')}.` : '',
+    held.length
+      ? `It held back ${held.length} gate${held.length === 1 ? '' : 's'} that depend${held.length === 1 ? 's' : ''} on it and did not run: ${held.join(', ')} (not separate findings; they run again in the next release round).`
+      : '',
     g.environment
       ? `${GATE_ENVIRONMENT_TEXT} (${g.environment}), not a code defect: fix the environment or the gate definition, then rerun the release review.`
       : 'Fix the code so that the gate passes; the next release round reruns the full gates.',
@@ -492,15 +942,21 @@ export async function releaseContract(
   repositoryId: string,
   path: string,
   sha: string,
-): Promise<{ prompt: string; digest: string }> {
-  const state = ctx.engine.read((v) => contractFromState(v, repositoryId));
+  inputs?: ReleaseInputs,
+): Promise<{ prompt: string; digest: string; inputs?: CodeReviewRecord['inputs'] }> {
+  // Договор из файлов (alpha.85): постановка и ответы владельца — разделы
+  // (c) и (d), работ и ответов состояния в нём нет.
+  const fromFiles = inputs ? releaseInputsContract(inputs) : undefined;
+  const state = fromFiles
+    ? { orders: [], answers: [], repositoryId }
+    : ctx.engine.read((v) => contractFromState(v, repositoryId));
   // Тонкий режим (alpha.74, P10-7): документацию выпуска проверяет само ревью
   // выпуска — поздняя работа исправлений, правящая документацию, закрывает шаг
   // (--docs-work), а устаревшая документация — находка этого же раунда.
   const docsMode = releaseDocsMode(ctx.policy);
   const docsCheck =
     harnessModeOf(ctx.policy) === 'thin' && docsMode !== 'off' ? releaseDocsCheck(docsMode) : '';
-  const owner = ctx.engine.read((v) => releaseBriefsAndAnswers(v, repositoryId));
+  const owner = fromFiles ?? ctx.engine.read((v) => releaseBriefsAndAnswers(v, repositoryId));
   const topology = ctx.policy.release?.topology ?? [];
   const files: { full: string; clipped: string }[] = [];
   for (const file of topology) {
@@ -529,8 +985,10 @@ export async function releaseContract(
   const head = (limit: (text: string, max: number) => string) =>
     [
       'RELEASE CONTRACT.',
-      '(a) Orders of all registered graphs (engine state): every acceptance criterion must hold in the accepted target as deployed, not only in tests. ' +
-        JSON.stringify(state.orders),
+      fromFiles
+        ? '(a) Orders: none — a single-brief release written by one agent session on its own branch; the brief (c) and the owner answers (d) are the whole contract. Every requirement of the brief, its frame conditions (areas it forbids to change, behaviour that must stay as before) and its done-when checks must hold in the head as deployed, not only in tests. A change to an area the brief forbids, or to the behaviour of an existing section the brief does not change, is a blocking finding.'
+        : '(a) Orders of all registered graphs (engine state): every acceptance criterion must hold in the accepted target as deployed, not only in tests. ' +
+          JSON.stringify(state.orders),
       state.answers.length
         ? '(b) Owner answers to input requests: the release must follow them. ' +
           JSON.stringify(state.answers)
@@ -560,5 +1018,35 @@ export async function releaseContract(
     prompt:
       clip(head(clip), Math.max(4096, RELEASE_CONTRACT_LIMIT - end.length - 2)) + '\n\n' + end,
     digest: digestOf(head((t) => t) + '\n\n' + tail(files.map((f) => f.full))),
+    ...(fromFiles ? { inputs: fromFiles.inputs } : {}),
+  };
+}
+
+/**
+ * Разделы договора из файлов (alpha.85): постановка — (c), ответы владельца —
+ * (d), каждый с sha256 полного текста; `inputs` — запись раунда.
+ */
+function releaseInputsContract(inputs: ReleaseInputs) {
+  const ref = (kind: 'brief' | 'owner-answers', f: ReleaseInputFile) => ({
+    kind,
+    path: f.path.slice(0, 4000),
+    sha256: sha256(f.text),
+    bytes: Buffer.byteLength(f.text, 'utf8'),
+  });
+  const brief = ref('brief', inputs.brief);
+  const answers = inputs.answers ? ref('owner-answers', inputs.answers) : undefined;
+  return {
+    briefs: [{ graph: `file ${brief.path}`, digest: brief.sha256, text: inputs.brief.text }],
+    answers: answers
+      ? [
+          {
+            source: 'owner-answers',
+            path: answers.path,
+            digest: answers.sha256,
+            text: inputs.answers!.text,
+          },
+        ]
+      : [],
+    inputs: answers ? [brief, answers] : [brief],
   };
 }

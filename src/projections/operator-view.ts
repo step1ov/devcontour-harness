@@ -21,6 +21,7 @@ import {
 } from '../contracts/operator-view-limits.ts';
 import type { ExecutionPolicy, RuntimeBinding } from '../contracts/policy.ts';
 import type { SetupProgress } from '../contracts/setup-progress.ts';
+import type { AgentLoopView } from '../contracts/agent.ts';
 import { ruCount } from '../contracts/plural.ts';
 import { fitLine, named, type LinePart } from './clip.ts';
 import { maskSecrets, maskText, type MaskContext } from './mask.ts';
@@ -808,6 +809,8 @@ export interface OperatorView {
   resources?: ResourcesView;
   /** Живые превью результата (0.1.0-alpha.66); нет — ни одно не идёт. */
   previews?: PreviewView[];
+  /** Ревизия 12: последний цикл потока agent (0.1.0-alpha.85); нет — циклов нет. */
+  agent?: AgentLoopView;
   truncated?: Partial<Record<TruncatedKey, number>>;
 }
 
@@ -1551,6 +1554,8 @@ export interface OperatorViewInput {
   resources?: ResourcesInput;
   /** Живые превью результата (receipt `harness preview-start`); нет — поля нет. */
   previews?: readonly PreviewView[];
+  /** Последний цикл потока agent (запись `<state>/agent/<id>/loop.json`); нет — поля нет. */
+  agent?: AgentLoopView;
 }
 
 /** Приёмка выпуска в представлении (ревизия 9): требование, состояние, строка. */
@@ -4845,6 +4850,7 @@ export function operatorView(input: OperatorViewInput, o: OperatorViewOptions = 
     ...(lead ? { lead } : {}),
     ...(resources ? { resources } : {}),
     ...(i.previews?.length ? { previews: previewsOf(c, i.previews, truncated) } : {}),
+    ...(i.agent ? { agent: agentOf(c, i.agent) } : {}),
   };
   const fitted = draft;
   let warnings = [...fitted.health.warnings];
@@ -5160,6 +5166,19 @@ function updatesOf(c: Ctx, u: UpdatesView, truncated: Record<string, number>): U
         }
       : {}),
     ...(u.command ? { command: text(c, u.command, T.updateLine) ?? '' } : {}),
+  };
+}
+
+/** Цикл потока agent: свободный текст (строка, вопрос) — через маску. */
+function agentOf(c: Ctx, a: AgentLoopView): AgentLoopView {
+  const question = a.question
+    ? { id: a.question.id, text: text(c, a.question.text, 2000) || a.question.id }
+    : undefined;
+  return {
+    ...a,
+    ...(question && c.titles ? { question } : {}),
+    ...(question && !c.titles ? { question: { id: question.id, text: question.id } } : {}),
+    line: text(c, a.line, 500) || a.state,
   };
 }
 

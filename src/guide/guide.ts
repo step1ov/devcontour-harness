@@ -26,6 +26,8 @@ export const guideTopics = [
   'thin',
   // Поток solo тонкого режима (alpha.79, `thinFlow: solo`).
   'solo',
+  // Поток agent (alpha.85, `harness agent drive`).
+  'agent',
 ] as const;
 export type GuideTopic = (typeof guideTopics)[number];
 

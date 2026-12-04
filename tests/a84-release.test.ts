@@ -20,10 +20,12 @@ import {
 import {
   isComposeFile,
   isEnvExample,
+  productCodeFile,
   settingKeys,
   settingMissMessage,
   settingMissOpen,
   settingMissSource,
+  settingKeyVariants,
   settingMisses,
 } from '../src/control/setting-check.ts';
 
@@ -264,6 +266,8 @@ test('alpha.84 B4: добавленная переменная — пропус�
       'apps/console/env.example': env([...KEYS, 'INTERNAL_API_URL']),
       'docs/setup.md': KEYS.slice(0, 4).join(', ') + ', INTERNAL_API_URL\n',
       'apps/tiny/.env.example': env(['ONE_KEY', 'TWO_KEY', 'SIX_KEY', 'THREE_KEY']),
+      // alpha.85: настройку читает код продукта — иначе она не находка.
+      'apps/console/src/config.ts': 'export const internal = process.env.INTERNAL_API_URL;\n',
     });
     const misses = await settingMisses(r.root, from, head);
     assert.deepEqual(
@@ -320,7 +324,10 @@ test('alpha.84 B4: compose — подстановки окружения; нов
     // Жёстко заданное значение сервиса — не переменная окружения.
     const literal = r.commit({ 'compose.yml': compose('      - PLAIN_PORT=8080\n') });
     assert.deepEqual(await settingMisses(r.root, from, literal), []);
-    const sub = r.commit({ 'compose.yml': compose('      - NEW_URL=${NEW_URL}\n') });
+    const sub = r.commit({
+      'compose.yml': compose('      - NEW_URL=${NEW_URL}\n'),
+      'src/app.js': 'module.exports = [process.env.NEW_URL, process.env.LATE_KEY];\n',
+    });
     assert.deepEqual(
       (await settingMisses(r.root, literal, sub)).map((m) => [m.key, m.place]),
       [
@@ -389,6 +396,7 @@ test('alpha.84 review: setting check skips host variables, optional compose subs
     // Новая настройка dev-compose: пример окружения — место, prod-compose — нет.
     const dev = r.commit({
       'compose.dev.yml': compose('      - DEV_TOOLS_URL=${DEV_TOOLS_URL}\n'),
+      'src/app.py': 'import os\nURL = os.environ["DEV_TOOLS_URL"]\nKEY = os.environ["NEW_KEY"]\n',
     });
     assert.deepEqual(
       (await settingMisses(r.root, host, dev)).map((m) => [m.key, m.place]),
@@ -432,7 +440,10 @@ test('alpha.84 review: setting check ignores git grep settings of the user (line
       '.env.example': env(KEYS),
       'scripts/env.mjs': KEYS.join('\n') + '\n',
     });
-    const head = r.commit({ '.env.example': env([...KEYS, 'NEW_KEY']) });
+    const head = r.commit({
+      '.env.example': env([...KEYS, 'NEW_KEY']),
+      'src/config.go': 'var key = os.Getenv("NEW_KEY")\n',
+    });
     Object.assign(process.env, {
       GIT_CONFIG_COUNT: '3',
       GIT_CONFIG_KEY_0: 'grep.lineNumber',
@@ -496,4 +507,157 @@ test('alpha.84 review: controller finding needs the controller-computed id; a re
     controllerFinding(subject, { id: gateId, rule: 'security', path: 'gate:unit' }),
     false,
   );
+});
+
+test('alpha.85 R4: настройка нужна везде, только если её читает код продукта; compose-only переменная — не находка', async () => {
+  const r = repo();
+  try {
+    const family = ['API_URL', 'MEDIA_URL', 'QUEUE_URL', 'CACHE_URL'];
+    const compose = (extra: string) =>
+      `services:\n  api:\n    environment:\n${family.map((k) => `      - ${k}=\${${k}}`).join('\n')}\n${extra}`;
+    const from = r.commit({
+      'compose.yml': compose(''),
+      '.env.example': env(family),
+      'scripts/env.mjs': family.join(' ') + '\n',
+      'src/config.ts': family.map((k) => `process.env.${k};`).join('\n') + '\n',
+    });
+    // Переменная образа брокера: compose, пример окружения, Dockerfile и
+    // документ — но не код продукта.
+    const broker = r.commit({
+      'compose.yml': compose(
+        '  broker:\n    environment:\n      - RABBITMQ_USER=${RABBITMQ_USER}\n',
+      ),
+      'docker/broker.Dockerfile': 'ENV RABBITMQ_USER=images\n',
+      'docs/setup.md': 'Set RABBITMQ_USER.\n',
+      'test/broker.test.ts': 'process.env.RABBITMQ_USER;\n',
+    });
+    assert.deepEqual(await settingMisses(r.root, from, broker), []);
+    assert.equal(productCodeFile('src/config.ts'), true);
+    for (const p of [
+      'compose.yml',
+      '.env.example',
+      '.env',
+      'deploy/prod.env',
+      'Dockerfile',
+      'docker/api.Dockerfile',
+      'README.md',
+      'docs/setup.txt',
+      'test/a.ts',
+      'src/a.test.ts',
+    ])
+      assert.equal(productCodeFile(p), false, p);
+    // Код продукта начал её читать — находка в месте семейства.
+    const read = r.commit({ 'src/broker.ts': 'export const user = process.env.RABBITMQ_USER;\n' });
+    const late = r.commit({
+      'compose.yml': compose(
+        '  broker:\n    environment:\n      - RABBITMQ_USER=${RABBITMQ_USER}\n      - BROKER_URL=${BROKER_URL}\n',
+      ),
+      'src/broker.ts': 'export const url = process.env.BROKER_URL;\n',
+    });
+    void read;
+    assert.deepEqual(
+      (await settingMisses(r.root, broker, late)).map((m) => [m.key, m.place]),
+      [
+        ['BROKER_URL', '.env.example'],
+        ['BROKER_URL', 'scripts/env.mjs'],
+        ['BROKER_URL', 'src/config.ts'],
+      ],
+      'RABBITMQ_USER давно в источнике; схема конфигурации — тоже место семейства',
+    );
+    // Пересверка: код перестал читать — закрыта.
+    const gone = r.commit({ 'src/broker.ts': 'export const url = "amqp://broker";\n' });
+    assert.match(
+      JSON.stringify(
+        await settingMissOpen(r.root, gone, 'BROKER_URL', '.env.example', 'compose.yml'),
+      ),
+      /not read by product code at head/,
+    );
+    // Ревью B-S8: чтение через отображение имён — без учёта регистра и без
+    // одного префикса (`APP_` настроек) — тоже чтение: находка, и пересверка
+    // её не закрывает как «не читается».
+    const mapped = r.commit({
+      'compose.yml': compose(
+        '  search:\n    environment:\n      - APP_SEARCH_INDEX_URL=${APP_SEARCH_INDEX_URL}\n',
+      ),
+      'src/features/docs/settings.py': 'search_index_url: str\n',
+    });
+    assert.deepEqual(
+      (await settingMisses(r.root, from, mapped)).map((m) => m.key),
+      ['APP_SEARCH_INDEX_URL', 'APP_SEARCH_INDEX_URL', 'APP_SEARCH_INDEX_URL'],
+      'каталог docs внутри кода — код продукта',
+    );
+    assert.deepEqual(
+      await settingMissOpen(r.root, mapped, 'APP_SEARCH_INDEX_URL', '.env.example', 'compose.yml'),
+      { open: true },
+    );
+    assert.equal(productCodeFile('src/features/docs/handler.ts'), true);
+    assert.equal(productCodeFile('docs/api/handler.ts'), false);
+    assert.deepEqual(settingKeyVariants('RABBITMQ_USER'), ['RABBITMQ_USER']);
+  } finally {
+    r.done();
+  }
+});
+
+test('ревью R2-S4: без учёта регистра и без префикса — только варианты с `_`; имя из одного слова — точно; документация — docs?/, .txt, .adoc, .markdown', async () => {
+  const r = repo();
+  try {
+    const family = ['API_URL', 'MEDIA_URL', 'QUEUE_URL', 'CACHE_URL'];
+    const compose = (extra: string) =>
+      `services:\n  api:\n    environment:\n${family.map((k) => `      - ${k}=\${${k}}`).join('\n')}\n${extra}`;
+    const from = r.commit({
+      'compose.yml': compose(''),
+      '.env.example': env(family),
+      'scripts/env.mjs': family.join(' ') + '\n',
+      'src/log.js': 'logger.debug("x"); const port = 1; const mode = "a";\n',
+    });
+    // DEBUG и PORT как слова в коде (logger.debug, port) — не чтение настроек.
+    const words = r.commit({
+      'compose.yml': compose('      - DEBUG=${DEBUG}\n      - PORT=${PORT}\n'),
+    });
+    assert.deepEqual(await settingMisses(r.root, from, words), []);
+    assert.match(
+      JSON.stringify(await settingMissOpen(r.root, words, 'DEBUG', '.env.example', 'compose.yml')),
+      /not read by product code at head/,
+    );
+    // Точное имя в коде — чтение.
+    const exact = r.commit({ 'src/config.js': 'export const debug = process.env.DEBUG;\n' });
+    assert.deepEqual(
+      (await settingMisses(r.root, from, exact)).map((m) => m.key).sort(),
+      ['DEBUG', 'DEBUG'],
+      'PORT по-прежнему не читается',
+    );
+    assert.deepEqual(await settingMissOpen(r.root, exact, 'DEBUG', '.env.example', 'compose.yml'), {
+      open: true,
+    });
+    // Вариант с `_` без префикса и без учёта регистра — чтение: открытая
+    // находка не закрывается как «не читается», хотя точного имени в коде нет.
+    const mapped = r.commit({
+      'compose.yml': compose('      - APP_MEDIA_BUCKET=${APP_MEDIA_BUCKET}\n'),
+      'src/settings.py': 'media_bucket: str\n',
+    });
+    assert.deepEqual(
+      await settingMissOpen(r.root, mapped, 'APP_MEDIA_BUCKET', '.env.example', 'compose.yml'),
+      { open: true },
+    );
+    assert.deepEqual(settingKeyVariants('APP_MEDIA_BUCKET'), ['APP_MEDIA_BUCKET', 'MEDIA_BUCKET']);
+    assert.deepEqual(settingKeyVariants('DEBUG'), ['DEBUG']);
+    // Упоминание только в документации — не чтение.
+    const docs = r.commit({
+      'compose.yml': compose('      - SMTP_HOST=${SMTP_HOST}\n'),
+      'README.txt': 'Set SMTP_HOST.\n',
+      'doc/mail.sh': 'echo SMTP_HOST\n',
+      'guide.adoc': 'SMTP_HOST\n',
+      'notes/mail.markdown': 'SMTP_HOST\n',
+    });
+    assert.deepEqual(
+      (await settingMisses(r.root, mapped, docs)).filter((m) => m.key === 'SMTP_HOST'),
+      [],
+    );
+    for (const p of ['README.txt', 'doc/mail.sh', 'docs/x.ts', 'guide.adoc', 'a/b.markdown'])
+      assert.equal(productCodeFile(p), false, p);
+    for (const p of ['src/doc/handler.ts', 'src/features/docs/handler.ts'])
+      assert.equal(productCodeFile(p), true, p);
+  } finally {
+    r.done();
+  }
 });

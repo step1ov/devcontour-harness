@@ -27,9 +27,13 @@ import {
   type ExecutionView,
   type WorkGraph,
 } from '../contracts/index.ts';
-import { PAIR_SAME_CLASS_TEXT, RELEASE_FIX_SETTING_TEXT } from '../thin/prompt.ts';
+import {
+  PAIR_SAME_CLASS_TEXT,
+  RELEASE_FIX_SETTING_TEXT,
+  RELEASE_FRAME_FIX_TEXT,
+} from '../thin/prompt.ts';
 import { pairContinuedRecords } from './lead.ts';
-import { environmentGateFinding } from './review-code.ts';
+import { GATE_RULE_PREFIX, environmentGateFinding } from './review-code.ts';
 
 /** Источник поручений потока pair (`source.connector` графов драйвера). */
 export const PAIR_CONNECTOR = 'pair';
@@ -37,7 +41,7 @@ export const PAIR_CONNECTOR = 'pair';
 const short = (text: string, n = 10) => createHash('sha256').update(text).digest('hex').slice(0, n);
 
 /** Роль исполнителя репозитория: первая роль репозитория, иначе политики. */
-function pairRole(policy: ExecutionPolicy, repositoryId: string): string | undefined {
+export function pairRole(policy: ExecutionPolicy, repositoryId: string): string | undefined {
   const repo = policy.repositories.find((r) => r.id === repositoryId);
   return Object.keys(repo?.roles ?? {})[0] ?? Object.keys(policy.roles)[0];
 }
@@ -49,6 +53,14 @@ function pairRole(policy: ExecutionPolicy, repositoryId: string): string | undef
  */
 export function pairSetupProblem(policy: ExecutionPolicy): string | undefined {
   if (!pairFlowOn(policy)) return 'поток не pair (harnessMode: thin, thinFlow: pair)';
+  return briefSetupProblem(policy);
+}
+
+/**
+ * Настроен ли репозиторий для выпуска по одной постановке без ведущего (pair,
+ * agent): один репозиторий, у него есть test gate и роль. Иначе — причина.
+ */
+export function briefSetupProblem(policy: ExecutionPolicy): string | undefined {
   if (policy.repositories.length !== 1)
     return `репозиториев ${policy.repositories.length}: поручение по постановке драйвер собирает только для одного — план выпуска делает ведущий`;
   const repo = policy.repositories[0]!;
@@ -90,6 +102,46 @@ export function briefCriteria(brief: string): string[] {
   return criteria.length
     ? criteria
     : ['Everything the release brief asks for works as the brief describes'];
+}
+
+const FRAME_HEADING =
+  /^#{1,6}\s*.*(не трогать|ограничени|рамк|frame|constraint|out of scope|вне рамок|не входит|готово,?\s+когда|done when|definition of done)/i;
+const FRAME_LINE =
+  /не трога|не меня|не лома|как (и )?раньше|как прежде|прежн(ее|ем|им) поведени|продолжа(ет|ют) работать|do not (touch|change|modify|break)|must not (touch|change|break)|keeps? working|unchanged|as before/i;
+
+/**
+ * Рамки постановки (alpha.85): пункты разделов «не трогать», «ограничения»,
+ * «Готово, когда» и строки, которые запрещают трогать область или требуют
+ * прежнего поведения. Не больше 12, каждая до 300 знаков. Это подсказка
+ * поручению исправлений; полные рамки reviewer выписывает из постановки сам.
+ */
+export function briefFrameConditions(brief: string): string[] {
+  const out: string[] = [];
+  const add = (text: string) => {
+    const t = text.replace(/\s+/g, ' ').trim();
+    if (t.length < 3 || out.includes(t)) return;
+    out.push(t.length > 300 ? t.slice(0, 297) + '...' : t);
+  };
+  let section = false;
+  for (const line of brief.split('\n')) {
+    if (/^#{1,6}\s/.test(line)) {
+      section = FRAME_HEADING.test(line.trim());
+      continue;
+    }
+    const item = ITEM.exec(line)?.[1]?.trim();
+    if (section && item) add(item);
+    else if (FRAME_LINE.test(line)) add(item ?? line);
+  }
+  return out.slice(0, 12);
+}
+
+/** Рамки постановок нынешнего выпуска репозитория из состояния (`release-brief`). */
+export function releaseFrameConditions(view: Pick<ExecutionView, 'local'>): string[] {
+  const done = view.local('lead', WORKSPACE_OWNER, 'log')?.release?.doneAt;
+  const briefs = (view.local('release-brief', WORKSPACE_OWNER, 'briefs')?.items ?? []).filter(
+    (b) => !done || b.at >= done,
+  );
+  return [...new Set(briefs.flatMap((b) => briefFrameConditions(b.text)))].slice(0, 12);
 }
 
 /** Предел цели поручения (`workOrderSchema.goal`) с запасом. */
@@ -178,7 +230,8 @@ export const openBlocking = (record: CodeReviewRecord) =>
 /**
  * Баланс раунда (A6): новые блокирующие находки — открытые в этом раунде, но
  * не открытые в прежнем (поднятые этим раундом и переоткрытые: у
- * переоткрытой прежний `openedIn`), и закрытые им — блокирующие, открытые в
+ * переоткрытой прежний `openedIn`), кроме находок gates, которые держал
+ * закрытый этим раундом корень каскада (`heldBack`), и закрытые им — блокирующие, открытые в
  * прежнем раунде и закрытые или снятые (`withdrawn`) этим. Без прежнего
  * раунда — по `openedIn` и `changedIn` записи.
  */
@@ -188,9 +241,22 @@ export function roundBalance(
 ): { added: number; closed: number } {
   const blocking = record.findings.filter((f) => f.severity === 'blocking');
   const before = previous && new Set(openBlocking(previous).map((f) => f.id));
+  // Каскад (alpha.85, ревью B-S5): корень, закрытый этим раундом, держал
+  // gates прежнего раунда; их находки теперь — не новые дефекты, а то, что
+  // прогон прежде не проверял.
+  const released = new Set(
+    record.findings
+      .filter((f) => f.status !== 'open' && f.changedIn === record.round && f.heldBack?.length)
+      .flatMap((f) => f.heldBack ?? []),
+  );
+  const surfaced = (f: { rule?: string | undefined }) =>
+    !!f.rule?.startsWith(GATE_RULE_PREFIX) && released.has(f.rule.slice(GATE_RULE_PREFIX.length));
   return {
     added: blocking.filter(
-      (f) => f.status === 'open' && (before ? !before.has(f.id) : f.openedIn === record.round),
+      (f) =>
+        f.status === 'open' &&
+        (before ? !before.has(f.id) : f.openedIn === record.round) &&
+        !surfaced(f),
     ).length,
     closed: blocking.filter(
       (f) =>
@@ -221,12 +287,25 @@ const findingLine = (f: CodeReviewRecord['findings'][number], i: number) =>
  * gates — как у поручения выпуска; работа регистрируется после раунда и
  * потому — исправление выпуска (`work-seen.releaseFix`).
  */
-export function pairFixGraph(policy: ExecutionPolicy, record: CodeReviewRecord): WorkGraph {
+export function pairFixGraph(
+  policy: ExecutionPolicy,
+  record: CodeReviewRecord,
+  frame: readonly string[] = [],
+): WorkGraph {
   const repo = policy.repositories.find((r) => r.id === record.repositoryId)!;
   const findings = openBlocking(record);
   const key = short(record.id, 8);
   const head = `Release review round ${record.round} (on ${record.head.slice(0, 12)}) found ${findings.length} blocking defect${findings.length === 1 ? '' : 's'} in this release. Fix each of them in this repository; the next release review round checks every one of them again.`;
-  const notes = [RELEASE_FIX_SETTING_TEXT, PAIR_SAME_CLASS_TEXT].join('\n\n');
+  // Только блокирующие находки (заметки, в том числе «вне выпуска», — нет) и
+  // рамки постановки (alpha.85).
+  const notes = [
+    RELEASE_FIX_SETTING_TEXT,
+    PAIR_SAME_CLASS_TEXT,
+    RELEASE_FRAME_FIX_TEXT +
+      (frame.length
+        ? ' Frame conditions found in the brief:\n' + frame.map((x) => `- ${x}`).join('\n')
+        : ''),
+  ].join('\n\n');
   // Правила — до списка, находки обрезаются по одной без нижнего предела:
   // заголовок и правила входят в цель всегда, обрезка — только у списка.
   const room = GOAL_LIMIT - head.length - notes.length - 100;
@@ -307,7 +386,7 @@ export function pairRoundDecision(
   // Gate упал по окружению или инструменту: исполнитель его не исправит —
   // раунд решает ведущий (технический ремонт), а не поручение исправлений.
   if (findings.some((f) => environmentGateFinding(record.subject, f))) return { kind: 'none' };
-  const graph = pairFixGraph(policy, record);
+  const graph = pairFixGraph(policy, record, releaseFrameConditions(view));
   if (view.graph(graph.id)) return { kind: 'none' };
   // Владелец продолжил выпуск после остановки на этом раунде (`lead drive
   // --continue-round`): ещё одно поручение исправлений — только для него.

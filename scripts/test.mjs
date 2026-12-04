@@ -11,6 +11,9 @@ import { findLeftovers, leftoverReport } from './test-temp.mjs';
 // процессов, которые запускает этот скрипт: проверки не трогают каталоги вне
 // своего временного каталога (tests/test-temp.test.ts сверяет).
 process.env.HARNESS_TEMP_SWEEP = 'off';
+// Уборка стеков docker состояния (alpha.85) — тоже: тесты не трогают docker;
+// тест уборки передаёт свой docker явно.
+process.env.HARNESS_STACK_TEARDOWN = 'off';
 
 // Три уровня проверки (README, «Разработка»):
 //   npm test                — весь suite; npm run check добавляет --release;

@@ -208,6 +208,15 @@ unpricedCalls, byAttempt[], byAttemptTruncated}` — для деталей ра�
   (новая), `resumed` (продолжена), `fallback` (новая вместо утраченной).
   Поток тонкого режима (`thinFlow`, 0.1.0-alpha.79) вид не называет:
   поле поток не меняет, его называет doctor ([thin-mode.md](thin-mode.md)).
+- **Цикл потока agent** (`agent`, ревизия 12, harness 0.1.0-alpha.85) —
+  последний цикл `harness agent drive` по его записи
+  `<state>/agent/<id>/loop.json`: `state` (`agent` — пишет агент, `review` —
+  ревью раунда, `owner` — ждёт владельца, `done` — выпуск готов), `running`
+  (идёт ли драйвер), `round` и `maxRounds`, `blocking` — блокирующие находки
+  последнего раунда, `branch`, `question` (вопрос агента владельцу; текст —
+  через маску, при `--no-titles` — только ID), `line`. Нет циклов — поля
+  нет; в деталях работы поля нет ([thin-mode.md](thin-mode.md), раздел
+  «Поток agent»).
 
 ## Гарантии
 

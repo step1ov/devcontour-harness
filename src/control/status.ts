@@ -745,6 +745,12 @@ export function statusText(data: z.output<typeof statusDataSchema>): string {
     // Удалённая ветка — по локальной remote-tracking ref, без fetch.
     if (w.target?.remote) out.push(`  удалённая ветка: ${w.target.remote.line}`);
   }
+  // Поток agent (alpha.85): последний цикл одной строкой.
+  if (data.agent)
+    out.push(
+      `Цикл agent ${data.agent.id} (${data.agent.branch}): ${data.agent.line}` +
+        (data.agent.round ? ` Раунд ${data.agent.round} из ${data.agent.maxRounds}.` : ''),
+    );
   if (data.decisions) out.push(`Решения: ${data.decisions.summary.ru}.`);
   return out.join('\n') + '\n' + reviewsText(data.reviews, data.reviewsTruncated);
 }

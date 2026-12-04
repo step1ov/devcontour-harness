@@ -478,3 +478,73 @@ test('P12-6: gates на SHA (light): стек compose, поднятый gate п�
   assert.ok(!calls.includes('hx-other-0000 down'), calls);
   assert.ok(result.warnings?.some((w) => w.includes(`снят стек docker compose ${project}`)));
 });
+
+test('ревью R2-S2: чистое окружение вне облегчённого режима — lifecycle (env-up) и gates под одним именем проекта compose; стек снят', async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, chmodSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'harness-fake-docker-'));
+  writeFileSync(join(dir, 'docker'), fakeDocker, { mode: 0o755 });
+  chmodSync(join(dir, 'docker'), 0o755);
+  const record = (file: string) =>
+    `const fs = require('fs'); fs.writeFileSync(process.env.FAKE_DOCKER_DIR + '/${file}', process.env.COMPOSE_PROJECT_NAME || '');`;
+  const ctx = setup({
+    scenario: {},
+    files: {
+      'test/compose-ok.js': `${record('gate-project')}
+fs.writeFileSync(process.env.DEVCONTOUR_REPORT_PATH,
+  '<testsuite><testcase classname="svc" name="ok"/></testsuite>');
+`,
+    },
+    policy: (p) => {
+      p.environment = { values: { FAKE_DOCKER_DIR: dir } };
+      const repo = (p.repositories as Record<string, unknown>[])[0]! as {
+        gates: unknown[];
+        lifecycle?: unknown;
+      };
+      repo.lifecycle = {
+        setup: [
+          {
+            id: 'env-up',
+            command: [
+              process.execPath,
+              '-e',
+              `${record('life-project')} require('child_process').execFileSync('docker', ['compose', 'up', '-d'], { stdio: 'ignore' });`,
+            ],
+          },
+        ],
+        teardown: [{ id: 'env-down', command: [process.execPath, '-e', '0'] }],
+      };
+      repo.gates.push({
+        id: 'compose',
+        kind: 'test',
+        command: [process.execPath, 'test/compose-ok.js'],
+        report: { type: 'junit', path: 'test-results/compose.xml' },
+      });
+    },
+  });
+  assert.notEqual(ctx.policy.harnessMode, 'light');
+  const context: GatesAtContext = {
+    policy: ctx.policy,
+    stateDir: ctx.state,
+    repoPath: () => ctx.repo.dir,
+    boundary: () => ({ hidden: [ctx.state], readable: [join(ctx.repo.dir, '.git')] }),
+    resourceDatabase: join(ctx.state, 'resources.sqlite'),
+    environment: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+  };
+  const result = await runGatesAt(context, {
+    id: 'GA-clean-compose',
+    repositoryId: 'app',
+    sha: ctx.repo.head(),
+    gates: ['compose'],
+    cleanEnvironment: true,
+    record: () => {},
+  });
+  assert.equal(result.failure, undefined, JSON.stringify(result.failures));
+  const life = readFileSync(join(dir, 'life-project'), 'utf8');
+  const gate = readFileSync(join(dir, 'gate-project'), 'utf8');
+  assert.match(life, /^hx-/);
+  assert.equal(gate, life, 'gates — под проектом lifecycle');
+  const calls = readFileSync(join(dir, 'calls'), 'utf8');
+  assert.ok(calls.includes(`compose -p ${life} down -v --remove-orphans`), calls);
+  assert.ok(!existsSync(join(dir, `up-${life}`)), 'стек прогона снят');
+});

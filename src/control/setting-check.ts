@@ -26,7 +26,11 @@
 //   lock-файлы и журналы изменений местами не считаются: перечень в них не
 //   обязан быть полным;
 // - находка — добавленная переменная, которой нет целым словом в месте на
-//   нынешнем head (файл места удалён — пропуск).
+//   нынешнем head (файл места удалён — пропуск);
+// - только переменная, которую читает код продукта (alpha.85): она есть
+//   целым словом на head в файле вне примеров окружения, `.env`, compose,
+//   Dockerfile, документации, тестов и сборки. Переменная только для compose
+//   (её читает entrypoint образа, например пользователь брокера) — не находка.
 //
 // Выход из ложной находки — тот же, что закрывает настоящую: упомянуть
 // переменную целым словом в месте (хотя бы комментарием, что здесь она не
@@ -86,6 +90,33 @@ const notPlace = (path: string) =>
     path,
   );
 
+/** Файл окружения (`.env`, `.env.local`, `prod.env`): не код продукта. */
+const isEnvFile = (path: string) =>
+  /^(?:\.env(?:\..+)?|.+\.env)$/i.test(path.split('/').at(-1) ?? '');
+/**
+ * Документация: не код продукта — каталог `docs/` или `doc/` корня и файлы
+ * `*.md`/`*.mdx`/`*.rst`/`*.txt`/`*.adoc`/`*.markdown` (каталог `docs`
+ * внутри кода — код: ревью B-S8, R2-S4).
+ */
+const isDoc = (path: string) =>
+  /\.(?:md|mdx|rst|txt|adoc|markdown)$/i.test(path) || /^docs?\//i.test(path);
+/** Dockerfile: настройка образа, не код продукта. */
+const isDockerfile = (path: string) =>
+  /(?:^|\/)(?:[^/]*\.)?Dockerfile(?:\.[^/]*)?$|\.dockerfile$/i.test(path);
+
+/**
+ * Файл, чтение настройки в котором — чтение кодом продукта (alpha.85): не
+ * пример окружения, не `.env`, не compose, не Dockerfile, не документация,
+ * не тест, зависимость, сборка или lock-файл.
+ */
+export const productCodeFile = (path: string) =>
+  !isEnvExample(path) &&
+  !isEnvFile(path) &&
+  !isComposeFile(path) &&
+  !isDockerfile(path) &&
+  !isDoc(path) &&
+  !notPlace(path);
+
 /** Переменные файла-источника; не источник — undefined. */
 export function settingKeys(path: string, text: string): Set<string> | undefined {
   const keys = sourceKeys(path, text);
@@ -141,37 +172,39 @@ async function grepKeys(
   rev: string,
   keys: readonly string[],
   paths: readonly string[] = [],
+  ignoreCase = false,
 ): Promise<Map<string, Set<string>>> {
   const out = new Map<string, Set<string>>();
   if (!keys.length) return out;
   let text: string;
   try {
     text = // Разбор вывода — `<rev>:<путь>:<ПЕРЕМЕННАЯ>`: номера строк, колонки и
-    // цвет из настроек git пользователя его ломали бы.
-    (
-      await rawGit(repo, [
-        '-c',
-        'grep.lineNumber=false',
-        '-c',
-        'grep.column=false',
-        '-c',
-        'color.grep=never',
-        '-c',
-        'core.quotePath=false',
-        'grep',
-        '--no-line-number',
-        '--no-column',
-        '--no-color',
-        '-I',
-        '-o',
-        '-w',
-        '-F',
-        ...keys.flatMap((k) => ['-e', k]),
-        rev,
-        '--',
-        ...(paths.length ? paths.map((p) => `:(literal)${p}`) : ['.']),
-      ])
-    ).toString('utf8');
+      // цвет из настроек git пользователя его ломали бы.
+      (
+        await rawGit(repo, [
+          '-c',
+          'grep.lineNumber=false',
+          '-c',
+          'grep.column=false',
+          '-c',
+          'color.grep=never',
+          '-c',
+          'core.quotePath=false',
+          'grep',
+          '--no-line-number',
+          '--no-column',
+          '--no-color',
+          '-I',
+          '-o',
+          '-w',
+          '-F',
+          ...(ignoreCase ? ['-i'] : []),
+          ...keys.flatMap((k) => ['-e', k]),
+          rev,
+          '--',
+          ...(paths.length ? paths.map((p) => `:(literal)${p}`) : ['.']),
+        ])
+      ).toString('utf8');
   } catch {
     // Код 1 — совпадений нет; иной отказ — сверка пропускается тем же путём.
     return out;
@@ -188,6 +221,55 @@ async function grepKeys(
     set.add(key);
   }
   return out;
+}
+
+/**
+ * Варианты имени переменной в коде продукта (ревью B-S8): само имя и имя без
+ * одного первого сегмента (`APP_DATABASE_URL` → `DATABASE_URL`: префикс
+ * настроек). Без учёта регистра (поле `database_url` настроек читает
+ * `DATABASE_URL`) ищутся только варианты с `_` (ревью R2-S4): имя из одного
+ * слова (`DEBUG`, `PORT`, `TOKEN`) — только точно, иначе `logger.debug` или
+ * `port` в любом файле считались бы чтением.
+ */
+export const settingKeyVariants = (key: string): string[] => {
+  // Остаток — сам из двух сегментов и не короче 4: `RABBITMQ_USER` не
+  // сводится к общему слову `user`.
+  const rest = key.includes('_') ? key.slice(key.indexOf('_') + 1) : '';
+  return [key, ...(rest.length >= 4 && rest.includes('_') ? [rest] : [])];
+};
+
+/**
+ * Переменные `keys`, которые читает код продукта на `rev`: имя целым словом,
+ * без учёта регистра или без одного префикса (`settingKeyVariants`).
+ */
+async function productReadKeys(
+  repo: string,
+  rev: string,
+  keys: readonly string[],
+): Promise<Set<string>> {
+  // Вариант с `_` — без учёта регистра (ключ — нижний регистр), из одного
+  // слова — точно.
+  const mapped = new Map<string, string[]>();
+  const exact = new Map<string, string[]>();
+  for (const k of keys)
+    for (const v of settingKeyVariants(k)) {
+      const [map, key] = v.includes('_') ? [mapped, v.toLowerCase()] : [exact, v];
+      map.set(key, [...(map.get(key) ?? []), k]);
+    }
+  const read = new Set<string>();
+  const collect = (
+    found: Map<string, Set<string>>,
+    lookup: (m: string) => string[] | undefined,
+  ) => {
+    for (const [path, set] of found)
+      if (productCodeFile(path)) for (const m of set) for (const k of lookup(m) ?? []) read.add(k);
+  };
+  if (mapped.size)
+    collect(await grepKeys(repo, rev, [...mapped.keys()], [], true), (m) =>
+      mapped.get(m.toLowerCase()),
+    );
+  if (exact.size) collect(await grepKeys(repo, rev, [...exact.keys()]), (m) => exact.get(m));
+  return read;
 }
 
 /**
@@ -210,6 +292,16 @@ export async function settingMisses(
     return [];
   }
   const misses: SettingMiss[] = [];
+  /** Переменные, которые читает код продукта на head (alpha.85), по запросу. */
+  const readCache = new Map<string, boolean>();
+  const productReads = async (keys: string[]) => {
+    const unknown = keys.filter((k) => !readCache.has(k));
+    if (unknown.length) {
+      const read = await productReadKeys(repo, head, unknown);
+      for (const k of unknown) readCache.set(k, read.has(k));
+    }
+    return keys.filter((k) => readCache.get(k));
+  };
   for (const source of changed) {
     const [before, after] = await Promise.all([show(repo, from, source), show(repo, head, source)]);
     if (before === undefined || after === undefined) continue;
@@ -217,7 +309,8 @@ export async function settingMisses(
     const now = settingKeys(source, after)!;
     if (old.size < SETTING_FAMILY_MIN) continue;
     if ([...old].filter((k) => now.has(k)).length * 2 < old.size) continue;
-    const added = [...now].filter((k) => !old.has(k)).sort();
+    // Только переменные, которые читает код продукта (alpha.85).
+    const added = await productReads([...now].filter((k) => !old.has(k)).sort());
     if (!added.length) continue;
     const need = Math.max(SETTING_FAMILY_MIN, Math.ceil(old.size * SETTING_PLACE_SHARE));
     const seen = await grepKeys(repo, from, [...old]);
@@ -286,5 +379,11 @@ export async function settingMissOpen(
     const keys = src === undefined ? undefined : settingKeys(source, src);
     if (!keys?.has(key)) return { open: false, basis: `${key} is no longer set in ${source}` };
   }
+  // Код продукта её не читает (alpha.85) — закрыта: такая переменная не
+  // находка. Закрывает только отсутствие и самого имени, и его вариантов
+  // (`settingKeyVariants`): совпал вариант с `_` без учёта регистра или без
+  // префикса — чтение, находка остаётся открытой (ревью B-S8, R2-S4).
+  if (!(await productReadKeys(repo, head, [key])).has(key))
+    return { open: false, basis: `${key} is not read by product code at head` };
   return { open: true };
 }

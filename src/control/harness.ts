@@ -72,6 +72,7 @@ import {
   reviewRelease,
   type ReleaseReviewInput,
 } from './review-release.ts';
+import { latestLoopView } from './agent.ts';
 import { releaseReviewState } from './release-review-state.ts';
 import { lifecyclePreflight } from './preflight.ts';
 import { policySourceChanged, type PolicySource } from './provenance.ts';
@@ -1652,7 +1653,11 @@ export class Harness {
   }
 
   status(graphId?: string, options: { detail?: boolean } = {}) {
-    const data = statusOf(this, graphId, options);
+    const plain = statusOf(this, graphId, options);
+    // Последний цикл потока agent (alpha.85): файл каталога состояния.
+    const agent =
+      graphId === undefined ? latestLoopView(this.options.stateDir, this.policy) : undefined;
+    const data = agent ? { ...plain, agent } : plain;
     // Принятые работы против текущего target ref: что после приёмки не проверено.
     const accepted = this.engine.read((v) =>
       data.works.flatMap((w) => {

@@ -65,6 +65,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import {
   HarnessError,
   WORKSPACE_OWNER,
+  harnessModeOf,
   inputPolicyOf,
   leadAnswerBasis,
   pairFlowOn,
@@ -99,6 +100,8 @@ import {
 } from './detach.ts';
 import { releaseReviewRequired, releaseReviewState } from './release-review-state.ts';
 import { pairReleaseGraph, pairRoundDecision, pairSetupProblem } from './pair.ts';
+import { policyRepositoryPaths, stateStackScope, teardownStateStacks } from './stack-teardown.ts';
+import type { DockerRun } from '../environment/compose-env.ts';
 import { pendingKind, releaseReady, waitForEvents, waitStatusLine, type WaitData } from './wait.ts';
 
 /** Исходы драйвера и их коды выхода (коды `wait` 10–16 не пересекаются, кроме aborted). */
@@ -294,6 +297,11 @@ export interface DriveInput {
    * если уборка не выключена (`HARNESS_TEMP_SWEEP=off`).
    */
   tempBase?: string;
+  /**
+   * Запуск docker для уборки стеков на выходе (тесты); с ним уборка идёт и
+   * при `HARNESS_STACK_TEARDOWN=off`.
+   */
+  docker?: DockerRun;
 }
 
 /** Старт и исправления потока pair в драйвере (alpha.84). */
@@ -378,7 +386,7 @@ export function parseAgentTemplate(template: string): string[] {
 const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
 
 /** Прочитать состояние на чтение; базы ещё нет или она не открылась — undefined. */
-function readState<T>(
+export function readState<T>(
   stateDir: string,
   fn: (
     view: ExecutionView,
@@ -983,9 +991,12 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   // своего run, и уборка старта Runner в нём не шла. Те же условия, что у
   // старта Runner: только корни с меткой, без живого процесса-владельца.
   if (input.tempBase !== undefined || !controllerTempSweepDisabled()) {
-    const swept = await sweepControllerTemp(
-      input.tempBase !== undefined ? { base: input.tempBase } : {},
-    ).catch(() => undefined);
+    // Корень этого же состояния (alpha.85, R7) — и моложе суток: в нём
+    // остатки сессии настройки; корень живого процесса не трогается.
+    const swept = await sweepControllerTemp({
+      ...(input.tempBase !== undefined ? { base: input.tempBase } : {}),
+      stateDir: resolve(input.stateDir),
+    }).catch(() => undefined);
     if (swept?.removed) log(`убраны брошенные корни controller в ${swept.base}: ${swept.removed}`);
   }
   const sessions: DriveSession[] = [];
@@ -1952,6 +1963,28 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   } finally {
     pairSmoke.abort();
     unmark?.();
+    // Корень controller этого состояния на выходе (alpha.85, R7): процессов
+    // с его меткой больше нет — он убран, как при старте.
+    if (input.tempBase !== undefined || !controllerTempSweepDisabled())
+      await sweepControllerTemp({
+        ...(input.tempBase !== undefined ? { base: input.tempBase } : {}),
+        stateDir: resolve(input.stateDir),
+      }).catch(() => undefined);
+    // Выход драйвера тонкого режима (alpha.85): стеки docker попыток этого
+    // состояния сняты, если ничего не идёт; сбой уборки выход не меняет.
+    if (harnessModeOf(input.policy) === 'thin') {
+      const scope = readState(input.stateDir, (view) =>
+        stateStackScope(view, resolve(input.stateDir), {
+          repositories: policyRepositoryPaths(input.policy, input.baseDir),
+        }),
+      );
+      if (scope)
+        await teardownStateStacks(scope, {
+          busy: !!activeReleaseReview(input.stateDir),
+          log,
+          ...(input.docker ? { docker: input.docker } : {}),
+        }).catch(() => undefined);
+    }
     if (!input.logDir) rmSync(promptDir, { recursive: true, force: true });
     if (wrapperDir !== promptDir) rmSync(wrapperDir, { recursive: true, force: true });
   }
@@ -1990,7 +2023,9 @@ const envelopeData = (out: string): Record<string, unknown> | undefined => {
 };
 
 /** Doctor pair по умолчанию (alpha.84): репозиторий настроен — нет problems. */
-async function pairDoctor(input: DriveInput): Promise<PairCheck> {
+export async function pairDoctor(
+  input: Pick<DriveInput, 'harness' | 'cwd' | 'env' | 'policyPath'>,
+): Promise<PairCheck> {
   const r = await harnessCommand(input, ['doctor', '--policy', resolve(input.policyPath)]);
   const data = envelopeData(r.out);
   const problems = Array.isArray(data?.problems) ? (data.problems as string[]) : undefined;

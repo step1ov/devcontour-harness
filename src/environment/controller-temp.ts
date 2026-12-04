@@ -171,6 +171,7 @@ export interface ControllerTempSweepEntry {
   action: 'removed' | 'removable' | 'kept' | 'failed';
   reason:
     | 'state-gone'
+    | 'same-state'
     | 'stale'
     | 'legacy-stale'
     | 'live-owner'
@@ -244,6 +245,13 @@ export async function sweepControllerTemp(
     legacyMinAgeMs?: number;
     uid?: number;
     alive?: (pid: number) => boolean;
+    /**
+     * Каталог состояния, чей процесс начинает работу (alpha.85, `lead
+     * drive`): корень с меткой ЭТОГО состояния (реальные пути совпадают)
+     * убирается и моложе `minAgeMs` — в нём остатки прежних процессов того же
+     * состояния (сессия настройки); корень с меткой живого процесса — нет.
+     */
+    stateDir?: string;
   } = {},
 ): Promise<ControllerTempSweep> {
   const base = options.base ?? controllerTempBase();
@@ -279,6 +287,10 @@ export async function sweepControllerTemp(
   if (!realBase || parse(realBase).root === realBase) return out;
   const pattern = new RegExp(`^hx-[0-9a-f]{12}-${uid}$`);
   const current = root ? await realpath(root).catch(() => root) : undefined;
+  const sameState =
+    options.stateDir && isAbsolute(options.stateDir)
+      ? await realpath(options.stateDir).catch(() => resolve(options.stateDir!))
+      : undefined;
   const liveMark = (entries: string[]) =>
     entries.some((e) => PID_MARK.test(e) && alive(Number(PID_MARK.exec(e)![1])));
   /** Настоящий каталог этого пользователя прямо в `base`; иначе — причина оставить. */
@@ -340,7 +352,12 @@ export async function sweepControllerTemp(
         ? 'state-gone'
         : ageMs >= minAgeMs
           ? 'stale'
-          : undefined
+          : sameState &&
+              marker.stateDir &&
+              isAbsolute(marker.stateDir) &&
+              (await realpath(marker.stateDir).catch(() => resolve(marker.stateDir!))) === sameState
+            ? 'same-state'
+            : undefined
       : ageMs >= legacyMinAgeMs
         ? 'legacy-stale'
         : undefined;

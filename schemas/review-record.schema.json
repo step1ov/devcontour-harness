@@ -249,6 +249,15 @@
             "type": "string",
             "maxLength": 4000
           },
+          "heldBack": {
+            "maxItems": 50,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
           "rounds": {
             "type": "integer",
             "exclusiveMinimum": 0,

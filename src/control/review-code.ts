@@ -153,7 +153,17 @@ export interface ReleaseContract {
    * digest ПОЛНОГО текста — основание раунда (правка за пределом обрезки —
    * тоже другой договор).
    */
-  contract(at: { path: string; head: string }): Promise<{ prompt: string; digest: string }>;
+  contract(at: { path: string; head: string }): Promise<{
+    prompt: string;
+    digest: string;
+    /** Договор из файлов (alpha.85, поток agent): что записать в `inputs` раунда. */
+    inputs?: CodeReviewRecord['inputs'];
+  }>;
+  /**
+   * Свой ключ предмета ревью выпуска (alpha.85, поток agent): у каждого цикла
+   * agent свои раунды, даже от той же базы.
+   */
+  subject?: string;
   /**
    * Поток pair (alpha.84): сдачи шли без gates и ревью — раздел запроса
    * (`PAIR_RELEASE_TEXT`) вместо «каждая работа прошла свои gates и ревью».
@@ -171,10 +181,21 @@ export interface ReleaseContract {
    * отказ раунда.
    */
   gates?: Promise<ReleaseGatesOutcome>;
+  /**
+   * Проход в чистом окружении (alpha.85, R3): после полного прогона (или
+   * сразу при годном прежнем), параллельно с проходами; его находки —
+   * раунда. Обещание не отказывает (отказ прохода — в `cleanEnv.error`).
+   * Запуск — функция: обзор начинает проход только после сверки с прежним
+   * одобренным раундом (ревью R2-S1), возвращённый прежний раунд прохода
+   * не оставляет.
+   */
+  clean?: () => Promise<CleanEnvOutcome>;
 }
 
 /** Правило находки провалившегося gate раунда выпуска: `controller-gate:<id>`. */
 export const GATE_RULE_PREFIX = 'controller-gate:';
+/** Правило находки прохода в чистом окружении (alpha.85): `controller-clean-env:<id>`. */
+export const CLEAN_ENV_RULE_PREFIX = 'controller-clean-env:';
 
 /**
  * Начало текста находки gate, упавшего по окружению или инструменту, а не по
@@ -183,9 +204,20 @@ export const GATE_RULE_PREFIX = 'controller-gate:';
  */
 export const GATE_ENVIRONMENT_TEXT = 'This is an environment or tool failure';
 
+/** Находка controller этого раунда (провал gate, проход в чистом окружении, настройка). */
+interface ControllerNow {
+  message: string;
+  rule: string;
+  path: string;
+  severity: 'blocking' | 'note';
+  heldBack?: string[];
+}
+
 /** ID находок controller: по gate и по переменной с местом, не по тексту. */
 const gateFindingId = (subject: string, gate: string) =>
   digestOf({ subject, controller: 'gate', gate });
+const cleanFindingId = (subject: string, gate: string) =>
+  digestOf({ subject, controller: 'clean-env', gate });
 const settingFindingId = (subject: string, key: string, path: string) =>
   digestOf({ subject, controller: 'setting', key, path });
 
@@ -205,6 +237,10 @@ export function controllerFinding(
     const gate = rule.slice(GATE_RULE_PREFIX.length);
     return f.path === 'gate:' + gate && f.id === gateFindingId(subject, gate);
   }
+  if (rule.startsWith(CLEAN_ENV_RULE_PREFIX)) {
+    const gate = rule.slice(CLEAN_ENV_RULE_PREFIX.length);
+    return f.path === 'clean-env:' + gate && f.id === cleanFindingId(subject, gate);
+  }
   if (rule.startsWith(SETTING_RULE_PREFIX))
     return (
       !!f.path && f.id === settingFindingId(subject, rule.slice(SETTING_RULE_PREFIX.length), f.path)
@@ -217,16 +253,57 @@ export const environmentGateFinding = (
   subject: string,
   f: { id: string; rule?: string | null; path?: string | null; message: string },
 ) =>
-  !!f.rule?.startsWith(GATE_RULE_PREFIX) &&
+  (!!f.rule?.startsWith(GATE_RULE_PREFIX) || !!f.rule?.startsWith(CLEAN_ENV_RULE_PREFIX)) &&
   controllerFinding(subject, f) &&
   f.message.includes(GATE_ENVIRONMENT_TEXT);
+
+/**
+ * Итог прохода в чистом окружении ревью выпуска (alpha.85, R3): находки
+ * (`CLEAN_ENV_RULE_PREFIX`; блокирующая — дефект выпуска, заметка — красный
+ * и на merge-base или окружение), набор gates этого раунда (прежняя находка
+ * gate вне набора закрывается) и итог для записи.
+ */
+export interface CleanEnvOutcome {
+  /** Нет — сбой прохода: набор неизвестен, прежние находки держатся. */
+  set?: string[];
+  findings: {
+    gate: string;
+    severity: 'blocking' | 'note';
+    message: string;
+    heldBack?: string[];
+  }[];
+  /** ID `release.cleanEnvGates`, которых нет среди gates репозитория. */
+  unknown: string[];
+  cleanEnv?: {
+    gates: string[];
+    passed: boolean;
+    durationMs: number;
+    error?: string;
+    /** Gates, прошедшие в чистом окружении: их прежние находки закрываются. */
+    passedGates: string[];
+    /** Красные и на merge-base: заметки «existing, outside the release». */
+    preexisting?: string[];
+    /** Провалы окружения или инструмента: заметки. */
+    environment?: string[];
+  };
+}
 
 /** Итог полного прогона gates, исполненного параллельно с проходами ревью выпуска. */
 export interface ReleaseGatesOutcome {
   /** Итог прогона в виде evidence раунда (`gates-at/<id>/result.json`). */
   evidence?: CodeReviewGates;
-  /** Блокирующие находки провалившихся gates (`GATE_RULE_PREFIX`). */
-  findings: { gate: string; message: string }[];
+  /**
+   * Блокирующие находки провалившихся gates (`GATE_RULE_PREFIX`);
+   * `heldBack` — gates, которые удержал этот корень (пишется в находку).
+   */
+  findings: { gate: string; message: string; heldBack?: string[] }[];
+  /**
+   * Gates, не исполненные из-за провала своей предпосылки (alpha.85): не
+   * находки; их прежняя находка остаётся как была — прогон её не проверил.
+   */
+  heldBack?: string[];
+  /** Gates, прошедшие в полном прогоне (и покрытые): база прохода в чистом окружении. */
+  green: string[];
   run: { id: string; passed: boolean; durationMs: number };
   /** Начало прогона (мс эпохи): от него считается стена раунда. */
   startedAt: number;
@@ -396,7 +473,13 @@ export async function reviewBranch(
   }
   const commits = Number(await git(path, 'rev-list', '--count', `${mergeBase}..${head}`));
   const subject = release
-    ? digestOf({ kind: 'release-review', repositoryId: repo.id, role, base })
+    ? digestOf({
+        kind: 'release-review',
+        repositoryId: repo.id,
+        role,
+        base,
+        ...(release.subject ? { loop: release.subject } : {}),
+      })
     : digestOf({
         kind: 'code-review',
         repositoryId: repo.id,
@@ -455,6 +538,8 @@ export async function reviewBranch(
       `Обзор ${repo.id}: открытых находок больше предела ${REVIEW_ITEMS_LIMIT}; нового вызова нет`,
     );
   const round = before + 1;
+  // Проход в чистом окружении (ревью R2-S1): только для нового раунда.
+  const cleanStarted = release?.clean?.();
   // Раунд 2+ ревью выпуска (alpha.82, P16a-1): изменения с head прошлого
   // раунда — исправления его находок — отдельным разделом. В пилоте первая
   // правка ввела новую настройку и не дописала её в пример окружения,
@@ -536,7 +621,7 @@ export async function reviewBranch(
       `Role: ${role}. Repository: ${repo.id}. Author: ${author}. Review subject round ${round}.`,
       `Base ${input.base} (${base}); merge base ${mergeBase}; head ${input.head} (${head}); ${commits} commits, ${names.length} files. The working directory is a detached checkout of head.`,
       release?.gates
-        ? 'The controller runs the full gates of this repository on head in parallel with this review (harness gates); a failing gate is added to this round by the controller as a blocking finding. Do not report gate results yourself.'
+        ? "The controller runs the full gates of this repository on head in parallel with this review (harness gates), and the project's own checks once more in a clean environment (no harness variables, no .env files); a failing gate is added to this round by the controller as a blocking finding. Do not report gate results yourself."
         : gates
           ? `Gates run by the controller on head (harness gates ${gates.id}, ${gates.at}): ` +
             JSON.stringify({ passed: gates.passed, gates: gates.gates })
@@ -557,6 +642,7 @@ export async function reviewBranch(
       release ? FAILURE_PATHS_RELEASE_TEXT : '',
       release ? RELEASE_REVIEW_COMPLETENESS_TEXT : '',
       release ? PLAIN_CHECKOUT_RELEASE_TEXT : '',
+      release ? RELEASE_SCOPE_TEXT : '',
       release ? RELEASE_DEFECT_CLASSES_TEXT : '',
       angle ?? '',
       'Report execution.commands or an empty list with execution.noCommandsReason. Findings need a message; use null where a field does not apply.',
@@ -896,18 +982,38 @@ export async function reviewBranch(
   const reviewMs = Date.now() - reviewStarted;
   // Полный прогон gates, шедший параллельно с проходами (alpha.84, A4).
   const gatesRun = release?.gates ? await release.gates : undefined;
+  const cleanRun = cleanStarted ? await cleanStarted : undefined;
   // Находки controller этого раунда: явный ID (провал gate — по gate, пропуск
   // настройки — по переменной и месту), не по тексту: тот же провал с другим
   // выводом — та же находка.
-  const controllerNow = new Map<string, { message: string; rule: string; path: string }>([
+  const controllerNow = new Map<string, ControllerNow>([
     ...(gatesRun?.findings ?? []).map(
       (g) =>
         [
           gateFindingId(subject, g.gate),
-          { message: g.message, rule: GATE_RULE_PREFIX + g.gate, path: 'gate:' + g.gate },
+          {
+            message: g.message,
+            rule: GATE_RULE_PREFIX + g.gate,
+            path: 'gate:' + g.gate,
+            severity: 'blocking',
+            ...(g.heldBack?.length ? { heldBack: g.heldBack } : {}),
+          },
         ] as const,
     ),
-    ...settings,
+    ...(cleanRun?.findings ?? []).map(
+      (g) =>
+        [
+          cleanFindingId(subject, g.gate),
+          {
+            message: g.message,
+            rule: CLEAN_ENV_RULE_PREFIX + g.gate,
+            path: 'clean-env:' + g.gate,
+            severity: g.severity,
+            ...(g.heldBack?.length ? { heldBack: g.heldBack } : {}),
+          },
+        ] as const,
+    ),
+    ...[...settings].map(([k, v]) => [k, { ...v, severity: 'blocking' }] as const),
   ]);
   const parsed = reviewResultSchema.safeParse(response.output);
   const issue = parsed.error?.issues[0];
@@ -925,11 +1031,104 @@ export async function reviewBranch(
   // целиком валидным; иначе раунд неодобрен, прежние находки не меняются.
   const applied = parsed.success && !issues.length ? parsed.data : undefined;
   const transitions = new Map((applied?.previous ?? []).map((t) => [t.id, t]));
-  const reported = (applied?.findings ?? []).map((f) => ({ ...f, id: findingId(subject, f) }));
-  const clipped = (x: { message: string; rule: string; path: string }) => ({
+  // Страховка «только дефекты выпуска» (alpha.85, R1): блокирующая находка
+  // reviewer о файле вне diff выпуска без связи с выпуском — заметка вне
+  // выпуска. ID — по исходному тексту: та же находка в следующем раунде —
+  // та же запись.
+  const outside = new Set<string>();
+  // Пути, которые были до выпуска (на merge-base), кроме файлов топологии:
+  // их проверку договор выпуска требует, даже если выпуск их не менял.
+  const topologyFiles = new Set(policy.release?.topology ?? []);
+  const preexisting = new Set<string>();
+  // Путь в стиле diff (`a/…`, `b/…`): `a/` и `b/` снимаются, только если
+  // такого пути в дереве нет, а без префикса — есть (N7).
+  const inTree = (p: string) =>
+    Promise.all(
+      [head, mergeBase].map((rev) =>
+        rawGit(path, ['cat-file', '-e', `${rev}:${p}`]).then(
+          () => true,
+          () => false,
+        ),
+      ),
+    ).then((r) => r.some(Boolean));
+  const diffStyle = new Set<string>();
+  if (release)
+    for (const p of new Set(
+      (applied?.findings ?? []).flatMap((f) => findingPaths(f.path, () => false)),
+    ))
+      if (/^[ab]\//.test(p) && !(await inTree(p)) && (await inTree(p.slice(2)))) diffStyle.add(p);
+  const backstop = {
+    stripDiffPrefix: (p: string) => diffStyle.has(p),
+    added: release ? addedTokens(diff) : new Set<string>(),
+  };
+  if (release)
+    for (const p of new Set(
+      (applied?.findings ?? [])
+        .filter((f) => outsideReleaseFinding(f, names, undefined, backstop))
+        .flatMap((f) => findingPaths(f.path, backstop.stripDiffPrefix)),
+    ))
+      if (
+        !topologyFiles.has(p) &&
+        !p.startsWith('/') &&
+        (await rawGit(path, ['cat-file', '-e', `${mergeBase}:${p}`]).then(
+          () => true,
+          () => false,
+        ))
+      )
+        preexisting.add(p);
+  const reportedRaw = (applied?.findings ?? []).map((f) => {
+    const id = findingId(subject, f);
+    if (!release || !outsideReleaseFinding(f, names, (p) => preexisting.has(p), backstop))
+      return { ...f, id };
+    outside.add(id);
+    return {
+      ...f,
+      id,
+      severity: 'note' as const,
+      message: `${OUTSIDE_RELEASE_NOTE}: ${f.message}`,
+    };
+  });
+  // Устойчивые ID заметок (alpha.85, R5): заметка, выданная снова другими
+  // словами в том же месте (`sameDefect`, как у блокирующих), получает ID
+  // прежней заметки — не новая и не закрыта.
+  const reissued = new Set<string>();
+  const reported = reportedRaw.map((f) => {
+    if (f.severity === 'blocking' || lastFindings.some((p) => p.id === f.id)) return f;
+    const prev = lastFindings.find(
+      (p) =>
+        p.severity !== 'blocking' &&
+        !reissued.has(p.id) &&
+        !reportedRaw.some((r) => r.id === p.id) &&
+        !controllerFinding(subject, p) &&
+        // Заметка — та же, только при том же правиле или двух общих
+        // содержательных словах (N6): соседняя другая заметка не поглощается.
+        sameNote(f, p) &&
+        sameDefect(
+          subject,
+          { ...f, line: f.line ?? null },
+          {
+            severity: p.severity,
+            message: p.message,
+            path: p.path ?? null,
+            line: p.line ?? null,
+            rule: p.rule ?? null,
+            consequence: null,
+            evidence: null,
+            reproduction: null,
+          },
+        ),
+    );
+    if (!prev) return f;
+    reissued.add(prev.id);
+    if (outside.delete(f.id)) outside.add(prev.id);
+    return { ...f, id: prev.id };
+  });
+  const clipped = (x: ControllerNow) => ({
+    severity: x.severity,
     message: execution.redact(x.message).slice(0, 12000),
     rule: execution.redact(x.rule).slice(0, 200),
     path: execution.redact(x.path).slice(0, 500),
+    ...(x.heldBack?.length ? { heldBack: x.heldBack.slice(0, 50) } : {}),
   });
   const findings: CodeReviewRecord['findings'] = [
     ...lastFindings.map((f) => {
@@ -938,14 +1137,50 @@ export async function reviewBranch(
       // gate без находки — gate прошёл; пропуск настройки — по пересверке.
       if (release && controllerFinding(subject, f)) {
         const now = controllerNow.get(f.id);
-        if (now) return { ...f, ...clipped(now), status: 'open' as const, changedIn: round };
+        if (now) {
+          // Удержанные gates — этого раунда (прежний список не тянется).
+          const rest = { ...f };
+          delete rest.heldBack;
+          return { ...rest, ...clipped(now), status: 'open' as const, changedIn: round };
+        }
         if (f.status !== 'open') return f;
+        // Gate удержан провалом предпосылки (alpha.85): исхода нет — прежняя
+        // находка остаётся как была, не закрыта и не новая.
+        if (
+          f.rule!.startsWith(GATE_RULE_PREFIX) &&
+          gatesRun?.heldBack?.includes(f.rule!.slice(GATE_RULE_PREFIX.length))
+        )
+          return f;
+        // Проход в чистом окружении (alpha.85): закрыта, если gate в нём
+        // прошёл или больше не входит в набор прохода (набор политики
+        // изменился, запасного сценария нет); отказ прохода — держится.
+        if (f.rule!.startsWith(CLEAN_ENV_RULE_PREFIX)) {
+          const gate = f.rule!.slice(CLEAN_ENV_RULE_PREFIX.length);
+          if (!cleanRun?.set) return f;
+          if (!cleanRun.set.includes(gate))
+            return {
+              ...f,
+              status: 'closed' as const,
+              changedIn: round,
+              basis: `controller: gate ${gate} is no longer checked in the clean-environment pass`,
+            };
+          return cleanRun.cleanEnv?.passedGates.includes(gate)
+            ? {
+                ...f,
+                status: 'closed' as const,
+                changedIn: round,
+                basis: `controller: gate passed in a clean environment on ${head.slice(0, 12)}`,
+              }
+            : f;
+        }
         const basis = f.rule!.startsWith(GATE_RULE_PREFIX)
           ? `controller: gate passed in the full gates run on ${head.slice(0, 12)}`
           : settingsClosed.get(f.id);
         return basis ? { ...f, status: 'closed' as const, changedIn: round, basis } : f;
       }
       const t = transitions.get(f.id);
+      // Заметка, выданная снова (R5), открыта, что бы ни сказал переход.
+      if (f.status === 'open' && reissued.has(f.id)) return f;
       if (f.status === 'open' && t)
         return {
           ...f,
@@ -954,7 +1189,13 @@ export async function reviewBranch(
           basis: execution.redact(t.basis).slice(0, 4000),
         };
       if (f.status !== 'open' && reported.some((r) => r.id === f.id))
-        return { ...f, status: 'open' as const, changedIn: round, basis: 'найдена снова' };
+        return {
+          ...f,
+          ...(outside.has(f.id) ? { severity: 'note' as const } : {}),
+          status: 'open' as const,
+          changedIn: round,
+          basis: 'найдена снова',
+        };
       return f;
     }),
     ...reported
@@ -974,7 +1215,6 @@ export async function reviewBranch(
       .filter(([cid]) => !lastFindings.some((p) => p.id === cid))
       .map(([cid, x]) => ({
         id: cid,
-        severity: 'blocking' as const,
         ...clipped(x),
         line: null,
         status: 'open' as const,
@@ -1003,13 +1243,17 @@ export async function reviewBranch(
     commits,
     diffDigest: digestOf(diff),
     ...(contextDigest ? { contextDigest } : {}),
+    ...(contract?.inputs?.length ? { inputs: contract.inputs } : {}),
     round,
     at: new Date().toISOString(),
     // Одобрение — и по итоговым находкам: повторно открытая блокирующая
     // находка (тот же текст, сообщённый заметкой) раунд не одобряет.
+    // Отказ reviewer только из-за находок вне выпуска (alpha.85) — не отказ:
+    // решают итоговые открытые блокирующие находки.
     approved:
       parsed.success &&
-      parsed.data.approved &&
+      (parsed.data.approved ||
+        (outside.size > 0 && !reported.some((f) => f.severity === 'blocking'))) &&
       !issues.length &&
       !findings.some((f) => f.status === 'open' && f.severity === 'blocking'),
     summary: redactThenClip(
@@ -1017,6 +1261,9 @@ export async function reviewBranch(
         (issues.length ? ' / ' + issues.join('; ') : '') +
         (controllerNow.size
           ? ` / controller: ${[...controllerNow.values()].map((x) => x.rule).join(', ')}`
+          : '') +
+        (outside.size
+          ? ` / controller: ${outside.size} blocking finding${outside.size === 1 ? '' : 's'} about files outside the release diff recorded as notes (${OUTSIDE_RELEASE_NOTE})`
           : ''),
       12000,
       execution.redact,
@@ -1038,9 +1285,31 @@ export async function reviewBranch(
           },
         }
       : {}),
+    ...(cleanRun?.cleanEnv || cleanRun?.unknown.length
+      ? {
+          cleanEnv: {
+            gates: (cleanRun.cleanEnv?.gates ?? []).slice(0, 50),
+            passed: cleanRun.cleanEnv?.passed ?? true,
+            durationMs: cleanRun.cleanEnv?.durationMs ?? 0,
+            ...(cleanRun.cleanEnv?.error
+              ? { error: execution.redact(cleanRun.cleanEnv.error).slice(0, 2000) }
+              : {}),
+            ...(cleanRun.cleanEnv?.preexisting?.length
+              ? { preexisting: cleanRun.cleanEnv.preexisting.slice(0, 50) }
+              : {}),
+            ...(cleanRun.cleanEnv?.environment?.length
+              ? { environment: cleanRun.cleanEnv.environment.slice(0, 50) }
+              : {}),
+            ...(cleanRun.unknown.length ? { unknown: cleanRun.unknown.slice(0, 50) } : {}),
+          },
+        }
+      : {}),
     ...(passes ? { passes } : {}),
     ...(independent ? { independent } : {}),
     ...(delta ? { delta: { from: delta.from, files: delta.files, digest: delta.digest } } : {}),
+    ...(outside.size
+      ? { outsideRelease: { count: outside.size, ids: [...outside].slice(0, 200) } }
+      : {}),
     findings,
     artifact: join(dir, 'review.json'),
   });
@@ -1131,7 +1400,7 @@ export async function releaseDelta(
  * в соседних строках файла.
  */
 export const RELEASE_PREVIOUS_TEXT =
-  ' (a release finding is closed only when the defect it describes is gone everywhere it applies — every file, section and place of the same kind — not only at the cited path and line; check the whole class, and keep it open otherwise)';
+  ' (a release finding is closed only when the defect it describes is gone everywhere in the release it applies — every changed file, section and place of the same kind — not only at the cited path and line; check the whole class within the release, and keep it open otherwise)';
 
 /** Раздел запроса раунда 2+: изменения с прошлого раунда и проверка «новое — везде». */
 export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): string {
@@ -1142,8 +1411,8 @@ export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): st
       : delta.diff;
   return [
     `CHANGES SINCE THE PREVIOUS RELEASE REVIEW ROUND (round ${previousRound} reviewed ${delta.from}; ${delta.files} files changed since, usually the fixes of its findings). Fixes often introduce new defects: review this delta first and with extra care, then the whole release as usual.`,
-    'New-setting check: for every setting, environment variable, config key, route, command, file path or public name that this delta adds, renames or removes, find every place that must know it and check it is updated there too: environment examples (.env.example and its sections), setup, run and deploy docs and READMEs, config schemas and environment checks, worktree or environment generators and scripts, deploy topology (compose files, gateway or proxy routes, production env files), and tests. Each place left out is a blocking finding; name the file.',
-    'Fixed-class check: for every defect this delta fixes, find the same class of defect elsewhere in the release (other files, routes, settings, tables and places of the same kind), not only at the fixed line. Each remaining instance is a blocking finding; name the file and line.',
+    'New-setting check: for every setting, environment variable, config key, route, command, file path or public name that this delta adds, renames or removes and that product code reads, find every place that must know it and check it is updated there too: environment examples (.env.example and its sections), setup, run and deploy docs and READMEs, config schemas and environment checks, worktree or environment generators and scripts, deploy topology (compose files, gateway or proxy routes, production env files), and tests. Each place left out is a blocking finding caused by this release; name the file and the changed file that adds the setting.',
+    'Fixed-class check: for every defect this delta fixes, find the same class of defect elsewhere in the release diff (other changed files, routes, settings, tables and places of the same kind that this release adds or changes), not only at the fixed line. Each remaining instance in the release is a blocking finding; name the file and line. The same class in code the release did not touch is a note that starts with "existing, outside the release", not a blocking finding.',
     'Files changed since the previous round: ' + JSON.stringify(delta.names.slice(0, 200)),
     'Diff since the previous round:\n' + diff,
   ].join('\n\n');
@@ -1154,7 +1423,175 @@ export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): st
  * (поток pair, исправления выпуска) их ищет каждый проход ревью выпуска.
  */
 export const RELEASE_DEFECT_CLASSES_TEXT =
-  'Defect classes to search in every release round, everywhere they apply: tests weakened so that they pass without proving the behaviour — skipped, made conditional, or silently passing when the environment, a service or a setting is missing (a missing test environment must fail the run, not skip it); environment or config lookups that fall back to standard ports, default hosts or default services instead of failing when the setting is missing; untrusted input accepted without decoding or validating its content (for example an upload accepted by its container type or extension without a decodable image, a payload stored without validation). Each instance is a blocking finding with path, line and evidence.';
+  'Defect classes to search in every release round, in all the code this release adds or changes (the diff base..head): tests weakened so that they pass without proving the behaviour — skipped, made conditional, or silently passing when the environment, a service or a setting is missing (a missing test environment must fail the run, not skip it); environment or config lookups that fall back to standard ports, default hosts or default services instead of failing when the setting is missing; untrusted input accepted without decoding or validating its content (for example an upload accepted by its container type or extension without a decodable image, a payload stored without validation). Each instance in the release diff is a blocking finding with path, line and evidence; the same class in code the release did not touch is a note that starts with "existing, outside the release".';
+
+/** Начало заметки о дефекте вне выпуска (alpha.85): в поручения исправлений не попадает. */
+export const OUTSIDE_RELEASE_NOTE = 'existing, outside the release';
+
+/**
+ * Путь находки без `./`, `:строка[:колонка]` и конечного `/`; `a/`/`b/` diff
+ * снимается, только если `stripDiffPrefix` признал путь путём в стиле diff
+ * (без префикса он есть в дереве, с префиксом — нет).
+ */
+const findingPath = (path: string, stripDiffPrefix: (path: string) => boolean) => {
+  const clean = path
+    .trim()
+    .replace(/^\.\//, '')
+    .replace(/:\d+(?::\d+)?$/, '')
+    .replace(/\/+$/, '');
+  return /^[ab]\//.test(clean) && stripDiffPrefix(clean) ? clean.slice(2) : clean;
+};
+
+/** Упоминание договора выпуска в правиле или тексте находки (alpha.85). */
+const CONTRACT_REFERENCE =
+  /\b(?:release-contract|acceptance criteri(?:on|a)|criteri(?:on|a)|brief|frame condition|regression)\b|критери|постановк|бриф|рамк|регресс/i;
+
+/**
+ * Отрицание и служебные обороты со словом договора (ревью B-S7): «not a
+ * regression», «не регрессия», «в рамках», «the brief does not mention» —
+ * не ссылка на договор.
+ */
+const CONTRACT_NEGATED =
+  /\bnot (?:a |an )?regression\b|\bno regression\b|не регресс\p{L}*|в рамках|\bthe brief (?:does not|doesn't|did not) \p{L}+/giu;
+
+/**
+ * Пометка «было до выпуска» (ревью B-S7): с ней слово договора находку не
+ * держит блокирующей.
+ */
+const PREEXISTING_MARKER =
+  /\bpre-?existing\b|\bexisting before\b|\balready present (?:at|in|on) (?:the )?(?:base|merge[- ]base)\b|уже было|существовал[аио]? до|вне выпуска/iu;
+
+/**
+ * Lock-файл или сгенерированный файл (ревью R2-N4): имена пакетов и
+ * сгенерированные символы — не то, что выпуск ввёл своим кодом.
+ */
+export const lockOrGeneratedFile = (path: string) =>
+  /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|[^/]*\.lock|go\.sum|[^/]*\.(?:min\.(?:js|css)|map|snap|pb\.go)|[^/]*_pb2\.py|[^/]*\.generated\.[^/]+)$/i.test(
+    path,
+  ) || /(?:^|\/)(?:__generated__|__snapshots__|generated|dist|build)\//.test(path);
+
+/**
+ * Имена из добавленных строк diff выпуска (ревью B-S6): идентификаторы от 4
+ * символов вида camelCase/snake_case/kebab-case, ключи UPPER_CASE и пути
+ * `/…`. Находка, называющая такое имя, — о том, что выпуск ввёл. Строки
+ * lock-файлов и сгенерированных файлов не берутся (`lockOrGeneratedFile`):
+ * большое обновление зависимостей иначе заполняло бы набор именами пакетов.
+ */
+export function addedTokens(diff: string): Set<string> {
+  const out = new Set<string>();
+  let skip = false;
+  let prev = '';
+  for (const line of diff.split('\n')) {
+    const header = prev.startsWith('--- ') && line.startsWith('+++ ');
+    prev = line;
+    if (line.startsWith('diff --git ')) {
+      // `diff --git a/<путь> b/<путь>`: файл до его заголовка `+++`.
+      const m = / b\/(.+)$/.exec(line);
+      skip = !!m && lockOrGeneratedFile(m[1]!);
+      continue;
+    }
+    if (header) {
+      const path = line.slice(4).replace(/^b\//, '');
+      if (path !== '/dev/null') skip = lockOrGeneratedFile(path);
+      continue;
+    }
+    if (skip || !line.startsWith('+')) continue;
+    for (const t of tokensOf(line.slice(1))) {
+      out.add(t);
+      if (out.size >= 20000) return out;
+    }
+  }
+  return out;
+}
+
+/** Отличимые имена текста: см. `addedTokens`. */
+function tokensOf(text: string): string[] {
+  const out: string[] = [];
+  const re =
+    /(?<![\w/.-])\/[A-Za-z0-9_.{}:-]+(?:\/[A-Za-z0-9_.{}:-]+)*|[A-Za-z_$][\w$]*(?:-[A-Za-z0-9]+)*/g;
+  for (const m of text.matchAll(re)) {
+    const t = m[0].replace(/[.:]+$/, '');
+    if (t.length < 4) continue;
+    if (t.startsWith('/')) {
+      if (/[A-Za-z]{2}/.test(t)) out.push(t);
+      continue;
+    }
+    const camel = /[a-z0-9][A-Z]/.test(t);
+    const snake = /^[A-Za-z0-9$]+(?:_[A-Za-z0-9]+)+$/.test(t);
+    const kebab = /^[a-z0-9]+(?:-[a-z0-9]+)+$/.test(t);
+    const upper = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(t);
+    if (camel || snake || kebab || upper) out.push(t);
+  }
+  return out;
+}
+
+/** Пути находки (через запятую или пробел) без `./`, `a/`/`b/` diff и `:строка`. */
+export const findingPaths = (
+  path: string | null | undefined,
+  stripDiffPrefix: (path: string) => boolean = () => true,
+) =>
+  (path ?? '')
+    .split(/[,;]\s*|\s+/)
+    .map((p) => findingPath(p, stripDiffPrefix))
+    .filter(Boolean);
+
+/**
+ * Страховка controller (alpha.85, R1): блокирующая находка reviewer о файле,
+ * которого выпуск не менял (`changed` — файлы diff базы выпуска..head), —
+ * дефект вне выпуска, если каждый её путь был до выпуска (`preexisting`:
+ * файл или каталог на базе выпуска, не файл топологии) и ни её текст, ни
+ * правило не называют изменённый файл выпуска (путь или отличимое имя
+ * файла), не называют имя из добавленных строк diff (`added`: идентификатор,
+ * маршрут, ключ) и не ссылаются на договор (критерий, постановку, рамки,
+ * регрессию; отрицание и пометка «было до выпуска» — не ссылка). Находка без пути, о файле или каталоге выпуска, о файле,
+ * которого нет на базе (выпуск должен его создать), — не трогается.
+ */
+export function outsideReleaseFinding(
+  f: { severity: string; path?: string | null; message: string; rule?: string | null },
+  changed: readonly string[],
+  preexisting: (path: string) => boolean = () => true,
+  options: { stripDiffPrefix?: (path: string) => boolean; added?: ReadonlySet<string> } = {},
+): boolean {
+  if (f.severity !== 'blocking' || !f.path?.trim()) return false;
+  const names = changed.map((n) => n.replace(/^\.\//, ''));
+  const parts = findingPaths(f.path, options.stripDiffPrefix);
+  if (!parts.length || !parts.every(preexisting)) return false;
+  const inRelease = (p: string) =>
+    names.some((n) => n === p || p.endsWith('/' + n) || n.startsWith(p + '/'));
+  if (parts.some((p) => p === '.' || inRelease(p))) return false;
+  const text = `${f.rule ?? ''}\n${f.message}`;
+  // Слово договора держит находку, если это не отрицание и находка сама не
+  // называет дефект бывшим до выпуска (B-S7).
+  if (
+    CONTRACT_REFERENCE.test(text.replace(CONTRACT_NEGATED, ' ')) &&
+    !PREEXISTING_MARKER.test(text)
+  )
+    return false;
+  // Имя, которое выпуск ввёл (идентификатор, маршрут, ключ из добавленных
+  // строк diff), — находка о выпуске (B-S6).
+  if (options.added?.size && tokensOf(f.message).some((t) => options.added!.has(t))) return false;
+  const word = (w: string) =>
+    new RegExp(`(?<![\\w./-])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(text);
+  return !names.some((n) => {
+    const base = n.split('/').at(-1) ?? n;
+    return text.includes(n) || (base.length >= 5 && base.includes('.') && word(base));
+  });
+}
+
+/**
+ * Что блокирует ревью выпуска (alpha.85): дефект в diff выпуска или
+ * поведение, которое выпуск ломает; тот же класс в нетронутом коде —
+ * заметка «existing, outside the release». Рамки постановки (что не
+ * трогать, что работает как раньше, «Готово, когда») reviewer выписывает
+ * сам и проверяет их; чтение `HARNESS_*` продуктом, добавленное выпуском, —
+ * блокирующая находка.
+ */
+export const RELEASE_SCOPE_TEXT = [
+  'Release scope: block only on defects of this release. A blocking finding is (1) a defect in code that the release diff adds or changes, or (2) behaviour that the release breaks: a gate or test it turns red, or existing behaviour it changes although the RELEASE CONTRACT does not ask for that change. A defect of the same class in code that the release did not touch is a note whose message starts with "existing, outside the release"; it is never a blocking finding and nobody fixes it in this release.',
+  `A blocking finding whose path is a file the release did not change must say why the release is responsible: name in its message the changed file of this release that causes or requires it (for example the new route in one file that an untouched gateway config does not serve), or the acceptance criterion, brief requirement or frame condition it fails (with that word: criterion, brief or frame condition). Otherwise the controller records it as a note "${OUTSIDE_RELEASE_NOTE}".`,
+  'Frame conditions: before reading the diff, write down the frame conditions of the briefs and owner answers — the areas not to touch, the existing sections and behaviour that must keep working as before, and the done-when checks («Готово, когда», for example the project checks that must stay green). Every change of this release in a forbidden area and every change of existing behaviour that the contract does not ask for is a blocking finding that names the frame condition; a done-when check that fails at head is a blocking finding too.',
+  'Harness independence: product code must not need the harness. A read of a HARNESS_* variable, or of the file HARNESS_ATTEMPT_ENV_FILE names, that this release adds to product code, its build or task configuration or its own documented check commands is a blocking finding; name the file and the variable.',
+].join('\n');
 
 /**
  * Угол второго независимого первого прохода раунда 1 ревью выпуска
@@ -1164,7 +1601,7 @@ export const RELEASE_DEFECT_CLASSES_TEXT =
 export const SECOND_FIRST_PASS_TEXT = [
   'Your angle in this independent pass: a checklist, not a read-through. Another reviewer reads the same release independently; do not repeat a general read.',
   '1. Contract checklist: before reading the diff, write down every item of the RELEASE CONTRACT above — each acceptance criterion of each order, each requirement of the briefs and each owner answer — and check each item against the code at head (where it is implemented, which path a user takes, what happens on its failure path). An item that is not met at head is a blocking finding that names the item.',
-  '2. Known defect classes: search the whole release for each of these, everywhere it applies: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives (environment examples, compose and deploy files, config schema and validation, docs, tests); a defect fixed at one line but not by class — when you find one instance, look for the same class in every other file and place.',
+  '2. Known defect classes: search all the code this release adds or changes for each of these: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives (environment examples, compose and deploy files, config schema and validation, docs, tests); a defect fixed at one line but not by class — when you find one instance, look for the same class in every other changed file and place of the release (in code the release did not touch it is a note "existing, outside the release").',
   'Report every instance as its own finding with path, line, rule and evidence.',
 ].join('\n');
 
@@ -1204,6 +1641,23 @@ function similarity(a: string, b: string, content = false): number {
   const common = [...x].filter((w) => y.has(w)).length;
   const union = x.size + y.size - common;
   return union > 0 ? common / union : a.trim() === b.trim() ? 1 : 0;
+}
+
+/**
+ * Две заметки — одна (R5, ревью B-N6): то же правило или не меньше двух
+ * общих содержательных слов (без пометки «existing, outside the release»).
+ */
+function sameNote(
+  a: { message: string; rule?: string | null | undefined },
+  b: { message: string; rule?: string | null | undefined },
+): boolean {
+  const rule = (r: string | null | undefined) => r?.trim().toLowerCase() || undefined;
+  if (rule(a.rule) && rule(a.rule) === rule(b.rule)) return true;
+  const strip = (m: string) =>
+    m.startsWith(OUTSIDE_RELEASE_NOTE + ': ') ? m.slice(OUTSIDE_RELEASE_NOTE.length + 2) : m;
+  const x = contentWords(strip(a.message));
+  const y = contentWords(strip(b.message));
+  return [...x].filter((w) => y.has(w)).length >= 2;
 }
 
 /** Порог похожести сообщений находок в близких строках (Жаккар по словам). */

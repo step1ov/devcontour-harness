@@ -352,3 +352,34 @@ test('alpha.84: корни controller тестового процесса — в
     assert.equal(controllerTempBase({ HARNESS_CONTROLLER_TEMP_BASE: '/x/y' }), '/x/y');
   }
 });
+
+test('alpha.85 R7: корень этого же состояния (сессия настройки) убирается при старте драйвера и моложе суток; другого состояния и живого процесса — нет', async () => {
+  const base = scope();
+  const state = realpathSync(mkdtempSync(join(tmpdir(), 'sweep-state-')));
+  const other = realpathSync(mkdtempSync(join(tmpdir(), 'sweep-other-')));
+  const setupRoot = dir(base, hexName(), 60_000, {
+    [CONTROLLER_TEMP_MARKER]: marker(state),
+    'dc-gate-1': 'x',
+    '.hx-pid-2147483000': '',
+  });
+  const otherRoot = dir(base, hexName(), 60_000, { [CONTROLLER_TEMP_MARKER]: marker(other) });
+  const liveRoot = dir(base, hexName(), 60_000, {
+    [CONTROLLER_TEMP_MARKER]: marker(state),
+    [`.hx-pid-${process.pid}`]: '',
+  });
+  // Без каталога состояния — прежнее правило: всё свежее остаётся.
+  const plain = await sweepControllerTemp({ base, alive: (pid) => pid === process.pid });
+  assert.equal(plain.removed, 0);
+  const result = await sweepControllerTemp({
+    base,
+    stateDir: state,
+    alive: (pid) => pid === process.pid,
+  });
+  assert.equal(existsSync(setupRoot), false, 'корень сессии настройки убран');
+  assert.equal(existsSync(otherRoot), true, 'другое состояние — моложе суток, остаётся');
+  assert.equal(existsSync(liveRoot), true, 'живой процесс этого состояния');
+  assert.deepEqual(
+    result.entries.filter((e) => e.action === 'removed').map((e) => e.reason),
+    ['same-state'],
+  );
+});

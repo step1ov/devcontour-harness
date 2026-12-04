@@ -77,6 +77,22 @@ export const codeReviewRecordSchema = z.strictObject({
    * новый раунд, а не прежнее одобрение.
    */
   contextDigest: digestSchema.optional(),
+  /**
+   * Только `kind: release` с договором из файлов (alpha.85, поток agent,
+   * `review-release --brief/--owner-answers`): какие файлы стали договором —
+   * путь, sha256 и размер; их текст — в `prompt.txt` раунда.
+   */
+  inputs: z
+    .array(
+      z.strictObject({
+        kind: z.enum(['brief', 'owner-answers']),
+        path: z.string().min(1).max(4000),
+        sha256: digestSchema,
+        bytes: z.number().int().nonnegative(),
+      }),
+    )
+    .max(2)
+    .optional(),
   round: z.number().int().positive(),
   at: isoTimeSchema,
   approved: z.boolean(),
@@ -102,6 +118,23 @@ export const codeReviewRecordSchema = z.strictObject({
       durationMs: z.number().int().nonnegative(),
       reviewMs: z.number().int().nonnegative(),
       wallMs: z.number().int().nonnegative(),
+    })
+    .optional(),
+  /**
+   * Проход в чистом окружении ревью выпуска (alpha.85): gates, итог, время;
+   * `error` — отказ прохода (не провал gate); `preexisting` — красные и на
+   * merge-base (заметки), `environment` — провалы окружения (заметки);
+   * `unknown` — ID `release.cleanEnvGates`, которых нет в репозитории.
+   */
+  cleanEnv: z
+    .strictObject({
+      gates: z.array(z.string().min(1).max(200)).max(50),
+      passed: z.boolean(),
+      durationMs: z.number().int().nonnegative(),
+      error: z.string().max(2000).optional(),
+      preexisting: z.array(z.string().min(1).max(200)).max(50).optional(),
+      environment: z.array(z.string().min(1).max(200)).max(50).optional(),
+      unknown: z.array(z.string().min(1).max(200)).max(50).optional(),
     })
     .optional(),
   /** Второй проход (0.1.0-alpha.70; приёмка выпуска — умолчание `always`). */
@@ -132,6 +165,17 @@ export const codeReviewRecordSchema = z.strictObject({
       from: gitShaSchema,
       files: z.number().int().nonnegative(),
       digest: digestSchema,
+    })
+    .optional(),
+  /**
+   * Страховка ревью выпуска (alpha.85): блокирующие находки reviewer о
+   * файлах вне diff выпуска, записанные заметками «existing, outside the
+   * release» (число и ID).
+   */
+  outsideRelease: z
+    .strictObject({
+      count: z.number().int().positive(),
+      ids: z.array(digestSchema).max(200),
     })
     .optional(),
   findings: z.array(reviewFindingSchema),

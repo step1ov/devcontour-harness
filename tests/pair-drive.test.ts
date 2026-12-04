@@ -41,6 +41,7 @@ import {
 } from '../src/control/pair.ts';
 import { PAIR_SAME_CLASS_TEXT, RELEASE_FIX_SETTING_TEXT } from '../src/thin/prompt.ts';
 import { leadDriveDataSchema } from '../src/contracts/cli.ts';
+import type { DockerRun } from '../src/environment/compose-env.ts';
 import { engineOf, graphOf, policyOf, ready, sha, trustNone } from './engine-fixture.ts';
 
 const AGENT = fileURLToPath(new URL('./fixtures/lead-drive/agent.mjs', import.meta.url));
@@ -413,6 +414,41 @@ test('pair: предел раундов выпуска — выход owner бе
     data.notices.some((n) => n.kind === 'owner-waiting' && /release\.maxRounds/.test(n.message)),
   );
   leadDriveDataSchema.parse(data);
+});
+
+test('pair: выход драйвера тонкого режима снимает стеки docker состояния (stack-teardown), чужие не трогает', async () => {
+  const policy = pairPolicy((p) => (p.release = { maxRounds: 1 }));
+  const env = releaseReadyPair(policy);
+  const calls: string[][] = [];
+  // Репозиторий политики (`.` от каталога политики) — сам каталог состояния
+  // (ревью R2-N1): снимается только стек подкаталога harness (`agent/`),
+  // стек владельца из другого подкаталога остаётся.
+  const containers = [
+    ['aaaaaa1', 'mine', join(env.dir, 'agent', 'L1', 'tree')],
+    ['aaaaaa2', 'foreign', join(tmpdir(), 'someone-else')],
+    ['aaaaaa3', 'owner', join(env.dir, 'tree')],
+  ];
+  const docker: DockerRun = (args) => {
+    calls.push(args);
+    const stdout = args[0] === 'ps' ? containers.map((c) => c.join('\t')).join('\n') + '\n' : '';
+    return Promise.resolve({ code: 0, stdout, stderr: '' });
+  };
+  const { promise, lines } = drivePair(env.dir, policy, {
+    pair: { brief: BRIEF, launch: fakeLaunch(env.dir, policy, []) },
+    docker,
+  });
+  const data = await promise;
+  assert.equal(data.outcome, 'owner');
+  assert.equal(calls[0]?.[0], 'ps', 'уборка на выходе драйвера');
+  assert.deepEqual(
+    calls.filter((c) => c[0] === 'rm'),
+    [['rm', '-f', '-v', 'aaaaaa1']],
+    'снят только контейнер из подкаталога harness каталога состояния',
+  );
+  assert.ok(
+    lines.some((l) => /убран стек docker mine/.test(l)),
+    lines.join('\n'),
+  );
 });
 
 /** Запись раунда ревью выпуска для решений pair. */

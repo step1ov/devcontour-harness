@@ -47,7 +47,16 @@ export interface GateCheckInput {
   retryStoreNetworkFailure?: boolean;
   /** Путь checkout репозитория вместо `baseDir` (хост, который знает пути сам). */
   repoPath?: (r: { path: string }) => string;
+  /**
+   * Проход в чистом окружении ревью выпуска (alpha.85, `runGatesAt`
+   * `cleanEnvironment`): итог пишется в `clean-env.json`, а не в
+   * `result.json` — evidence gates на этом SHA его не видит.
+   */
+  cleanEnvironment?: boolean;
 }
+
+/** Файл итога прохода в чистом окружении в каталоге `gates-at/<id>`. */
+export const CLEAN_ENV_RESULT_FILE = 'clean-env.json';
 
 type Repo = ExecutionPolicy['repositories'][number];
 
@@ -144,6 +153,7 @@ export async function checkGates(input: GateCheckInput) {
       ...(input.signal ? { signal: input.signal } : {}),
       ...(input.failFast ? { failFast: true } : {}),
       ...(covered.length ? { covered } : {}),
+      ...(input.cleanEnvironment ? { cleanEnvironment: true } : {}),
     },
   );
   const coveredRun = new Set((result.covered ?? []).map((c) => c.gate));
@@ -227,7 +237,7 @@ export async function checkGates(input: GateCheckInput) {
   // Итог рядом с логами: `review-code` прикладывает его к обзору того же SHA.
   // Неудачная запись итога не отменяет проверку.
   await writeFile(
-    join(data.logs, GATES_RESULT_FILE),
+    join(data.logs, input.cleanEnvironment ? CLEAN_ENV_RESULT_FILE : GATES_RESULT_FILE),
     JSON.stringify({ at: new Date().toISOString(), data }, null, 2),
   ).catch(() => undefined);
   return data;

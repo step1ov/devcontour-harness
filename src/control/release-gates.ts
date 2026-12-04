@@ -10,7 +10,8 @@
 // без записи в состоянии не засчитывается; смена toolchain, окружения,
 // подготовки или версии harness делает прогон устаревшим.
 
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
   sha256,
@@ -20,6 +21,8 @@ import {
 } from '../contracts/index.ts';
 import type { Engine } from '../engine/engine.ts';
 import { gateBasis } from '../verification/applicability.ts';
+import { explicitPrerequisites } from '../verification/gate-scope.ts';
+import { isDependencyInstall } from '../environment/dependency-network.ts';
 import { GATES_RESULT_FILE, type checkGates } from './gates-check.ts';
 
 type Repo = ExecutionPolicy['repositories'][number];
@@ -176,4 +179,238 @@ export function releaseGatesProblems(
       : `цель ${repo.targetRef} репозитория ${repo.id} не читается — полный прогон gates на ней не проверить: исправьте targetRef или путь checkout, затем harness review-release`;
   }
   return out;
+}
+
+/**
+ * Каскад `not-run` (alpha.85): gate, не исполненный потому, что не прошла его
+ * явная предпосылка (`dependsOn`), — не своя находка: его держит провал
+ * предпосылки. Корни — непрошедшие gates, которых каскад не держит; у
+ * каждого — gates, которые он удержал (транзитивно, в порядке репозитория).
+ * Не исполненный по другой причине (потомки прежнего gate не остановлены) —
+ * корень, как прежде. Покрытые (`skipped-covered`) сюда не передаются.
+ */
+export function foldHeldBack(
+  repo: Pick<Repo, 'gates'>,
+  failed: readonly { gate: string; status: string }[],
+): { roots: string[]; held: Map<string, string[]> } {
+  const failedIds = new Set(failed.map((g) => g.gate));
+  const prerequisites = (id: string) => {
+    if (!repo.gates.some((g) => g.id === id)) return [];
+    try {
+      return explicitPrerequisites(repo.gates, id);
+    } catch {
+      return [];
+    }
+  };
+  const cascade = new Set(
+    failed
+      .filter((g) => g.status === 'not-run' && prerequisites(g.gate).some((p) => failedIds.has(p)))
+      .map((g) => g.gate),
+  );
+  const roots = failed.map((g) => g.gate).filter((id) => !cascade.has(id));
+  const held = new Map<string, string[]>(roots.map((r) => [r, []]));
+  for (const g of failed)
+    if (cascade.has(g.gate))
+      for (const p of prerequisites(g.gate))
+        if (held.has(p) && !held.get(p)!.includes(g.gate)) held.get(p)!.push(g.gate);
+  return { roots, held };
+}
+
+/** Команда gate — сценарий `check`/`test` менеджера пакетов (`pnpm test`, `npm run check`). */
+const packageCheckScript = (command: readonly string[]) => {
+  const [tool, ...rest] = command;
+  if (!tool || !/^(?:pnpm|npm|yarn|bun)$/.test(tool.split('/').at(-1) ?? '')) return false;
+  const args = rest[0] === 'run' ? rest.slice(1) : rest;
+  return args.length === 1 && (args[0] === 'check' || args[0] === 'test');
+};
+
+/**
+ * Gates прохода в чистом окружении ревью выпуска (alpha.85): явный
+ * `release.cleanEnvGates` (только объявленные gates репозитория) или по
+ * умолчанию — gates с ID `check`/`test` и gates, чья команда — сценарий
+ * `check`/`test` менеджера пакетов: собственные проверки проекта.
+ */
+export function cleanEnvGatesOf(policy: Pick<ExecutionPolicy, 'release'>, repo: Repo): string[] {
+  const explicit = policy.release?.cleanEnvGates;
+  if (explicit) return explicit.filter((id) => repo.gates.some((g) => g.id === id));
+  return repo.gates
+    .filter((g) => g.id === 'check' || g.id === 'test' || packageCheckScript(g.command))
+    .map((g) => g.id);
+}
+
+/**
+ * ID в `release.cleanEnvGates`, которых нет среди gates репозитория: проход
+ * их не исполняет — предупреждение в записи раунда и в stderr (опечатка
+ * иначе тихо выключала бы проход).
+ */
+export function unknownCleanEnvGates(
+  policy: Pick<ExecutionPolicy, 'release'>,
+  repo: Pick<Repo, 'gates'>,
+): string[] {
+  return (policy.release?.cleanEnvGates ?? []).filter((id) => !repo.gates.some((g) => g.id === id));
+}
+
+/** ID синтетических gates прохода в чистом окружении (alpha.85, I3): сценарий → gate. */
+export const CLEAN_ENV_FALLBACK_IDS = { check: 'root-check', test: 'root-test' } as const;
+
+/**
+ * Менеджер пакетов корня репозитория: поле `packageManager` package.json
+ * (`pnpm@9…`, `yarn@4…`, `npm@10…`, `bun@1…`), иначе lockfile корня
+ * (`pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`/`bun.lock`), иначе npm.
+ */
+export function packageManagerOf(
+  pkg: { packageManager?: unknown },
+  rootFiles: readonly string[],
+): 'pnpm' | 'npm' | 'yarn' | 'bun' {
+  const declared =
+    typeof pkg.packageManager === 'string'
+      ? /^(pnpm|npm|yarn|bun)@/.exec(pkg.packageManager.trim())?.[1]
+      : undefined;
+  if (declared === 'pnpm' || declared === 'npm' || declared === 'yarn' || declared === 'bun')
+    return declared;
+  const has = (f: string) => rootFiles.includes(f);
+  if (has('pnpm-lock.yaml')) return 'pnpm';
+  if (has('yarn.lock')) return 'yarn';
+  if (has('bun.lockb') || has('bun.lock')) return 'bun';
+  return 'npm';
+}
+
+/**
+ * Запасные gates прохода в чистом окружении (alpha.85, I3): когда
+ * `release.cleanEnvGates` нет, а умолчание не нашло ни одного gate (gates —
+ * сценарии пакетов), — сценарии `check` и `test` корневого package.json на
+ * голове выпуска, если они есть: gates `root-check`, `root-test` (вид
+ * `check`, команда `<менеджер> run <сценарий>` в корне дерева, предел —
+ * самый долгий предел gates репозитория; предпосылки — gates установки
+ * зависимостей репозитория (`isDependencyInstall`: однозначный argv
+ * менеджера пакетов, ревью R2-N3), иначе без предпосылок; gate
+ * репозитория с таким ID — запасного нет). `packageJson` — текст файла на
+ * голове (нет файла — undefined), `rootFiles` — имена файлов корня там же.
+ */
+export function cleanEnvFallbackGates(
+  policy: Pick<ExecutionPolicy, 'release'>,
+  repo: Repo,
+  packageJson: string | undefined,
+  rootFiles: readonly string[],
+): Repo['gates'] {
+  if (policy.release?.cleanEnvGates !== undefined || cleanEnvGatesOf(policy, repo).length)
+    return [];
+  if (packageJson === undefined) return [];
+  let pkg: { scripts?: unknown; packageManager?: unknown };
+  try {
+    const parsed: unknown = JSON.parse(packageJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    pkg = parsed;
+  } catch {
+    return [];
+  }
+  const scripts =
+    pkg.scripts && typeof pkg.scripts === 'object' && !Array.isArray(pkg.scripts)
+      ? (pkg.scripts as Record<string, unknown>)
+      : {};
+  const manager = packageManagerOf(pkg, rootFiles);
+  const installs = repo.gates.filter((g) => isDependencyInstall(g.command)).map((g) => g.id);
+  const timeoutMs = Math.max(120_000, ...repo.gates.map((g) => g.timeoutMs));
+  return (['check', 'test'] as const)
+    .filter(
+      (s) =>
+        typeof scripts[s] === 'string' &&
+        scripts[s].trim() &&
+        !repo.gates.some((g) => g.id === CLEAN_ENV_FALLBACK_IDS[s]),
+    )
+    .map((s) => ({
+      id: CLEAN_ENV_FALLBACK_IDS[s],
+      kind: 'check' as const,
+      command: [manager, 'run', s],
+      timeoutMs,
+      // Без неявных предпосылок порядка репозитория — только установка
+      // зависимостей, если она gate (иначе сценарий шёл бы без node_modules).
+      dependsOn: installs,
+    }));
+}
+
+/** Итог одного gate прохода в чистом окружении с ID прогона, который его дал. */
+export type CleanGateResult = GatesData['gates'][number] & { run: string };
+
+/**
+ * Gate превысил свой предел времени (`GateTimeout`: «Проверка прервана или
+ * превысила timeout»): исход не о коде — ни «провал там тоже», ни кэш.
+ */
+export const gateTimedOut = (g: { message?: string; summary?: string }) =>
+  /превысила timeout|превышен timeout/.test(`${g.message ?? ''} ${g.summary ?? ''}`);
+
+/**
+ * Настоящий провал gate (ревью R2-S3): gate исполнен и упал сам — не
+ * окружение или инструмент, не предел времени, не `not-run`, не отмена.
+ */
+export const conclusiveFailure = (g: {
+  status: string;
+  environment?: string;
+  message?: string;
+  summary?: string;
+}) => g.status === 'failed' && !g.environment && !gateTimedOut(g);
+/** Каталог кэша прохода в чистом окружении — рядом с прогонами (`gates-at/`). */
+export const CLEAN_ENV_CACHE_DIR = 'clean-env-cache';
+
+const cleanEnvCacheFile = (stateDir: string, repositoryId: string, sha: string) =>
+  join(stateDir, 'gates-at', CLEAN_ENV_CACHE_DIR, `${repositoryId}@${sha}.json`);
+
+/**
+ * Кэш итогов прохода в чистом окружении (ревью R2-S5): по репозиторию, SHA и
+ * основанию gate (`gateBasis`: определение, предпосылки, окружение политики,
+ * lifecycle, подготовка, toolchain, версия harness). Хранятся только
+ * определённые исходы — прошёл или настоящий провал (`conclusiveFailure`);
+ * окружение, предел времени, `not-run` и отмена исполняются снова. Файл не
+ * читается или вне формы — кэша нет.
+ */
+export function readCleanEnvCache(
+  stateDir: string,
+  repositoryId: string,
+  sha: string,
+): Map<string, { basis: string; result: CleanGateResult }> {
+  const out = new Map<string, { basis: string; result: CleanGateResult }>();
+  try {
+    const raw = JSON.parse(
+      readFileSync(cleanEnvCacheFile(stateDir, repositoryId, sha), 'utf8'),
+    ) as { gates?: Record<string, { basis?: unknown; result?: Partial<CleanGateResult> }> };
+    for (const [id, e] of Object.entries(raw.gates ?? {}))
+      if (
+        typeof e?.basis === 'string' &&
+        e.result?.gate === id &&
+        typeof e.result.run === 'string' &&
+        (e.result.status === 'passed' || e.result.status === 'failed')
+      )
+        out.set(id, { basis: e.basis, result: e.result as CleanGateResult });
+  } catch {
+    // Нет файла или он испорчен — кэша нет.
+  }
+  return out;
+}
+
+/** Дописать определённые исходы прогона в кэш (запись через временный файл). */
+export function writeCleanEnvCache(
+  stateDir: string,
+  repositoryId: string,
+  sha: string,
+  entries: readonly { basis: string; result: CleanGateResult }[],
+): void {
+  const keep = entries.filter((e) => e.result.status === 'passed' || conclusiveFailure(e.result));
+  if (!keep.length) return;
+  const file = cleanEnvCacheFile(stateDir, repositoryId, sha);
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    const cache = readCleanEnvCache(stateDir, repositoryId, sha);
+    for (const e of keep) cache.set(e.result.gate, e);
+    mkdirSync(join(stateDir, 'gates-at', CLEAN_ENV_CACHE_DIR), { recursive: true });
+    writeFileSync(tmp, JSON.stringify({ gates: Object.fromEntries(cache) }, null, 2) + '\n');
+    renameSync(tmp, file);
+  } catch {
+    // Кэш — ускорение: отказ записи прогон не отменяет; свой временный
+    // файл (имя с UUID этого вызова) убирается.
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // Не убрался — останется файлом .tmp в каталоге кэша.
+    }
+  }
 }
