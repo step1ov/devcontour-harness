@@ -159,8 +159,10 @@ export interface ReleaseContract {
    * (`PAIR_RELEASE_TEXT`) вместо «каждая работа прошла свои gates и ревью».
    */
   pair?: {
-    /** В выпуске есть чувствительная работа: второй проход строгий, как у ревью сдачи. */
+    /** Второй проход строгий, как у ревью сдачи (в pair — всегда). */
     strict: boolean;
+    /** Предел раундов ревью выпуска вместо `maxAttempts * 2` (`pairReleaseReviewCap`). */
+    maxRounds?: number;
   };
   /**
    * Полный прогон gates на head, начатый вместе с проходами (alpha.84, A4):
@@ -407,7 +409,7 @@ export async function reviewBranch(
   )
     return last;
   const before = last?.round ?? 0;
-  const maxRounds = policy.maxAttempts * 2;
+  const maxRounds = release?.pair?.maxRounds ?? policy.maxAttempts * 2;
   if (before >= maxRounds)
     throw new HarnessError(
       'ATTEMPTS_EXHAUSTED',
@@ -812,9 +814,9 @@ export async function reviewBranch(
                 lastFindings.find((f) => f.id === t.id)?.severity === 'blocking',
             );
             // Ревью выпуска не строгое (ревью alpha.83 S3): статическая
-            // пропущенная находка против одобрения — заметка. Поток pair с
-            // чувствительной работой в выпуске (alpha.84) — строгое, как у
-            // ревью сдачи: другого ревью у такой работы нет.
+            // пропущенная находка против одобрения — заметка. Поток pair
+            // (alpha.84) — строгое всегда, как у ревью сдачи: другого ревью
+            // у работ pair нет.
             const merged = mergePasses(
               { approved: first.data.approved, findings: first.data.findings, reopened },
               parsed2.data,
