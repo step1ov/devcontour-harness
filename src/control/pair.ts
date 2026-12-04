@@ -27,6 +27,7 @@ import {
   type WorkGraph,
 } from '../contracts/index.ts';
 import { PAIR_SAME_CLASS_TEXT, RELEASE_FIX_SETTING_TEXT } from '../thin/prompt.ts';
+import { environmentGateFinding } from './review-code.ts';
 
 /** Источник поручений потока pair (`source.connector` графов драйвера). */
 export const PAIR_CONNECTOR = 'pair';
@@ -277,6 +278,9 @@ export function pairRoundDecision(
   if (!record || !target || record.head !== target) return { kind: 'none' };
   const findings = openBlocking(record);
   if (!findings.length) return { kind: 'none' };
+  // Gate упал по окружению или инструменту: исполнитель его не исправит —
+  // раунд решает ведущий (технический ремонт), а не поручение исправлений.
+  if (findings.some(environmentGateFinding)) return { kind: 'none' };
   const graph = pairFixGraph(policy, record);
   if (view.graph(graph.id)) return { kind: 'none' };
   const cap = pairReleaseRounds(policy);

@@ -174,6 +174,17 @@ export interface ReleaseContract {
 /** Правило находки провалившегося gate раунда выпуска: `controller-gate:<id>`. */
 export const GATE_RULE_PREFIX = 'controller-gate:';
 
+/**
+ * Начало текста находки gate, упавшего по окружению или инструменту, а не по
+ * коду (alpha.84): такую находку исполнитель не исправит — поток pair отдаёт
+ * раунд ведущему.
+ */
+export const GATE_ENVIRONMENT_TEXT = 'This is an environment or tool failure';
+
+/** Находка controller о gate, упавшем по окружению (`GATE_ENVIRONMENT_TEXT`). */
+export const environmentGateFinding = (f: { rule?: string | null; message: string }) =>
+  !!f.rule && f.rule.startsWith(GATE_RULE_PREFIX) && f.message.includes(GATE_ENVIRONMENT_TEXT);
+
 /** ID находок controller: по gate и по переменной с местом, не по тексту. */
 const gateFindingId = (subject: string, gate: string) =>
   digestOf({ subject, controller: 'gate', gate });

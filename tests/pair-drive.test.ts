@@ -17,6 +17,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } fro
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { GATE_ENVIRONMENT_TEXT } from '../src/control/review-code.ts';
 import {
   WORKSPACE_OWNER,
   digestOf,
@@ -495,6 +496,18 @@ test('pair: решение после раунда — исправление, �
   const cap = pairRoundDecision(viewOf([many(4)]), policy, head);
   assert.equal(cap.kind, 'owner');
   assert.match(cap.kind === 'owner' ? cap.reason : '', /раунд 4 из 4/);
+  // Gate упал по окружению (находка controller) — раунд решает ведущий, не
+  // исполнитель; gate, упавший по коду, — обычное исправление.
+  const envGate = {
+    rule: 'controller-gate:unit',
+    message: `Gate unit did not pass. ${GATE_ENVIRONMENT_TEXT} (tool-missing), not a code defect.`,
+  };
+  assert.equal(
+    pairRoundDecision(viewOf([round(1, head, [envGate, {}])]), policy, head).kind,
+    'none',
+  );
+  const codeGate = { rule: 'controller-gate:unit', message: 'Gate unit failed (exit 1).' };
+  assert.equal(pairRoundDecision(viewOf([round(1, head, [codeGate])]), policy, head).kind, 'fix');
   // Вне pair — никогда.
   const solo = policyOf((p: Record<string, any>) => {
     p.harnessMode = 'thin';

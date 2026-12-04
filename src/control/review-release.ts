@@ -36,6 +36,7 @@ import { failureSummaryLine } from '../verification/failure-summary.ts';
 import { checkGates, commitOf } from './gates-check.ts';
 import { fullGatesProblem, recordGatesRun } from './release-gates.ts';
 import {
+  GATE_ENVIRONMENT_TEXT,
   gatesEvidenceFor,
   rawGit,
   reviewBranch,
@@ -441,7 +442,7 @@ function gateFindingText(
     `Gate ${g.gate} ${g.status === 'failed' ? 'failed' : `did not pass (${g.status})`} in the full gates run ${run.id} on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
     command ? `Command: ${command.join(' ')}.` : '',
     g.environment
-      ? `This is an environment or tool failure (${g.environment}), not a code defect: fix the environment or the gate definition, then rerun the release review.`
+      ? `${GATE_ENVIRONMENT_TEXT} (${g.environment}), not a code defect: fix the environment or the gate definition, then rerun the release review.`
       : 'Fix the code so that the gate passes; the next release round reruns the full gates.',
     '(Recorded by the controller from the gate run, no model call.)',
   ]
