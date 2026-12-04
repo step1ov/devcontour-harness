@@ -147,8 +147,23 @@ export async function teardownStacks(
   const keepDirs = (scope.keepDirs ?? []).map(norm);
   const known = new Set(scope.projects);
   const keep = new Set(scope.keepProjects ?? []);
-  const ours = (dir: string) =>
-    !!dir && roots.some((r) => within(norm(dir), r)) && !keepDirs.some((k) => within(norm(dir), k));
+  // Самый вложенный каталог решает: каталог состояния внутри репозитория —
+  // свой, дерево идущего цикла внутри каталога состояния — нетронутое.
+  // Каталог keep, совпавший с корнем (репозиторий — сам каталог состояния),
+  // держит только стек, запущенный ровно из него.
+  const depth = (dir: string, list: readonly string[], exact: ReadonlySet<string> = new Set()) =>
+    Math.max(
+      -1,
+      ...list.filter((d) => (exact.has(d) ? dir === d : within(dir, d))).map((d) => d.length),
+    );
+  const rootSet = new Set(roots);
+  const keepDepth = (dir: string) => depth(dir, keepDirs, rootSet);
+  const ours = (dir: string) => !!dir && depth(norm(dir), roots) > keepDepth(norm(dir));
+  const kept = (dir: string) => {
+    if (!dir) return false;
+    const k = keepDepth(norm(dir));
+    return k >= 0 && k >= depth(norm(dir), roots);
+  };
   const lines = (out: string) =>
     out
       .split('\n')
@@ -215,10 +230,7 @@ export async function teardownStacks(
     // Все контейнеры — из корней состояния, но имя общее (не harness): тома,
     // сети и образы с этой меткой могут принадлежать чужому стеку того же имени.
     const byDir = list.length > 0 && mine.length === list.length && harnessUnique(project, known);
-    if (
-      keep.has(project) ||
-      list.some((c) => keepDirs.some((k) => c.dir && within(norm(c.dir), k)))
-    ) {
+    if (keep.has(project) || list.some((c) => kept(c.dir))) {
       if (byName || mine.length) report.kept.push(project);
       continue;
     }

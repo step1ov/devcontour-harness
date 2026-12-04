@@ -253,3 +253,65 @@ test('alpha.85 review A-B1, S6: общее имя проекта из корне
     ['ffffff01'],
   );
 });
+
+test('alpha.85 review: каталог состояния внутри репозитория — стеки состояния сняты (решает самый вложенный каталог), стек корня репозитория цел', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'harness-a85-teardown-')));
+  const repo = join(root, 'app');
+  const state = join(repo, '.harness');
+  const busyTree = join(state, 'agent', 'feedfeedfeed', 'hx-agent-feedfeedfeed');
+  const fake: Fake = {
+    containers: [
+      { id: 'aaaaaa01', project: 'hx-a1-0011', dir: join(state, 'w', 'A1') },
+      { id: 'bbbbbb01', project: 'mine', dir: join(state, 'tree') },
+      { id: 'cccccc01', project: 'app', dir: repo },
+      { id: 'dddddd01', project: 'hx-agent-feedfeedfeed-1234abcd', dir: busyTree },
+    ],
+    networks: [],
+    volumes: [],
+    images: [],
+  };
+  const { docker } = fakeDocker(fake);
+  const report = await teardownStacks(
+    { roots: [state], projects: [], keepDirs: [busyTree, repo] },
+    { docker },
+  );
+  assert.equal(report.ok, true, report.errors.join('; '));
+  assert.deepEqual(
+    report.removed.map((r) => [r.project, r.reason]),
+    [
+      ['hx-a1-0011', 'working-dir'],
+      ['mine', 'partial'],
+    ],
+  );
+  assert.deepEqual(
+    fake.containers.map((c) => c.id),
+    ['cccccc01', 'dddddd01'],
+    'стек репозитория и дерево идущего цикла целы',
+  );
+});
+
+test('alpha.85 review: репозиторий — сам каталог состояния — держит только стек, запущенный ровно из него', async () => {
+  const state = realpathSync(mkdtempSync(join(tmpdir(), 'harness-a85-teardown-')));
+  const fake: Fake = {
+    containers: [
+      { id: 'aaaaaa01', project: 'mine', dir: join(state, 'tree') },
+      { id: 'cccccc01', project: 'app', dir: state },
+    ],
+    networks: [],
+    volumes: [],
+    images: [],
+  };
+  const { docker } = fakeDocker(fake);
+  const report = await teardownStacks(
+    { roots: [state], projects: [], keepDirs: [state] },
+    { docker },
+  );
+  assert.deepEqual(
+    report.removed.map((r) => r.project),
+    ['mine'],
+  );
+  assert.deepEqual(
+    fake.containers.map((c) => c.id),
+    ['cccccc01'],
+  );
+});
