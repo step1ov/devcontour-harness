@@ -49,6 +49,7 @@ import { decisionSettingsView, recoveryPolicyOf } from '../projections/decisions
 import { timeBudgetWarnings } from '../verification/time-budget.ts';
 import { packageBinding } from '../verification/workspace-graph.ts';
 import { coveredSkips, gateCoverageAt } from '../verification/gate-coverage.ts';
+import { controllerChecks } from '../verification/controller-checks.ts';
 import { git } from '../environment/process.ts';
 import { processListBackend, sandboxLimitBackend } from '../verification/gates.ts';
 import {
@@ -404,7 +405,7 @@ export async function doctor(
             `UI gate ${repo.id}/${g.id} (mobile, Maestro): в этой версии harness передаёт gate переменные платформы, устройства и приложения; выбор устройства из пула, сборку и установку приложения делают команда gate и lifecycle проекта (docs/ui-gates.md)`,
           );
   }
-  if (policy) notes.push(...alwaysRunsNotes(policy));
+  if (policy) notes.push(...alwaysRunsNotes(policy), ...controllerCheckNotes(policy));
   // Gates, покрытые другим gate профиля (alpha.83): нужен checkout репозитория.
   if (policy && (toolchain ?? checkouts))
     notes.push(...(await coveredGateNotes(policy, (toolchain ?? checkouts)!.baseDir)));
@@ -908,6 +909,23 @@ export async function coveredGateNotes(
     }
   }
   return out;
+}
+
+/**
+ * Gates, которые сверяют дерево с коммитом (alpha.84, `GATE_CONTROLLER_CHECK`):
+ * `git diff --exit-code HEAD`, `git status --porcelain` и подобные. Исполнитель
+ * не коммитит, поэтому его самопроверка их дословно не исполняет; controller
+ * исполняет их после своего коммита. Заметка, не проблема.
+ */
+export function controllerCheckNotes(policy: Pick<ExecutionPolicy, 'repositories'>): string[] {
+  return policy.repositories.flatMap((repo) => {
+    const found = controllerChecks(repo.gates);
+    return found.length
+      ? [
+          `GATE_CONTROLLER_CHECK ${repo.id} (${found.map((f) => `${f.gate.id}: ${f.check.command.slice(0, 200)}`).join('; ')}): сверяет дерево с последним коммитом или требует чистого дерева — в дереве исполнителя (без коммита) не проходит; самопроверка исполнителя его дословно не исполняет, controller исполняет после своего коммита (сдача, кандидат, выпуск)`,
+        ]
+      : [];
+  });
 }
 
 /**

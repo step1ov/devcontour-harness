@@ -32,15 +32,28 @@ export const CONTROLLER_TEMP_MARKER = '.hx-controller-temp.json';
 /** Метка процесса, выбравшего корень: `.hx-pid-<pid>`. */
 const PID_MARK = /^\.hx-pid-(\d{1,10})$/;
 
-/** Каталог, в котором лежат корни controller (`/tmp`; на Windows — системный временный). */
-export function controllerTempBase() {
-  return process.platform === 'win32' ? tmpdir() : '/tmp';
+/**
+ * Явный каталог корней controller (alpha.84): тестовый процесс задаёт свой
+ * временный каталог (`scripts/test-temp.mjs`), чтобы корни `hx-*` тестов и их
+ * дочерних процессов не копились в системном `/tmp`. Не TMPDIR: на macOS он
+ * открыт исполнителю на запись, а корень controller должен быть вне его.
+ */
+export const CONTROLLER_TEMP_BASE_ENV = 'HARNESS_CONTROLLER_TEMP_BASE';
+
+/**
+ * Каталог, в котором лежат корни controller: `/tmp`, на Windows — системный
+ * временный; абсолютный `HARNESS_CONTROLLER_TEMP_BASE` — он (тесты).
+ */
+export function controllerTempBase(env: NodeJS.ProcessEnv = process.env) {
+  if (process.platform === 'win32') return tmpdir();
+  const given = env[CONTROLLER_TEMP_BASE_ENV];
+  return given && isAbsolute(given) ? given : '/tmp';
 }
 
 /** Короткий корень controller для каталога состояния. */
-export function controllerTempRoot(stateDir: string) {
+export function controllerTempRoot(stateDir: string, env: NodeJS.ProcessEnv = process.env) {
   const hash = createHash('sha256').update(stateDir).digest('hex').slice(0, 12);
-  return join(controllerTempBase(), `hx-${hash}-${userInfo().uid}`);
+  return join(controllerTempBase(env), `hx-${hash}-${userInfo().uid}`);
 }
 
 /** Метки процесса, записанные этим процессом: убираются при выходе. */
