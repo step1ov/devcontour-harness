@@ -67,14 +67,22 @@ import {
   loopIdOf,
   parseQuestion,
   readLoop,
+  listLoops,
   restartPrompt,
-  teardownCompose,
   turnLogDir,
   within,
   writeLoop,
-  type DockerRun,
 } from './agent.ts';
-import { pairDoctor, type PairCheck } from './drive.ts';
+import { activeReleaseReview } from './detach.ts';
+import { pairDoctor, readState, type PairCheck } from './drive.ts';
+import {
+  stackTeardownDisabled,
+  stateStackScope,
+  teardownStateStacks,
+  type StackTeardownScope,
+} from './stack-teardown.ts';
+import { checkoutCacheBase, stateHash } from '../environment/checkout-root.ts';
+import type { DockerRun } from '../environment/compose-env.ts';
 import { briefSetupProblem, openBlocking, pairRole, roundBalance } from './pair.ts';
 import type { ReleaseInputs, ReleaseReviewInput } from './review-release.ts';
 import type { Engine } from '../engine/engine.ts';
@@ -136,6 +144,7 @@ export interface AgentDriveInput {
   review: AgentReviewPort;
   /** Doctor без problems; по умолчанию — `H doctor --policy`. */
   doctor?: () => Promise<PairCheck>;
+  /** Запуск docker для уборки стеков (тесты подменяют; тогда уборка идёт и при HARNESS_STACK_TEARDOWN=off). */
   docker?: DockerRun;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
@@ -394,21 +403,68 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
       ref,
     });
   } finally {
-    // Стеки compose дерева агента — при каждом выходе драйвера (R6, P19b-2).
+    // Стеки docker состояния (в нём и дерево агента) — при каждом выходе
+    // драйвера (R6): уборка stack-teardown.ts; сбой уборки выход не меняет.
     if (existsSync(current.worktree)) {
-      const t = teardownCompose({
-        stateDir: input.stateDir,
-        worktree: current.worktree,
-        ...(input.docker ? { docker: input.docker } : {}),
-      });
-      if (t.projects.length) log(`сняты стеки compose дерева агента: ${t.projects.join(', ')}`);
-      save({
-        ...current,
-        teardown: { at: iso(now()), projects: t.projects, ...(t.note ? { note: t.note } : {}) },
-      });
+      const teardown = await agentTeardown(input, id, log);
+      save({ ...current, teardown: { at: iso(now()), ...teardown } });
     }
     rmSync(driveLockFile(input.stateDir, id), { force: true });
   }
+}
+
+/**
+ * Область уборки стеков цикла: область состояния (`stateStackScope` — каталог
+ * состояния, кэш его деревьев, деревья и проекты попыток). Дерево агента
+ * лежит под каталогом состояния (`<state>/agent/<id>/worktree`) и входит в
+ * неё корнем каталога состояния; ничего вне этого состояния не трогается.
+ * Деревья циклов с идущим драйвером, кроме этого, — не трогаются.
+ */
+export function agentStackScope(stateDir: string, loopId: string): StackTeardownScope {
+  const dir = resolve(stateDir);
+  const scope: StackTeardownScope = readState(dir, (view) => stateStackScope(view, dir)) ?? {
+    roots: [dir, join(checkoutCacheBase(), stateHash(dir))],
+    projects: [],
+  };
+  const busy = listLoops(dir)
+    .filter((l) => l.id !== loopId && driveRunning(dir, l.id) && within(agentRoot(dir), l.worktree))
+    .map((l) => l.worktree);
+  return { ...scope, keepDirs: [...(scope.keepDirs ?? []), ...busy] };
+}
+
+/** Снять стеки docker состояния для цикла: что снято и заметка для записи цикла. */
+async function agentTeardown(
+  input: AgentDriveInput,
+  loopId: string,
+  log: (line: string) => void,
+): Promise<{ projects: string[]; note?: string }> {
+  const env = input.env ?? process.env;
+  if (!input.docker && stackTeardownDisabled(env))
+    return { projects: [], note: 'уборка стеков docker выключена (HARNESS_STACK_TEARDOWN=off)' };
+  const report = await teardownStateStacks(agentStackScope(input.stateDir, loopId), {
+    env,
+    ...(input.docker ? { docker: input.docker } : {}),
+    busy: !!activeReleaseReview(input.stateDir),
+    log,
+  }).catch((error: unknown) => ({
+    ok: false,
+    removed: [],
+    kept: [],
+    errors: [error instanceof Error ? error.message : String(error)],
+  }));
+  if (!report)
+    return {
+      projects: [],
+      note: 'уборка стеков docker отложена: идёт попытка или ревью выпуска этого состояния',
+    };
+  const note = [
+    ...report.errors,
+    ...(report.kept.length ? [`не тронуты (идёт попытка): ${report.kept.join(', ')}`] : []),
+  ].join('; ');
+  return {
+    projects: report.removed.map((p) => p.project.slice(0, 200)).slice(0, 100),
+    ...(note ? { note: note.slice(0, 500) } : {}),
+  };
 }
 
 /** Создать цикл: ветка от базы в отдельном дереве под каталогом состояния. */
@@ -986,19 +1042,15 @@ async function finishRelease(
       recordId: record.id,
     },
   });
-  // Стеки compose — до удаления дерева (их рабочий каталог в нём).
-  const t = teardownCompose({
-    stateDir: input.stateDir,
-    worktree: loop.worktree,
-    ...(input.docker ? { docker: input.docker } : {}),
-  });
+  // Стеки docker — до удаления дерева (их рабочий каталог в нём).
+  const t = await agentTeardown(input, loop.id, c.log);
   if (existsSync(loop.worktree) && within(agentRoot(input.stateDir), loop.worktree))
     await git(c.repoPath, 'worktree', 'remove', '--force', loop.worktree).catch((e: unknown) =>
       c.log(`дерево агента не убрано: ${(e as Error).message}`.slice(0, 500)),
     );
   c.save({
     ...c.get(),
-    teardown: { at, projects: t.projects, ...(t.note ? { note: t.note } : {}) },
+    teardown: { at, ...t },
   });
   return {
     kind: 'done',

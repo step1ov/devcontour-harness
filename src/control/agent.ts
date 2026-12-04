@@ -1,8 +1,8 @@
 // Поток agent (0.1.0-alpha.85): чистые части цикла `harness agent drive` —
 // запись цикла в каталоге состояния, запросы агенту, разбор вопроса
 // владельцу, решение после раунда ревью выпуска, вид для status и панели,
-// замеры и уборка стеков compose рабочего дерева агента. Запуск процессов —
-// в agent-drive.ts.
+// замеры. Запуск процессов и уборка стеков docker (stack-teardown.ts) — в
+// agent-drive.ts.
 //
 // Одна обычная сессия агента пишет весь выпуск по постановке в своей ветке
 // (`harness/agent-<id>`), а harness делает то, что раньше делал оператор
@@ -11,14 +11,12 @@
 // блокирующие находки той же сессии и повторяет до одобренного раунда или
 // предела раундов. Ни ведущего, ни работ, ни попыток, ни gates и ревью сдачи.
 
-import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -558,79 +556,14 @@ export function agentTurnArgv(
 }
 
 /* ------------------------------------------------------------------ */
-/* Уборка стеков compose                                               */
+/* Граница путей                                                       */
 /* ------------------------------------------------------------------ */
-
-/** Вызов CLI контейнеров: код выхода и stdout. */
-export type DockerRun = (args: string[]) => { code: number | null; stdout: string; missing?: true };
-
-export const defaultDocker: DockerRun = (args) => {
-  const r = spawnSync('docker', args, { encoding: 'utf8', timeout: 120_000 });
-  if (r.error && 'code' in r.error && r.error.code === 'ENOENT')
-    return { code: null, stdout: '', missing: true };
-  return { code: r.status, stdout: r.stdout ?? '' };
-};
-
-const real = (p: string) => {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
-  }
-};
 
 /** Путь `child` внутри `root` (или равен ему). */
 export const within = (root: string, child: string) => {
   const rel = relative(root, child);
   return rel === '' || (!!rel && !rel.startsWith('..') && !isAbsolute(rel));
 };
-
-/**
- * Снять проекты compose, начатые из рабочего дерева агента (Z2, R6): только
- * проекты, у чьих контейнеров метка рабочего каталога compose
- * (`com.docker.compose.project.working_dir`) лежит внутри этого дерева, а
- * само дерево — внутри каталога циклов agent состояния. Чужие проекты не
- * трогаются никогда. Нет docker или демон не ответил — заметка, не отказ.
- */
-export function teardownCompose(input: {
-  stateDir: string;
-  worktree: string;
-  docker?: DockerRun;
-}): { projects: string[]; note?: string } {
-  const docker = input.docker ?? defaultDocker;
-  const root = real(agentRoot(input.stateDir));
-  const tree = real(input.worktree);
-  // Граница: только дерево внутри каталога циклов этого состояния.
-  if (!within(root, tree) || tree === root)
-    return { projects: [], note: 'рабочее дерево вне каталога циклов agent: уборка пропущена' };
-  const listed = docker([
-    'ps',
-    '-a',
-    '--filter',
-    'label=com.docker.compose.project',
-    '--format',
-    '{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.project.working_dir"}}',
-  ]);
-  if (listed.missing) return { projects: [], note: 'docker нет в PATH' };
-  if (listed.code !== 0) return { projects: [], note: 'docker ps не ответил' };
-  const projects = new Set<string>();
-  for (const line of listed.stdout.split('\n')) {
-    const [project, dir] = line.split('\t').map((x) => x?.trim());
-    if (!project || !dir || !isAbsolute(dir)) continue;
-    // Рабочий каталог проекта — внутри дерева агента (после разрешения ссылок).
-    if (within(tree, real(dir)) && /^[a-z0-9][a-z0-9_-]*$/.test(project)) projects.add(project);
-  }
-  const done: string[] = [];
-  const failed: string[] = [];
-  for (const project of projects) {
-    const r = docker(['compose', '-p', project, 'down', '--remove-orphans', '--volumes']);
-    (r.code === 0 ? done : failed).push(project);
-  }
-  return {
-    projects: done,
-    ...(failed.length ? { note: `не сняты: ${failed.join(', ')}`.slice(0, 500) } : {}),
-  };
-}
 
 /** Каталог журналов хода. */
 export const turnLogDir = (stateDir: string, id: string, n: number) =>

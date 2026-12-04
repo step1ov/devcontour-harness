@@ -380,7 +380,7 @@ export function parseAgentTemplate(template: string): string[] {
 const shellWord = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
 
 /** Прочитать состояние на чтение; базы ещё нет или она не открылась — undefined. */
-function readState<T>(
+export function readState<T>(
   stateDir: string,
   fn: (
     view: ExecutionView,

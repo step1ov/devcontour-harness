@@ -13,7 +13,7 @@
  * раунд — выпуск готов сам (цель продвинута, дерево убрано); находки — та же
  * сессия продолжена; предел раундов и --continue-round; «новых больше, чем
  * закрытых»; вопрос владельцу и ответ; коммит остатка; отказы NOT_READY;
- * граница уборки compose; review-release по постановке без работ.
+ * уборка стеков docker состояния (stack-teardown); review-release по постановке без работ.
  */
 import './temp-scope.ts';
 import { test } from 'node:test';
@@ -46,6 +46,7 @@ import { reviewRelease } from '../src/control/review-release.ts';
 import {
   AGENT_DRIVE_EXIT_CODES,
   agentDrive,
+  agentStackScope,
   harnessReviewPort,
   readInputFile,
   type AgentDriveInput,
@@ -58,9 +59,9 @@ import {
   loopFile,
   parseQuestion,
   readLoop,
-  teardownCompose,
-  type DockerRun,
 } from '../src/control/agent.ts';
+import { teardownStacks } from '../src/control/stack-teardown.ts';
+import type { DockerRun } from '../src/environment/compose-env.ts';
 import { harnessView } from '../src/control/operator-view.ts';
 import { statusText } from '../src/control/status.ts';
 import { engineOf, policyOf } from './engine-fixture.ts';
@@ -163,7 +164,7 @@ function fixture(patch: (p: Record<string, any>) => void = () => {}) {
   const dockerCalls: string[][] = [];
   const docker: DockerRun = (args) => {
     dockerCalls.push(args);
-    return { code: 0, stdout: '' };
+    return Promise.resolve({ code: 0, stdout: '', stderr: '' });
   };
   const logs: string[] = [];
   /**
@@ -565,50 +566,75 @@ test('alpha.85 Z: NOT_READY — doctor, несколько репозитори�
   await notReady(g.drive({ continueRound: true }), /цикла этой постановки ещё нет/);
 });
 
-test('alpha.85 Z: уборка compose — только проекты, чей рабочий каталог внутри дерева агента; чужие и соседние не трогаются', async () => {
+test('alpha.85 Z: уборка стеков — модуль stack-teardown с областью состояния: дерево агента в ней, чужие и дерево идущего соседнего цикла не трогаются', async () => {
   const f = fixture();
   const tree = join(f.state, 'agent', 'abcdefabcdef', 'worktree');
   mkdirSync(join(tree, 'deploy'), { recursive: true });
-  mkdirSync(`${tree}-other`, { recursive: true });
+  // Соседний цикл с идущим драйвером (метка с живым pid): его дерево не трогается.
+  const busyTree = join(f.state, 'agent', '0123456789ab', 'worktree');
+  mkdirSync(busyTree, { recursive: true });
+  const at = new Date().toISOString();
+  writeFileSync(
+    join(f.state, 'agent', '0123456789ab', 'loop.json'),
+    JSON.stringify({
+      version: 1,
+      id: '0123456789ab',
+      repositoryId: 'app',
+      runtime: 'claude',
+      brief: { path: f.briefPath, sha256: sha256('x'), bytes: 1 },
+      base: f.base,
+      baseRef: 'main',
+      branch: 'harness/agent-0123456789ab',
+      worktree: busyTree,
+      phase: 'agent',
+      turns: [],
+      rounds: [],
+      questions: [],
+      continued: [],
+      waits: [],
+      createdAt: at,
+      updatedAt: at,
+    }),
+  );
+  writeFileSync(join(f.state, 'agent', '0123456789ab', 'drive.pid'), `${process.pid}\n`);
+  const outside = join(f.root, 'elsewhere');
+  mkdirSync(outside);
+  const containers = [
+    ['aaaaaa1', 'mine', tree],
+    ['aaaaaa2', 'mine-deploy', join(tree, 'deploy')],
+    ['aaaaaa3', 'busy', busyTree],
+    ['aaaaaa4', 'foreign', f.app],
+    ['aaaaaa5', 'elsewhere', outside],
+    ['aaaaaa6', 'relative', 'deploy'],
+  ];
   const calls: string[][] = [];
   const docker: DockerRun = (args) => {
     calls.push(args);
-    if (args[0] === 'ps')
-      return {
-        code: 0,
-        stdout: [
-          `mine\t${tree}`,
-          `mine-deploy\t${join(tree, 'deploy')}`,
-          `neighbour\t${tree}-other`,
-          `foreign\t${f.app}`,
-          `relative\tdeploy`,
-          '',
-        ].join('\n'),
-      };
-    return { code: 0, stdout: '' };
+    const stdout = args[0] === 'ps' ? containers.map((c) => c.join('\t')).join('\n') + '\n' : '';
+    return Promise.resolve({ code: 0, stdout, stderr: '' });
   };
-  const r = teardownCompose({ stateDir: f.state, worktree: tree, docker });
-  assert.deepEqual(r.projects.sort(), ['mine', 'mine-deploy']);
-  const downs = calls.filter((c) => c[0] === 'compose').map((c) => c[2]);
-  assert.deepEqual(downs.sort(), ['mine', 'mine-deploy'], 'down — только своих проектов');
-  // Дерево вне каталога циклов — ничего не снимается, docker не спрашивают.
-  const outside = teardownCompose({ stateDir: f.state, worktree: f.app, docker });
-  assert.deepEqual(outside.projects, []);
-  assert.match(outside.note ?? '', /вне каталога циклов/);
-  assert.equal(calls.filter((c) => c[0] === 'ps').length, 1);
-  // Нет docker — заметка, не отказ.
-  const missing = teardownCompose({
-    stateDir: f.state,
-    worktree: tree,
-    docker: () => ({ code: null, stdout: '', missing: true }),
-  });
-  assert.deepEqual(missing.projects, []);
-  // Драйвер снимает при выходе: ps вызван.
+  const scope = agentStackScope(f.state, 'abcdefabcdef');
+  assert.ok(
+    scope.roots.some((r) => tree.startsWith(r + '/')),
+    'дерево агента — внутри корня области (каталог состояния)',
+  );
+  assert.ok(scope.keepDirs?.includes(busyTree), 'дерево идущего соседнего цикла — в keep');
+  const report = await teardownStacks(scope, { docker });
+  assert.deepEqual(report.removed.map((p) => p.project).sort(), ['mine', 'mine-deploy']);
+  const removed = calls.filter((c) => c[0] === 'rm').flatMap((c) => c.slice(3));
+  assert.deepEqual(removed.sort(), ['aaaaaa1', 'aaaaaa2'], 'чужие контейнеры не тронуты');
+  // Драйвер снимает при выходе через тот же модуль: ps вызван, запись цикла — с итогом.
   await f.drive();
   assert.ok(
     f.dockerCalls.some((c) => c[0] === 'ps'),
     'уборка при выходе драйвера',
   );
+  assert.deepEqual(loopOf(f).teardown?.projects, []);
+  // Без явного docker и при HARNESS_STACK_TEARDOWN=off (тесты) — выключена и названа.
+  const g = fixture();
+  await g.drive({ docker: undefined });
+  assert.equal(g.dockerCalls.length, 0);
+  assert.match(loopOf(g).teardown?.note ?? '', /HARNESS_STACK_TEARDOWN=off/);
 });
 
 test('alpha.85 Z6: review-release по постановке и ответам без работ — договор из файлов, sha256 в записи; без --base — отказ', async () => {
