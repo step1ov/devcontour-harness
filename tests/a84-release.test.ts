@@ -597,3 +597,67 @@ test('alpha.85 R4: настройка нужна везде, только есл
     r.done();
   }
 });
+
+test('ревью R2-S4: без учёта регистра и без префикса — только варианты с `_`; имя из одного слова — точно; документация — docs?/, .txt, .adoc, .markdown', async () => {
+  const r = repo();
+  try {
+    const family = ['API_URL', 'MEDIA_URL', 'QUEUE_URL', 'CACHE_URL'];
+    const compose = (extra: string) =>
+      `services:\n  api:\n    environment:\n${family.map((k) => `      - ${k}=\${${k}}`).join('\n')}\n${extra}`;
+    const from = r.commit({
+      'compose.yml': compose(''),
+      '.env.example': env(family),
+      'scripts/env.mjs': family.join(' ') + '\n',
+      'src/log.js': 'logger.debug("x"); const port = 1; const mode = "a";\n',
+    });
+    // DEBUG и PORT как слова в коде (logger.debug, port) — не чтение настроек.
+    const words = r.commit({
+      'compose.yml': compose('      - DEBUG=${DEBUG}\n      - PORT=${PORT}\n'),
+    });
+    assert.deepEqual(await settingMisses(r.root, from, words), []);
+    assert.match(
+      JSON.stringify(await settingMissOpen(r.root, words, 'DEBUG', '.env.example', 'compose.yml')),
+      /not read by product code at head/,
+    );
+    // Точное имя в коде — чтение.
+    const exact = r.commit({ 'src/config.js': 'export const debug = process.env.DEBUG;\n' });
+    assert.deepEqual(
+      (await settingMisses(r.root, from, exact)).map((m) => m.key).sort(),
+      ['DEBUG', 'DEBUG'],
+      'PORT по-прежнему не читается',
+    );
+    assert.deepEqual(await settingMissOpen(r.root, exact, 'DEBUG', '.env.example', 'compose.yml'), {
+      open: true,
+    });
+    // Вариант с `_` без префикса и без учёта регистра — чтение: открытая
+    // находка не закрывается как «не читается», хотя точного имени в коде нет.
+    const mapped = r.commit({
+      'compose.yml': compose('      - APP_MEDIA_BUCKET=${APP_MEDIA_BUCKET}\n'),
+      'src/settings.py': 'media_bucket: str\n',
+    });
+    assert.deepEqual(
+      await settingMissOpen(r.root, mapped, 'APP_MEDIA_BUCKET', '.env.example', 'compose.yml'),
+      { open: true },
+    );
+    assert.deepEqual(settingKeyVariants('APP_MEDIA_BUCKET'), ['APP_MEDIA_BUCKET', 'MEDIA_BUCKET']);
+    assert.deepEqual(settingKeyVariants('DEBUG'), ['DEBUG']);
+    // Упоминание только в документации — не чтение.
+    const docs = r.commit({
+      'compose.yml': compose('      - SMTP_HOST=${SMTP_HOST}\n'),
+      'README.txt': 'Set SMTP_HOST.\n',
+      'doc/mail.sh': 'echo SMTP_HOST\n',
+      'guide.adoc': 'SMTP_HOST\n',
+      'notes/mail.markdown': 'SMTP_HOST\n',
+    });
+    assert.deepEqual(
+      (await settingMisses(r.root, mapped, docs)).filter((m) => m.key === 'SMTP_HOST'),
+      [],
+    );
+    for (const p of ['README.txt', 'doc/mail.sh', 'docs/x.ts', 'guide.adoc', 'a/b.markdown'])
+      assert.equal(productCodeFile(p), false, p);
+    for (const p of ['src/doc/handler.ts', 'src/features/docs/handler.ts'])
+      assert.equal(productCodeFile(p), true, p);
+  } finally {
+    r.done();
+  }
+});

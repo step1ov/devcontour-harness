@@ -94,10 +94,12 @@ const notPlace = (path: string) =>
 const isEnvFile = (path: string) =>
   /^(?:\.env(?:\..+)?|.+\.env)$/i.test(path.split('/').at(-1) ?? '');
 /**
- * Документация: не код продукта — каталог `docs/` корня и файлы
- * `*.md`/`*.mdx`/`*.rst` (каталог `docs` внутри кода — код: ревью B-S8).
+ * Документация: не код продукта — каталог `docs/` или `doc/` корня и файлы
+ * `*.md`/`*.mdx`/`*.rst`/`*.txt`/`*.adoc`/`*.markdown` (каталог `docs`
+ * внутри кода — код: ревью B-S8, R2-S4).
  */
-const isDoc = (path: string) => /\.(?:md|mdx|rst)$/i.test(path) || /^docs\//i.test(path);
+const isDoc = (path: string) =>
+  /\.(?:md|mdx|rst|txt|adoc|markdown)$/i.test(path) || /^docs?\//i.test(path);
 /** Dockerfile: настройка образа, не код продукта. */
 const isDockerfile = (path: string) =>
   /(?:^|\/)(?:[^/]*\.)?Dockerfile(?:\.[^/]*)?$|\.dockerfile$/i.test(path);
@@ -222,10 +224,12 @@ async function grepKeys(
 }
 
 /**
- * Варианты имени переменной в коде продукта (ревью B-S8): само имя (поиск —
- * без учёта регистра: поле `database_url` настроек читает `DATABASE_URL`) и
- * имя без одного первого сегмента (`APP_DATABASE_URL` → `database_url`:
- * префикс настроек).
+ * Варианты имени переменной в коде продукта (ревью B-S8): само имя и имя без
+ * одного первого сегмента (`APP_DATABASE_URL` → `DATABASE_URL`: префикс
+ * настроек). Без учёта регистра (поле `database_url` настроек читает
+ * `DATABASE_URL`) ищутся только варианты с `_` (ревью R2-S4): имя из одного
+ * слова (`DEBUG`, `PORT`, `TOKEN`) — только точно, иначе `logger.debug` или
+ * `port` в любом файле считались бы чтением.
  */
 export const settingKeyVariants = (key: string): string[] => {
   // Остаток — сам из двух сегментов и не короче 4: `RABBITMQ_USER` не
@@ -243,17 +247,28 @@ async function productReadKeys(
   rev: string,
   keys: readonly string[],
 ): Promise<Set<string>> {
-  const variants = new Map<string, string[]>();
+  // Вариант с `_` — без учёта регистра (ключ — нижний регистр), из одного
+  // слова — точно.
+  const mapped = new Map<string, string[]>();
+  const exact = new Map<string, string[]>();
   for (const k of keys)
     for (const v of settingKeyVariants(k)) {
-      const lower = v.toLowerCase();
-      variants.set(lower, [...(variants.get(lower) ?? []), k]);
+      const [map, key] = v.includes('_') ? [mapped, v.toLowerCase()] : [exact, v];
+      map.set(key, [...(map.get(key) ?? []), k]);
     }
-  const found = await grepKeys(repo, rev, [...variants.keys()], [], true);
   const read = new Set<string>();
-  for (const [path, set] of found)
-    if (productCodeFile(path))
-      for (const m of set) for (const k of variants.get(m.toLowerCase()) ?? []) read.add(k);
+  const collect = (
+    found: Map<string, Set<string>>,
+    lookup: (m: string) => string[] | undefined,
+  ) => {
+    for (const [path, set] of found)
+      if (productCodeFile(path)) for (const m of set) for (const k of lookup(m) ?? []) read.add(k);
+  };
+  if (mapped.size)
+    collect(await grepKeys(repo, rev, [...mapped.keys()], [], true), (m) =>
+      mapped.get(m.toLowerCase()),
+    );
+  if (exact.size) collect(await grepKeys(repo, rev, [...exact.keys()]), (m) => exact.get(m));
   return read;
 }
 
@@ -365,7 +380,9 @@ export async function settingMissOpen(
     if (!keys?.has(key)) return { open: false, basis: `${key} is no longer set in ${source}` };
   }
   // Код продукта её не читает (alpha.85) — закрыта: такая переменная не
-  // находка. Чтение без учёта регистра или без префикса — тоже чтение.
+  // находка. Закрывает только отсутствие и самого имени, и его вариантов
+  // (`settingKeyVariants`): совпал вариант с `_` без учёта регистра или без
+  // префикса — чтение, находка остаётся открытой (ревью B-S8, R2-S4).
   if (!(await productReadKeys(repo, head, [key])).has(key))
     return { open: false, basis: `${key} is not read by product code at head` };
   return { open: true };
