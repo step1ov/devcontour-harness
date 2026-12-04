@@ -50,6 +50,13 @@ import type { Engine } from '../engine/engine.ts';
 import { TaskFailure } from '../engine/failure.ts';
 import { measuredInvoke } from '../engine/measured.ts';
 import { GATES_RESULT_FILE } from './gates-check.ts';
+import {
+  SETTING_RULE_PREFIX,
+  settingMissMessage,
+  settingMissOpen,
+  settingMissSource,
+  settingMisses,
+} from './setting-check.ts';
 
 /** Git без обрезки вывода: stdout целиком (Buffer), предел — `maxBuffer`. */
 export const rawGit = (cwd: string, args: string[], options: { maxBuffer?: number } = {}) =>
@@ -162,10 +169,12 @@ export const GATE_RULE_PREFIX = 'controller-gate:';
 /** ID находок controller: по gate и по переменной с местом, не по тексту. */
 const gateFindingId = (subject: string, gate: string) =>
   digestOf({ subject, controller: 'gate', gate });
+const settingFindingId = (subject: string, key: string, path: string) =>
+  digestOf({ subject, controller: 'setting', key, path });
 
 /** Находка controller без вызова модели (провал gate, пропуск настройки). */
 export const controllerRule = (rule: string | null | undefined) =>
-  !!rule && rule.startsWith(GATE_RULE_PREFIX);
+  !!rule && (rule.startsWith(GATE_RULE_PREFIX) || rule.startsWith(SETTING_RULE_PREFIX));
 
 /** Итог полного прогона gates, исполненного параллельно с проходами ревью выпуска. */
 export interface ReleaseGatesOutcome {
@@ -392,6 +401,27 @@ export async function reviewBranch(
   // правка ввела новую настройку и не дописала её в пример окружения,
   // генератор и документ установки: три раунда ушли на её следы.
   const delta = release && last ? await releaseDelta(path, last.head, head) : undefined;
+  // Сверка настроек (alpha.84, B4): переменная, добавленная изменениями с
+  // прошлого раунда в пример окружения или compose, должна быть во всех местах
+  // своего семейства — находка без вызова модели. Прежние такие находки
+  // пересверяются на head: закрывает их controller.
+  const settings = new Map<string, { message: string; rule: string; path: string }>();
+  if (delta)
+    for (const m of await settingMisses(path, delta.from, head).catch(() => []))
+      settings.set(settingFindingId(subject, m.key, m.place), {
+        message: settingMissMessage(m),
+        rule: SETTING_RULE_PREFIX + m.key,
+        path: m.place,
+      });
+  const settingsClosed = new Map<string, string>();
+  if (release)
+    for (const f of lastFindings)
+      if (f.status === 'open' && f.rule?.startsWith(SETTING_RULE_PREFIX) && f.path) {
+        const key = f.rule.slice(SETTING_RULE_PREFIX.length);
+        if (settings.has(settingFindingId(subject, key, f.path))) continue;
+        const state = await settingMissOpen(path, head, key, f.path, settingMissSource(f.message));
+        if (!state.open) settingsClosed.set(f.id, 'controller: ' + state.basis);
+      }
 
   const tools = profile ? policy.toolProfiles[profile] : undefined;
   let execution: ReturnType<typeof executionEnvironment>;
@@ -453,6 +483,10 @@ export async function reviewBranch(
           JSON.stringify(open.map((f) => ({ id: f.id, severity: f.severity, message: f.message })))
         : '',
       delta ? releaseDeltaText(delta, last!.round) : '',
+      settings.size
+        ? 'Mechanical setting check by the controller (already recorded as blocking findings of this round; do not report them again): ' +
+          JSON.stringify([...settings.values()].map((x) => ({ path: x.path, message: x.message })))
+        : '',
       contract?.prompt ?? '',
       release ? FAILURE_PATHS_RELEASE_TEXT : '',
       release ? RELEASE_REVIEW_COMPLETENESS_TEXT : '',
@@ -804,6 +838,7 @@ export async function reviewBranch(
           { message: g.message, rule: GATE_RULE_PREFIX + g.gate, path: 'gate:' + g.gate },
         ] as const,
     ),
+    ...settings,
   ]);
   const parsed = reviewResultSchema.safeParse(response.output);
   const issue = parsed.error?.issues[0];
@@ -836,7 +871,9 @@ export async function reviewBranch(
         const now = controllerNow.get(f.id);
         if (now) return { ...f, ...clipped(now), status: 'open' as const, changedIn: round };
         if (f.status !== 'open') return f;
-        const basis = `controller: gate passed in the full gates run on ${head.slice(0, 12)}`;
+        const basis = f.rule!.startsWith(GATE_RULE_PREFIX)
+          ? `controller: gate passed in the full gates run on ${head.slice(0, 12)}`
+          : settingsClosed.get(f.id);
         return basis ? { ...f, status: 'closed' as const, changedIn: round, basis } : f;
       }
       const t = transitions.get(f.id);

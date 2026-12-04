@@ -1660,6 +1660,69 @@ test('alpha.84: прерванный прогон gates останавливае
   assert.equal(trees.length, 1, trees.join('\n'));
 });
 
+// alpha.84 (B4): переменная, добавленная изменениями раунда в пример
+// окружения, но не в генератор окружения (место того же семейства), —
+// блокирующая находка без вызова модели; добавили — controller закрывает.
+test('alpha.84: сверка настроек раунда 2+ — пропуск переменной в месте семейства — находка controller; исправление закрывает её', async () => {
+  const f = fixture((p) => (p.review.passes = { release: 'off' }));
+  const keys = 'API_URL=http://api\nMEDIA_URL=http://media\nSESSION_TTL=60\nUPLOAD_LIMIT=5\n';
+  const base2 = f.commit(
+    {
+      'apps/admin/.env.example': keys,
+      'scripts/worktrees/environment.mjs':
+        'export const admin = { API_URL: port(1), MEDIA_URL: port(2), SESSION_TTL: 60, UPLOAD_LIMIT: 5 };\n',
+      'README.md': 'Set API_URL.\n',
+    },
+    'settings',
+  );
+  f.git('update-ref', f.targetRef, base2);
+  ready(f.engine, graphOf({ a: [] }));
+  accept(f.engine, f.base, base2);
+  f.scenario({ reviewer: verdict(true) });
+  const r1 = await f.review();
+  assert.equal(r1.approved, true, r1.summary);
+
+  const added = f.commit(
+    { 'apps/admin/.env.example': keys + 'CLIENT_API_INTERNAL_URL=http://api:3000\n' },
+    'internal url',
+  );
+  f.git('update-ref', f.targetRef, added);
+  f.scenario({ reviewer: { ...verdict(true), recordPrompt: true } });
+  const r2 = await f.review();
+  assert.equal(r2.approved, false, 'пропуск держит раунд при одобрении reviewer');
+  const miss = r2.findings.filter((x) => x.rule?.startsWith('controller-setting:'));
+  assert.deepEqual(
+    miss.map((x) => [x.rule, x.path, x.severity]),
+    [
+      [
+        'controller-setting:CLIENT_API_INTERNAL_URL',
+        'scripts/worktrees/environment.mjs',
+        'blocking',
+      ],
+    ],
+    'README (1 из 4) — не место семейства',
+  );
+  assert.match(
+    recordedPrompt(f.scenarioPath, 'reviewer', 2),
+    /Mechanical setting check by the controller .*CLIENT_API_INTERNAL_URL/,
+  );
+
+  const fixed = f.commit(
+    {
+      'scripts/worktrees/environment.mjs':
+        'export const admin = { API_URL: port(1), MEDIA_URL: port(2), SESSION_TTL: 60, UPLOAD_LIMIT: 5, CLIENT_API_INTERNAL_URL: port(3) };\n',
+    },
+    'generator',
+  );
+  f.git('update-ref', f.targetRef, fixed);
+  f.scenario({ reviewer: verdict(true) });
+  const r3 = await f.review();
+  assert.equal(r3.approved, true, r3.summary);
+  const closed = r3.findings.find((x) => x.id === miss[0]!.id)!;
+  assert.equal(closed.status, 'closed');
+  assert.match(closed.basis ?? '', /^controller: CLIENT_API_INTERNAL_URL is present in/);
+});
+
 test('alpha.84: классы дефектов ревью сдачи — в запросе каждого прохода ревью выпуска', async () => {
   const f = fixture((p) => (p.review.passes = { release: 'off' }));
   ready(f.engine, graphOf({ a: [] }));
