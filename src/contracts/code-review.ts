@@ -102,6 +102,18 @@ export const codeReviewRecordSchema = z.strictObject({
       durationMs: z.number().int().nonnegative(),
       reviewMs: z.number().int().nonnegative(),
       wallMs: z.number().int().nonnegative(),
+      /**
+       * Проход в чистом окружении (alpha.85): gates, итог, время; `error` —
+       * отказ прохода (не провал gate).
+       */
+      cleanEnv: z
+        .strictObject({
+          gates: z.array(z.string().min(1).max(200)).max(50),
+          passed: z.boolean(),
+          durationMs: z.number().int().nonnegative(),
+          error: z.string().max(2000).optional(),
+        })
+        .optional(),
     })
     .optional(),
   /** Второй проход (0.1.0-alpha.70; приёмка выпуска — умолчание `always`). */

@@ -213,3 +213,25 @@ export function foldHeldBack(
         if (held.has(p) && !held.get(p)!.includes(g.gate)) held.get(p)!.push(g.gate);
   return { roots, held };
 }
+
+/** Команда gate — сценарий `check`/`test` менеджера пакетов (`pnpm test`, `npm run check`). */
+const packageCheckScript = (command: readonly string[]) => {
+  const [tool, ...rest] = command;
+  if (!tool || !/^(?:pnpm|npm|yarn|bun)$/.test(tool.split('/').at(-1) ?? '')) return false;
+  const args = rest[0] === 'run' ? rest.slice(1) : rest;
+  return args.length === 1 && (args[0] === 'check' || args[0] === 'test');
+};
+
+/**
+ * Gates прохода в чистом окружении ревью выпуска (alpha.85): явный
+ * `release.cleanEnvGates` (только объявленные gates репозитория) или по
+ * умолчанию — gates с ID `check`/`test` и gates, чья команда — сценарий
+ * `check`/`test` менеджера пакетов: собственные проверки проекта.
+ */
+export function cleanEnvGatesOf(policy: Pick<ExecutionPolicy, 'release'>, repo: Repo): string[] {
+  const explicit = policy.release?.cleanEnvGates;
+  if (explicit) return explicit.filter((id) => repo.gates.some((g) => g.id === id));
+  return repo.gates
+    .filter((g) => g.id === 'check' || g.id === 'test' || packageCheckScript(g.command))
+    .map((g) => g.id);
+}

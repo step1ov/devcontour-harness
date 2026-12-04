@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return --
+/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return, @typescript-eslint/no-unsafe-argument --
  * Тест правит JSON политики примера как есть; форму проверяет схема политики.
  */
 /**
@@ -19,7 +19,7 @@ import { digestOf, type CodeReviewRecord } from '../src/contracts/index.ts';
 import type { Engine } from '../src/engine/engine.ts';
 import { cliAdapter } from '../src/agents/cli-adapter.ts';
 import { reviewRelease, type ReleaseReviewInput } from '../src/control/review-release.ts';
-import { foldHeldBack } from '../src/control/release-gates.ts';
+import { cleanEnvGatesOf, foldHeldBack } from '../src/control/release-gates.ts';
 import { briefFrameConditions, pairFixGraph, roundBalance } from '../src/control/pair.ts';
 import {
   OUTSIDE_RELEASE_NOTE,
@@ -368,4 +368,75 @@ test('alpha.85 R5: заметка, выданная снова другими с
   const fresh = r2.findings.find((x) => x.path === 'src/photos.js')!;
   assert.equal(fresh.openedIn, 2);
   assert.equal(r2.findings.length, 2);
+});
+
+test('alpha.85 R3: gates прохода в чистом окружении — явный список или check/test и сценарии менеджера пакетов', () => {
+  const repo = {
+    gates: [
+      { id: 'unit', command: ['node', '--test'] },
+      { id: 'test', command: ['make', 't'] },
+      { id: 'root-check', command: ['pnpm', 'check'] },
+      { id: 'npm-test', command: ['/usr/local/bin/npm', 'run', 'test'] },
+      { id: 'web-build', command: ['pnpm', 'run', 'build'] },
+      { id: 'filtered', command: ['pnpm', '--filter', 'web', 'test'] },
+    ],
+  } as any;
+  assert.deepEqual(cleanEnvGatesOf({}, repo), ['test', 'root-check', 'npm-test']);
+  assert.deepEqual(cleanEnvGatesOf({ release: { cleanEnvGates: ['unit', 'nope'] } }, repo), [
+    'unit',
+  ]);
+  assert.deepEqual(cleanEnvGatesOf({ release: { cleanEnvGates: [] } }, repo), []);
+});
+
+test('alpha.85 R3: gate зелёный с переменными политики и красный в чистом окружении — блокирующая находка; .env дерева не помогает; исправление закрывает', async () => {
+  const check = `const fs = require('fs');
+const clean = !process.env.APP_MODE;
+if (clean && fs.existsSync('.env')) { console.error('.env present in a clean run'); process.exit(3); }
+const leaked = Object.keys(process.env).filter((k) => /^(HARNESS_|DEVCONTOUR_|FIXTURE_)/.test(k) && !/(REPORT_PATH|PROCESS_MARK|PROCESS_HOST)$/.test(k));
+if (clean && leaked.length) { console.error('leaked: ' + leaked.join(',')); process.exit(4); }
+if (clean && !fs.existsSync('DEFAULTS')) { console.error('APP_MODE is not set'); process.exit(1); }
+${junit('<testcase classname="app" name="ok"/>')}`;
+  const f = fixture((p) => {
+    p.repositories[0].environment = { values: { APP_MODE: 'dev' } };
+    p.repositories[0].gates[0].command = [process.execPath, '-e', check];
+    // Подготовка пишет .env (как генератор окружения): чистый проход его убирает.
+    p.repositories[0].prepare = [
+      {
+        id: 'dotenv',
+        command: [process.execPath, '-e', "require('fs').writeFileSync('.env','APP_MODE=dev\\n')"],
+      },
+    ];
+    p.release.cleanEnvGates = ['unit'];
+  });
+  ready(f.engine, graphOf({ a: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({ reviewer: verdict(true) });
+  const r1 = await f.review();
+  assert.equal(r1.approved, false, r1.summary);
+  const clean = r1.findings.find((x) => x.rule === 'controller-clean-env:unit')!;
+  assert.ok(clean, JSON.stringify(r1.findings));
+  assert.equal(clean.severity, 'blocking');
+  assert.equal(clean.path, 'clean-env:unit');
+  assert.match(clean.message, /passes in the full gates run but fails in a clean environment/);
+  assert.match(clean.message, /APP_MODE is not set/);
+  assert.equal(gateRules(r1).length, 0, 'полный прогон зелёный');
+  assert.equal(r1.gatesRun?.passed, true);
+  assert.deepEqual(
+    r1.gatesRun?.cleanEnv && {
+      gates: r1.gatesRun.cleanEnv.gates,
+      passed: r1.gatesRun.cleanEnv.passed,
+    },
+    {
+      gates: ['unit'],
+      passed: false,
+    },
+  );
+
+  f.move({ DEFAULTS: '1\n' }, 'defaults');
+  f.scenario({ reviewer: verdict(true) });
+  const r2 = await f.review();
+  assert.equal(r2.approved, true, r2.summary);
+  const closed = r2.findings.find((x) => x.id === clean.id)!;
+  assert.equal(closed.status, 'closed');
+  assert.match(closed.basis ?? '', /^controller: gate passed in a clean environment/);
 });

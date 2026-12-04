@@ -175,6 +175,8 @@ export interface ReleaseContract {
 
 /** Правило находки провалившегося gate раунда выпуска: `controller-gate:<id>`. */
 export const GATE_RULE_PREFIX = 'controller-gate:';
+/** Правило находки прохода в чистом окружении (alpha.85): `controller-clean-env:<id>`. */
+export const CLEAN_ENV_RULE_PREFIX = 'controller-clean-env:';
 
 /**
  * Начало текста находки gate, упавшего по окружению или инструменту, а не по
@@ -186,6 +188,8 @@ export const GATE_ENVIRONMENT_TEXT = 'This is an environment or tool failure';
 /** ID находок controller: по gate и по переменной с местом, не по тексту. */
 const gateFindingId = (subject: string, gate: string) =>
   digestOf({ subject, controller: 'gate', gate });
+const cleanFindingId = (subject: string, gate: string) =>
+  digestOf({ subject, controller: 'clean-env', gate });
 const settingFindingId = (subject: string, key: string, path: string) =>
   digestOf({ subject, controller: 'setting', key, path });
 
@@ -205,6 +209,10 @@ export function controllerFinding(
     const gate = rule.slice(GATE_RULE_PREFIX.length);
     return f.path === 'gate:' + gate && f.id === gateFindingId(subject, gate);
   }
+  if (rule.startsWith(CLEAN_ENV_RULE_PREFIX)) {
+    const gate = rule.slice(CLEAN_ENV_RULE_PREFIX.length);
+    return f.path === 'clean-env:' + gate && f.id === cleanFindingId(subject, gate);
+  }
   if (rule.startsWith(SETTING_RULE_PREFIX))
     return (
       !!f.path && f.id === settingFindingId(subject, rule.slice(SETTING_RULE_PREFIX.length), f.path)
@@ -217,7 +225,7 @@ export const environmentGateFinding = (
   subject: string,
   f: { id: string; rule?: string | null; path?: string | null; message: string },
 ) =>
-  !!f.rule?.startsWith(GATE_RULE_PREFIX) &&
+  (!!f.rule?.startsWith(GATE_RULE_PREFIX) || !!f.rule?.startsWith(CLEAN_ENV_RULE_PREFIX)) &&
   controllerFinding(subject, f) &&
   f.message.includes(GATE_ENVIRONMENT_TEXT);
 
@@ -232,6 +240,19 @@ export interface ReleaseGatesOutcome {
    * находки; их прежняя находка остаётся как была — прогон её не проверил.
    */
   heldBack?: string[];
+  /**
+   * Проход в чистом окружении (alpha.85, R3): находки gates, зелёных в полном
+   * прогоне и красных без переменных harness и `.env` (`CLEAN_ENV_RULE_PREFIX`).
+   */
+  cleanFindings?: { gate: string; message: string }[];
+  cleanEnv?: {
+    gates: string[];
+    passed: boolean;
+    durationMs: number;
+    error?: string;
+    /** Gates, прошедшие в чистом окружении: их прежние находки закрываются. */
+    passedGates: string[];
+  };
   run: { id: string; passed: boolean; durationMs: number };
   /** Начало прогона (мс эпохи): от него считается стена раунда. */
   startedAt: number;
@@ -541,7 +562,7 @@ export async function reviewBranch(
       `Role: ${role}. Repository: ${repo.id}. Author: ${author}. Review subject round ${round}.`,
       `Base ${input.base} (${base}); merge base ${mergeBase}; head ${input.head} (${head}); ${commits} commits, ${names.length} files. The working directory is a detached checkout of head.`,
       release?.gates
-        ? 'The controller runs the full gates of this repository on head in parallel with this review (harness gates); a failing gate is added to this round by the controller as a blocking finding. Do not report gate results yourself.'
+        ? "The controller runs the full gates of this repository on head in parallel with this review (harness gates), and the project's own checks once more in a clean environment (no harness variables, no .env files); a failing gate is added to this round by the controller as a blocking finding. Do not report gate results yourself."
         : gates
           ? `Gates run by the controller on head (harness gates ${gates.id}, ${gates.at}): ` +
             JSON.stringify({ passed: gates.passed, gates: gates.gates })
@@ -913,6 +934,17 @@ export async function reviewBranch(
           { message: g.message, rule: GATE_RULE_PREFIX + g.gate, path: 'gate:' + g.gate },
         ] as const,
     ),
+    ...(gatesRun?.cleanFindings ?? []).map(
+      (g) =>
+        [
+          cleanFindingId(subject, g.gate),
+          {
+            message: g.message,
+            rule: CLEAN_ENV_RULE_PREFIX + g.gate,
+            path: 'clean-env:' + g.gate,
+          },
+        ] as const,
+    ),
     ...settings,
   ]);
   const parsed = reviewResultSchema.safeParse(response.output);
@@ -1020,6 +1052,19 @@ export async function reviewBranch(
           gatesRun?.heldBack?.includes(f.rule!.slice(GATE_RULE_PREFIX.length))
         )
           return f;
+        // Проход в чистом окружении (alpha.85): закрыта, только если gate в
+        // нём прошёл; прохода не было или он отказал — держится как была.
+        if (f.rule!.startsWith(CLEAN_ENV_RULE_PREFIX))
+          return gatesRun?.cleanEnv?.passedGates.includes(
+            f.rule!.slice(CLEAN_ENV_RULE_PREFIX.length),
+          )
+            ? {
+                ...f,
+                status: 'closed' as const,
+                changedIn: round,
+                basis: `controller: gate passed in a clean environment on ${head.slice(0, 12)}`,
+              }
+            : f;
         const basis = f.rule!.startsWith(GATE_RULE_PREFIX)
           ? `controller: gate passed in the full gates run on ${head.slice(0, 12)}`
           : settingsClosed.get(f.id);
@@ -1129,6 +1174,18 @@ export async function reviewBranch(
             durationMs: gatesRun.run.durationMs,
             reviewMs,
             wallMs: Date.now() - Math.min(gatesRun.startedAt, reviewStarted),
+            ...(gatesRun.cleanEnv
+              ? {
+                  cleanEnv: {
+                    gates: gatesRun.cleanEnv.gates.slice(0, 50),
+                    passed: gatesRun.cleanEnv.passed,
+                    durationMs: gatesRun.cleanEnv.durationMs,
+                    ...(gatesRun.cleanEnv.error
+                      ? { error: execution.redact(gatesRun.cleanEnv.error).slice(0, 2000) }
+                      : {}),
+                  },
+                }
+              : {}),
           },
         }
       : {}),

@@ -275,6 +275,15 @@ export const releasePolicySchema = z.strictObject({
    * останавливается и спрашивает владельца. Вне pair поле не действует.
    */
   maxRounds: z.number().int().min(1).max(20).optional(),
+  /**
+   * Проход в чистом окружении (0.1.0-alpha.85): gates — собственные
+   * проверки проекта, которые раунд ревью выпуска исполняет ещё раз без
+   * переменных harness и без файлов `.env` (только PATH, HOME, локаль и
+   * toolchain). Нет поля — gates с ID `check` или `test` и gates, чья команда
+   * — сценарий `check`/`test` менеджера пакетов (`pnpm check`, `npm test`,
+   * `npm run check`…); пустой список — прохода нет.
+   */
+  cleanEnvGates: z.array(idSchema).max(50).optional(),
 });
 export type ReleasePolicy = z.infer<typeof releasePolicySchema>;
 
