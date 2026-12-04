@@ -38,8 +38,12 @@ import {
   type Usage,
 } from '../contracts/index.ts';
 import { processAlive } from '../environment/lifecycle.ts';
-import { PAIR_SAME_CLASS_TEXT, RELEASE_FIX_SETTING_TEXT } from '../thin/prompt.ts';
-import { openBlocking, roundBalance } from './pair.ts';
+import {
+  PAIR_SAME_CLASS_TEXT,
+  RELEASE_FIX_SETTING_TEXT,
+  RELEASE_FRAME_FIX_TEXT,
+} from '../thin/prompt.ts';
+import { briefFrameConditions, openBlocking, roundBalance } from './pair.ts';
 
 /** Каталог циклов agent в каталоге состояния. */
 export const AGENT_DIR = 'agent';
@@ -156,13 +160,59 @@ export const AGENT_FRAME_RULES = [
   "The brief's done-when checks (sections such as «Готово, когда», «Done when», «Acceptance») must pass in a clean checkout of your branch, without any HARNESS_* environment variables and without a local .env file; product code must not read HARNESS_* variables.",
 ];
 
-/** Раздел рамок для запроса: общие правила и выдержка из постановки. */
-export function frameText(brief: string): string {
-  const frame = briefFrame(brief);
+/** Пункт списка без маркера, пробелы схлопнуты (как у `briefFrameConditions`). */
+const itemText = (line: string) =>
+  line
+    .replace(/^\s{0,3}(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/**
+ * Выдержка разделов рамок постановки (`briefFrame`) без строк, которые уже
+ * названы рамками (`conditions`), и без заголовков, под которыми ничего не
+ * осталось: то, что выдержка добавляет к списку рамок, или пустая строка.
+ */
+export function frameExcerptBeyond(brief: string, conditions: readonly string[]): string {
+  const named = (line: string) => {
+    const t = itemText(line);
+    return conditions.some((c) => c === t || (c.endsWith('...') && t.startsWith(c.slice(0, -3))));
+  };
+  const lines = briefFrame(brief)
+    .split('\n')
+    .filter((l) => !(l.trim() && !/^#{1,6}\s/.test(l.trim()) && named(l)));
+  const kept = lines.filter((l, i) => {
+    if (!/^#{1,6}\s/.test(l.trim())) return true;
+    // Заголовок — только если под ним (до следующего заголовка) есть текст.
+    for (let j = i + 1; j < lines.length && !/^#{1,6}\s/.test(lines[j]!.trim()); j++)
+      if (lines[j]!.trim()) return true;
+    return false;
+  });
+  return kept.some((l) => l.trim() && !/^#{1,6}\s/.test(l.trim()))
+    ? kept
+        .join('\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim()
+    : '';
+}
+
+/**
+ * Раздел рамок для запроса (alpha.85): общие правила потока, правило
+ * исправлений ревью выпуска (`RELEASE_FRAME_FIX_TEXT`) и рамки, которые
+ * `briefFrameConditions` выписывает из постановки. `excerpt` — ещё то, что
+ * разделы рамок постановки добавляют к этому списку (в сообщениях, где
+ * постановки целиком нет; в первом запросе она есть целиком).
+ */
+export function frameText(brief: string, options: { excerpt?: boolean } = {}): string {
+  const conditions = briefFrameConditions(brief);
+  const more = options.excerpt ? frameExcerptBeyond(brief, conditions) : '';
   return [
     'Frame conditions (they hold for every change in this release):',
     ...AGENT_FRAME_RULES.map((r) => `- ${r}`),
-    frame ? 'From the brief:\n' + frame : '',
+    RELEASE_FRAME_FIX_TEXT,
+    conditions.length
+      ? 'Frame conditions found in the brief:\n' + conditions.map((x) => `- ${x}`).join('\n')
+      : '',
+    more ? 'More from the frame sections of the brief:\n' + more : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -243,7 +293,7 @@ export function fixMessage(
     `Release review round ${record.round} (on ${record.head.slice(0, 12)}) found ${findings.length || 1} blocking defect${(findings.length || 1) === 1 ? '' : 's'} in your branch. Fix each of them on this branch and commit; the next round checks every one of them again, with the full gates.`,
     RELEASE_FIX_SETTING_TEXT,
     PAIR_SAME_CLASS_TEXT,
-    frameText(brief),
+    frameText(brief, { excerpt: true }),
     'Findings:\n' + (list.length > FIX_LIMIT ? list.slice(0, FIX_LIMIT) + '\n[list cut]' : list),
     QUESTION_RULE,
   ]
@@ -256,7 +306,7 @@ export function answerMessage(question: string, answer: string, brief: string): 
   return [
     `The owner answered your question.\nQuestion: ${question.trim()}\nAnswer: ${answer.trim()}`,
     'Continue the brief with this answer and commit when you consider it done.',
-    frameText(brief),
+    frameText(brief, { excerpt: true }),
     QUESTION_RULE,
   ].join('\n\n');
 }

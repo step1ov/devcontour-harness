@@ -55,7 +55,11 @@ import {
   AGENT_FRAME_RULES,
   agentRoundDecision,
   agentTurnArgv,
+  answerMessage,
   briefFrame,
+  firstPrompt,
+  fixMessage,
+  frameText,
   loopFile,
   parseQuestion,
   readLoop,
@@ -63,6 +67,7 @@ import {
 import { teardownStacks } from '../src/control/stack-teardown.ts';
 import type { DockerRun } from '../src/environment/compose-env.ts';
 import { harnessView } from '../src/control/operator-view.ts';
+import { RELEASE_FRAME_FIX_TEXT } from '../src/thin/prompt.ts';
 import { statusText } from '../src/control/status.ts';
 import { engineOf, policyOf } from './engine-fixture.ts';
 import { bin } from './runner-fixture.ts';
@@ -275,7 +280,18 @@ test('alpha.85 Z: один одобренный раунд — выпуск го
   const c0 = f.call(0);
   assert.match(c0.prompt, /# Tea photos/);
   for (const rule of AGENT_FRAME_RULES) assert.ok(c0.prompt.includes(rule), rule);
-  assert.match(c0.prompt, /From the brief:\n## Ограничения\n- Do not change the billing section\./);
+  assert.ok(c0.prompt.includes(RELEASE_FRAME_FIX_TEXT), 'правило рамок ревью выпуска');
+  assert.ok(
+    c0.prompt.includes(
+      'Frame conditions found in the brief:\n- Do not change the billing section.\n- pnpm test passes.',
+    ),
+    'рамки из постановки (briefFrameConditions)',
+  );
+  assert.equal(
+    c0.prompt.split('Do not change the billing section.').length - 1,
+    2,
+    'рамка — в постановке и один раз в разделе рамок',
+  );
   assert.match(c0.prompt, /- unit \(test\): .*node/);
   assert.match(c0.prompt, /```harness-question/);
   assert.ok(c0.argv.includes('--session-id'), 'claude: новая сессия со своим ID');
@@ -332,6 +348,18 @@ test('alpha.85 Z: находки раунда уходят той же сесс�
   assert.match(second.prompt, /Release review round 1 .* found 1 blocking defect/);
   assert.match(second.prompt, /Фото без alt-текста/);
   assert.ok(second.prompt.includes(AGENT_FRAME_RULES[0]!), 'рамки повторены');
+  assert.ok(second.prompt.includes(RELEASE_FRAME_FIX_TEXT), 'правило рамок ревью выпуска');
+  assert.ok(
+    second.prompt.includes(
+      'Frame conditions found in the brief:\n- Do not change the billing section.\n- pnpm test passes.',
+    ),
+  );
+  assert.equal(
+    second.prompt.split('Do not change the billing section.').length - 1,
+    1,
+    'без повтора: выдержка разделов не дублирует названные рамки',
+  );
+  assert.ok(!second.prompt.includes('More from the frame sections'));
   assert.ok(
     !second.prompt.includes('# Tea photos\n\nAdd photos'),
     'постановка не повторяется целиком',
@@ -800,4 +828,73 @@ test('alpha.85 Z: дерево агента — под каталогом сос
   assert.ok(loop.worktree.startsWith(join(f.state, 'agent')));
   assert.ok(existsSync(join(loop.worktree, 'extra.txt')));
   assert.equal(dirname(loopFile(f.state, loop.id)), dirname(loop.worktree));
+});
+
+test('alpha.85 I2: рамки в первом запросе и каждом сообщении — RELEASE_FRAME_FIX_TEXT и строки briefFrameConditions; выдержка разделов — только то, чего в них нет', () => {
+  const brief = [
+    '# Tea photos',
+    '',
+    'Add photos. The tea list keeps working as before.',
+    '',
+    '## Не трогать',
+    '- billing/',
+    '',
+    '## Acceptance',
+    '- A photo shows on the tea page',
+    '',
+    '## Готово, когда',
+    '- pnpm test passes',
+  ].join('\n');
+  const repo = {
+    id: 'app',
+    gates: [{ id: 'unit', kind: 'test', command: ['pnpm', 'test'] }],
+  } as never;
+  const first = firstPrompt({
+    brief,
+    briefPath: '/b.md',
+    repo,
+    branch: 'harness/agent-x',
+    base: 'a'.repeat(40),
+    maxRounds: 3,
+  });
+  const record = {
+    round: 1,
+    approved: false,
+    head: 'b'.repeat(40),
+    summary: 's',
+    findings: [
+      { id: 'f'.repeat(64), severity: 'blocking', status: 'open', message: 'Broken upload' },
+    ],
+  } as never;
+  const fix = fixMessage(record, brief);
+  const answer = answerMessage('Grid?', 'Grid', brief);
+  const conditions =
+    'Frame conditions found in the brief:\n- Add photos. The tea list keeps working as before.\n- billing/\n- pnpm test passes';
+  for (const [name, text] of [
+    ['first', first],
+    ['fix', fix],
+    ['answer', answer],
+  ] as const) {
+    assert.ok(text.includes(RELEASE_FRAME_FIX_TEXT), name);
+    assert.ok(text.includes(conditions), `${name}: ${text}`);
+    for (const rule of AGENT_FRAME_RULES) assert.ok(text.includes(rule), name);
+  }
+  // Первый запрос несёт постановку целиком — выдержки разделов нет.
+  assert.ok(!first.includes('More from the frame sections'));
+  // В сообщениях — только раздел, которого нет среди рамок (Acceptance), без повторов.
+  for (const text of [fix, answer]) {
+    assert.ok(
+      text.includes(
+        'More from the frame sections of the brief:\n## Acceptance\n- A photo shows on the tea page',
+      ),
+      text,
+    );
+    assert.equal(text.split('- billing/').length - 1, 1);
+    assert.equal(text.split('pnpm test passes').length - 1, 1);
+  }
+  // Постановка без рамок — только общие правила.
+  const bare = frameText('# Title\n\nJust text.', { excerpt: true });
+  assert.ok(bare.includes(RELEASE_FRAME_FIX_TEXT));
+  assert.ok(!bare.includes('found in the brief'));
+  assert.ok(!bare.includes('More from'));
 });
