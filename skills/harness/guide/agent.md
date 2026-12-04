@@ -17,12 +17,20 @@ $H agent drive --brief brief.md [--owner-answers answers.md] [--base <ref>] \
 ```
 
 - **Workspace.** Branch `harness/agent-<id>` in a worktree under
-  `<state>/agent/<id>/worktree`, from `--base` (default: the repository's
-  target ref). The id comes from the repository and the brief text, so the
-  same brief continues the same loop; an edited brief starts a new one. The
-  agent commits itself; anything left uncommitted is committed by the
-  harness before the review («harness: commit the agent's uncommitted
-  changes»). Nothing is pushed.
+  `<state>/agent/<id>/hx-agent-<id>`, from `--base` (default: the
+  repository's target ref). The id comes from the repository and the brief
+  text, so the same brief continues the same loop; an edited brief starts a
+  new one. The agent's environment has no `HARNESS_*` variables and sets
+  `COMPOSE_PROJECT_NAME=hx-agent-<id>-<state hash>`, so a stack the agent
+  starts never shares a project name with another one. The agent commits
+  itself; anything left uncommitted is committed by the harness before the
+  review («harness: commit the agent's uncommitted changes»; no signing, no
+  hooks, gate outputs left out). The turn and the session are recorded
+  before these git steps; if they fail, or the worktree is no longer on the
+  loop branch, the exit is an agent error and a rerun resumes the same
+  session. Nothing is pushed. One driver per loop: the lock is created
+  atomically, a dead driver's lock is taken over, and a driver removes only
+  its own lock.
 - **First prompt:** the brief, the owner's answers, a frame section (the
   flow's rules, the release frame rule and the frame conditions extracted
   from the brief: its «не трогать», «Ограничения», «Готово, когда» items
@@ -36,22 +44,35 @@ $H agent drive --brief brief.md [--owner-answers answers.md] [--base <ref>] \
   back to **the same agent session** (resume) as one message with the same
   frame section (plus whatever the brief's frame sections add to the
   extracted conditions; the owner's answer message carries it too). Notes
-  stay in the round record only.
+  stay in the round record only. When the `--owner-answers` file changed,
+  its new text goes to the same session with the next message.
 - **Stops for the owner (exit 20):** the round cap (`release.maxRounds`,
-  default **3** in this flow) is reached with blocking findings; a round
-  brought more new blocking findings than it closed; the agent asked a
-  question; the target ref moved so the branch no longer fast-forwards.
-  `--continue-round` grants one more fix round; `--answer '<text>'` or an
-  edit of the `--owner-answers` file answers a question and resumes the same
-  session.
+  default **3** in this flow) is reached with blocking findings, or a new
+  review is needed after the rounds are used up; a round brought more new
+  blocking findings than it closed; the agent asked a question; the target
+  ref (`target-moved`) moved sideways so the branch no longer
+  fast-forwards, was moved during the finish (the compare-and-swap failed),
+  or is checked out in a worktree of the repository. `--continue-round`
+  grants one more fix round (one more review after an approved round);
+  `--answer '<text>'` or an edit of the `--owner-answers` file answers a
+  question and resumes the same session. A rerun after `target-moved` with
+  the same branch HEAD repeats only the finish, with no new round; a new
+  HEAD gets a new review.
 - **Release done is automatic:** when a round is approved the harness
-  fast-forwards the target ref to the branch HEAD (compare-and-swap), tears
-  down the docker stacks of this state directory (the same teardown as
-  `release done`; the agent's worktree lies under the state directory),
-  removes the worktree and keeps the branch. Exit 0. Every drive exit runs
-  the same teardown.
+  fast-forwards the target ref to the branch HEAD (compare-and-swap; a
+  missing target is only created if it is still missing), tears down the
+  docker stacks of this state directory (the same teardown as `release
+done`; the agent's worktree lies under the state directory), removes the
+  worktree and only then records the release as done; the branch stays.
+  Exit 0. Every drive exit runs the same teardown, and the command's data
+  names the teardown of that exit. The teardown leaves running attempts,
+  worktrees of loops whose driver runs and the policy's repository
+  directories alone; a project whose name is not unique to the harness
+  loses only its own containers.
 - **Other exits:** 21 no progress (a turn without commits, the same HEAD as
-  the previous round, or a refused review — rerun to retry), 23 agent error
+  the previous round, a refused review, or a `NOT_READY` round whose every
+  failed gate is an environment or tool failure the agent cannot fix —
+  rerun to retry), 23 agent error
   (the agent CLI failed; the turn log is under `<state>/agent/<id>/turns/N`;
   rerun repeats the turn), 16 aborted. A lost session is replaced once by a
   fresh one with a summary of the release so far.

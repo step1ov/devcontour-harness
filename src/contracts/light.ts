@@ -277,13 +277,14 @@ export const releasePolicySchema = z.strictObject({
   maxRounds: z.number().int().min(1).max(20).optional(),
   /**
    * Проход в чистом окружении (0.1.0-alpha.85): gates — собственные
-   * проверки проекта, которые раунд ревью выпуска исполняет ещё раз без
-   * переменных harness и без файлов `.env` (только PATH, HOME, локаль и
-   * toolchain). Нет поля — gates с ID `check` или `test` и gates, чья команда
-   * — сценарий `check`/`test` менеджера пакетов (`pnpm check`, `npm test`,
-   * `npm run check`…); ни один не подошёл — сценарии `check`/`test`
-   * корневого package.json (gates `clean-env:check`, `clean-env:test`);
-   * пустой список — прохода нет.
+   * проверки проекта, которые раунд ревью выпуска исполняет ещё раз с
+   * окружением, объявленным политикой, но без переменных harness,
+   * DevContour, попытки и портов и без файлов `.env`. Нет поля — gates с ID
+   * `check` или `test` и gates, чья команда — сценарий `check`/`test`
+   * менеджера пакетов (`pnpm check`, `npm test`, `npm run check`…); ни один
+   * не подошёл — сценарии `check`/`test` корневого package.json (gates
+   * `root-check`, `root-test`); пустой список — прохода нет. ID, которых
+   * нет в репозитории, не исполняются и названы в stderr и записи раунда.
    */
   cleanEnvGates: z.array(idSchema).max(50).optional(),
 });
