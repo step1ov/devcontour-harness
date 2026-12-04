@@ -531,7 +531,7 @@ test('alpha.85 R3 (ревью B-B1): gate зелёный в полном про�
   });
   assert.deepEqual(r1.cleanEnv?.unknown, ['nope'], 'неизвестный ID — в записи');
 
-  // Тот же head: полный прогон годен и не повторяется, проход — снова (B-S1).
+  // Тот же head: полный прогон годен и не повторяется, проход проверен снова — по кэшу итогов (B-S1, R2-S5).
   f.scenario({ reviewer: verdict(true) });
   const r2 = await f.review();
   assert.equal(r2.gatesRun, undefined, 'полный прогон взят прежний');
@@ -633,6 +633,55 @@ test('ревью R2-S3: на merge-base gate не исполнен (не про�
   );
   for (const status of ['not-run', 'cancelled', 'skipped', 'passed'])
     assert.equal(conclusiveFailure({ status }), false, status);
+});
+
+test('ревью R2-S5: итоги прохода в чистом окружении — в кэше по репозиторию, SHA и основанию gate: повтор на том же head и merge-base следующих раундов не исполняются снова; красный в полном прогоне gate в проходе не исполняется', async () => {
+  const f = cleanFixture(false);
+  const runs = () => readdirSync(join(f.dir, 'gates-at')).filter((n) => n.startsWith('GA-')).length;
+  f.scenario({ reviewer: verdict(true) });
+  const r1 = await f.review();
+  const clean = r1.findings.find((x) => x.rule === 'controller-clean-env:unit')!;
+  assert.equal(clean.severity, 'blocking');
+  assert.equal(runs(), 3, 'полный прогон, проход на head и на merge-base');
+  const cache = readdirSync(join(f.dir, 'gates-at', 'clean-env-cache')).sort();
+  assert.equal(cache.length, 2, cache.join(', '));
+
+  // Тот же head: полный прогон годен, оба чистых итога — из кэша.
+  f.scenario({ reviewer: verdict(true) });
+  const r2 = await f.review();
+  assert.equal(runs(), 3, 'ни одного нового прогона');
+  assert.equal(r2.findings.find((x) => x.id === clean.id)!.status, 'open');
+  assert.match(
+    r2.findings.find((x) => x.id === clean.id)!.message,
+    /passes in the same clean environment at the merge base/,
+  );
+
+  // Новый head с той же merge-base: полный прогон и проход на head, база — из кэша.
+  f.move({ 'src/other.js': 'exports.y = 2;\n' }, 'more');
+  f.scenario({ reviewer: verdict(true) });
+  const r3 = await f.review();
+  assert.equal(runs(), 5, 'merge-base не исполнена снова');
+  assert.equal(r3.findings.find((x) => x.id === clean.id)!.severity, 'blocking');
+
+  // Смена определения gate (основание) — кэш не годен.
+  f.policy.repositories[0]!.gates[0]!.timeoutMs += 1;
+  f.scenario({ reviewer: verdict(true) });
+  await f.review();
+  assert.equal(runs(), 8, 'полный прогон, head и merge-base под новым основанием');
+
+  // Красный в полном прогоне gate — находка полного прогона; в проходе не исполняется.
+  const g = fixture((p) => {
+    p.release.cleanEnvGates = ['unit'];
+    p.repositories[0].gates[0].command = [process.execPath, '-e', 'process.exit(3)'];
+  });
+  ready(g.engine, graphOf({ a: [] }));
+  accept(g.engine, g.base, g.head);
+  g.scenario({ reviewer: verdict(true) });
+  const red = await g.review();
+  assert.deepEqual(gateRules(red), ['controller-gate:unit']);
+  assert.ok(!red.findings.some((x) => x.rule === 'controller-clean-env:unit'));
+  assert.equal(red.cleanEnv, undefined, 'проход ничего не исполнил');
+  assert.equal(readdirSync(join(g.dir, 'gates-at')).filter((n) => n.startsWith('GA-')).length, 1);
 });
 
 test('ревью R2-S1: одобренный прежний раунд возвращается без прохода в чистом окружении — ни прогона в фоне, ни дерева', async () => {

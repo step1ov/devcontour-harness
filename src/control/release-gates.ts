@@ -10,7 +10,8 @@
 // без записи в состоянии не засчитывается; смена toolchain, окружения,
 // подготовки или версии harness делает прогон устаревшим.
 
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
   sha256,
@@ -343,3 +344,68 @@ export const conclusiveFailure = (g: {
   message?: string;
   summary?: string;
 }) => g.status === 'failed' && !g.environment && !gateTimedOut(g);
+/** Каталог кэша прохода в чистом окружении — рядом с прогонами (`gates-at/`). */
+export const CLEAN_ENV_CACHE_DIR = 'clean-env-cache';
+
+const cleanEnvCacheFile = (stateDir: string, repositoryId: string, sha: string) =>
+  join(stateDir, 'gates-at', CLEAN_ENV_CACHE_DIR, `${repositoryId}@${sha}.json`);
+
+/**
+ * Кэш итогов прохода в чистом окружении (ревью R2-S5): по репозиторию, SHA и
+ * основанию gate (`gateBasis`: определение, предпосылки, окружение политики,
+ * lifecycle, подготовка, toolchain, версия harness). Хранятся только
+ * определённые исходы — прошёл или настоящий провал (`conclusiveFailure`);
+ * окружение, предел времени, `not-run` и отмена исполняются снова. Файл не
+ * читается или вне формы — кэша нет.
+ */
+export function readCleanEnvCache(
+  stateDir: string,
+  repositoryId: string,
+  sha: string,
+): Map<string, { basis: string; result: CleanGateResult }> {
+  const out = new Map<string, { basis: string; result: CleanGateResult }>();
+  try {
+    const raw = JSON.parse(
+      readFileSync(cleanEnvCacheFile(stateDir, repositoryId, sha), 'utf8'),
+    ) as { gates?: Record<string, { basis?: unknown; result?: Partial<CleanGateResult> }> };
+    for (const [id, e] of Object.entries(raw.gates ?? {}))
+      if (
+        typeof e?.basis === 'string' &&
+        e.result?.gate === id &&
+        typeof e.result.run === 'string' &&
+        (e.result.status === 'passed' || e.result.status === 'failed')
+      )
+        out.set(id, { basis: e.basis, result: e.result as CleanGateResult });
+  } catch {
+    // Нет файла или он испорчен — кэша нет.
+  }
+  return out;
+}
+
+/** Дописать определённые исходы прогона в кэш (запись через временный файл). */
+export function writeCleanEnvCache(
+  stateDir: string,
+  repositoryId: string,
+  sha: string,
+  entries: readonly { basis: string; result: CleanGateResult }[],
+): void {
+  const keep = entries.filter((e) => e.result.status === 'passed' || conclusiveFailure(e.result));
+  if (!keep.length) return;
+  const file = cleanEnvCacheFile(stateDir, repositoryId, sha);
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    const cache = readCleanEnvCache(stateDir, repositoryId, sha);
+    for (const e of keep) cache.set(e.result.gate, e);
+    mkdirSync(join(stateDir, 'gates-at', CLEAN_ENV_CACHE_DIR), { recursive: true });
+    writeFileSync(tmp, JSON.stringify({ gates: Object.fromEntries(cache) }, null, 2) + '\n');
+    renameSync(tmp, file);
+  } catch {
+    // Кэш — ускорение: отказ записи прогон не отменяет; свой временный
+    // файл (имя с UUID этого вызова) убирается.
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // Не убрался — останется файлом .tmp в каталоге кэша.
+    }
+  }
+}

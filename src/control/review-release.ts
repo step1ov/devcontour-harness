@@ -36,11 +36,15 @@ import { pairReleaseReviewCap } from './pair.ts';
 import { failureSummaryLine } from '../verification/failure-summary.ts';
 import { git } from '../environment/process.ts';
 import { checkGates, commitOf } from './gates-check.ts';
+import { gateBasis } from '../verification/applicability.ts';
 import {
   cleanEnvFallbackGates,
   cleanEnvGatesOf,
   conclusiveFailure,
   gateTimedOut,
+  readCleanEnvCache,
+  writeCleanEnvCache,
+  type CleanGateResult,
   unknownCleanEnvGates,
   foldHeldBack,
   fullGatesProblem,
@@ -568,7 +572,8 @@ async function releaseGates(
 type GatesRun = Awaited<ReturnType<typeof checkGates>>;
 /** Исход gate на merge-base выпуска (ревью R2-S3): `inconclusive` — сравнения нет. */
 type BaseState = 'passes' | 'fails' | 'absent' | 'inconclusive';
-type CleanRun = { run: GatesRun; durationMs: number } | { error: string; durationMs: number };
+/** Итог чистого набора на одном SHA: исполненные сейчас и взятые из кэша gates. */
+type CleanRun = { sha: string; gates: CleanGateResult[] } | { error: string };
 
 /**
  * Проход в чистом окружении ревью выпуска (alpha.85, R3, ревью B): gates
@@ -606,30 +611,34 @@ async function cleanPass(
   const ids = fallback.length ? fallback.map((g) => g.id) : cleanEnvGatesOf(ctx.policy, repo);
   if (!ids.length) return { set: [], findings: [], unknown };
   const started = Date.now();
+  // Полный прогон этого раунда — его зелёные; годный прежний — все gates.
+  // Красный в полном прогоне gate — уже находка полного прогона: в чистом
+  // окружении он не исполняется (ревью R2-S5), его прежняя находка прохода
+  // остаётся как была.
+  const green = new Set(full ? full.green : repo.gates.map((g) => g.id));
+  const fallbackIds = new Set(fallback.map((g) => g.id));
+  const runIds = ids.filter((id) => green.has(id) || fallbackIds.has(id));
+  if (!runIds.length) return { set: ids, findings: [], unknown };
   // Предел прохода — от его начала (после полного прогона): голова и
   // merge-base, по пределу полного прогона на каждый.
   const signal = withTimeout(o.signal, fullGatesBudgetMs(ctx.policy, repo) * 2);
-  const head = await cleanRun(ctx, repo, fallback, o.sha, ids, signal);
-  if ('error' in head || head.run.interrupted)
+  const head = await cleanRun(ctx, repo, fallback, o.sha, runIds, signal);
+  if ('error' in head)
     return {
       set: ids,
       findings: [],
       unknown,
       cleanEnv: {
-        gates: ids,
+        gates: runIds,
         passed: false,
         durationMs: Date.now() - started,
-        error: ('error' in head ? head.error : `прерван: ${head.run.interrupted}`).slice(0, 2000),
+        error: head.error.slice(0, 2000),
         passedGates: [],
       },
     };
-  // Полный прогон этого раунда — его зелёные; годный прежний — все gates.
-  const green = new Set(full ? full.green : repo.gates.map((g) => g.id));
-  const fallbackIds = new Set(fallback.map((g) => g.id));
   const cleanRepo = { ...repo, gates: [...repo.gates, ...fallback] };
-  const failed = head.run.gates.filter((g) => g.status !== 'passed');
+  const failed = head.gates.filter((g) => g.status !== 'passed');
   const { roots, held } = foldHeldBack(cleanRepo, failed);
-  // Красный в полном прогоне gate — уже находка полного прогона.
   const candidates = failed.filter(
     (g) => roots.includes(g.gate) && (green.has(g.gate) || fallbackIds.has(g.gate)),
   );
@@ -649,7 +658,7 @@ async function cleanPass(
     const r = present.length
       ? await cleanRun(ctx, repo, baseFallback, o.mergeBase, present, signal)
       : undefined;
-    if (!r || (!('error' in r) && !r.run.interrupted)) {
+    if (!r || !('error' in r)) {
       const state = new Map<string, BaseState>();
       const reason = new Map<string, string>();
       for (const g of code) {
@@ -657,7 +666,7 @@ async function cleanPass(
           state.set(g.gate, 'absent');
           continue;
         }
-        const at = r && !('error' in r) ? r.run.gates.find((x) => x.gate === g.gate) : undefined;
+        const at = r && !('error' in r) ? r.gates.find((x) => x.gate === g.gate) : undefined;
         if (at?.status === 'passed') state.set(g.gate, 'passes');
         else if (at && conclusiveFailure(at)) state.set(g.gate, 'fails');
         else {
@@ -686,25 +695,39 @@ async function cleanPass(
       return {
         gate: g.gate,
         severity: blocking ? ('blocking' as const) : ('note' as const),
-        message: cleanEnvFindingText(cleanRepo, head.run, g, held.get(g.gate) ?? [], {
-          fallback: fallbackIds.has(g.gate),
-          ...(baseRun && baseState
-            ? {
-                base: baseRun.sha,
-                baseState,
-                ...(baseRun.reason.has(g.gate) ? { baseReason: baseRun.reason.get(g.gate)! } : {}),
-              }
-            : {}),
-        }),
+        message: cleanEnvFindingText(
+          cleanRepo,
+          { id: g.run, sha: head.sha },
+          g,
+          held.get(g.gate) ?? [],
+          {
+            fallback: fallbackIds.has(g.gate),
+            ...(baseRun && baseState
+              ? {
+                  base: baseRun.sha,
+                  baseState,
+                  ...(baseRun.reason.has(g.gate)
+                    ? { baseReason: baseRun.reason.get(g.gate)! }
+                    : {}),
+                }
+              : {}),
+          },
+        ),
         ...(held.get(g.gate)?.length ? { heldBack: held.get(g.gate)! } : {}),
       };
     }),
     ...environment.map((g) => ({
       gate: g.gate,
       severity: 'note' as const,
-      message: cleanEnvFindingText(cleanRepo, head.run, g, held.get(g.gate) ?? [], {
-        fallback: fallbackIds.has(g.gate),
-      }),
+      message: cleanEnvFindingText(
+        cleanRepo,
+        { id: g.run, sha: head.sha },
+        g,
+        held.get(g.gate) ?? [],
+        {
+          fallback: fallbackIds.has(g.gate),
+        },
+      ),
     })),
   ];
   return {
@@ -712,10 +735,10 @@ async function cleanPass(
     findings,
     unknown,
     cleanEnv: {
-      gates: ids,
-      passed: head.run.passed,
+      gates: runIds,
+      passed: head.gates.every((g) => g.status === 'passed'),
       durationMs: Date.now() - started,
-      passedGates: head.run.gates.filter((g) => g.status === 'passed').map((g) => g.gate),
+      passedGates: head.gates.filter((g) => g.status === 'passed').map((g) => g.gate),
       ...(code.some((g) => !releaseCaused(g.gate))
         ? { preexisting: code.filter((g) => !releaseCaused(g.gate)).map((g) => g.gate) }
         : {}),
@@ -724,7 +747,13 @@ async function cleanPass(
   };
 }
 
-/** Один прогон чистого набора на `rev` (`fallback` — запасные gates на этом `rev`). */
+/**
+ * Чистый набор на `rev` (`fallback` — запасные gates на этом `rev`): gates с
+ * определённым исходом в кэше (ревью R2-S5: тот же репозиторий, SHA и
+ * основание gate) не исполняются снова — в том числе на merge-base от
+ * раунда к раунду; остальные — один прогон, его определённые исходы
+ * дописываются в кэш. Прерванный или отказавший прогон — `error`.
+ */
 async function cleanRun(
   ctx: CodeReviewContext,
   repo: ExecutionPolicy['repositories'][number],
@@ -733,33 +762,61 @@ async function cleanRun(
   ids: readonly string[],
   signal: AbortSignal,
 ): Promise<CleanRun> {
-  const started = Date.now();
+  const cleanRepo = { ...repo, gates: [...repo.gates, ...fallback] };
+  const basisOf = (id: string) => {
+    const gate = cleanRepo.gates.find((g) => g.id === id);
+    try {
+      return gate && gateBasis(ctx.policy, cleanRepo, gate, ctx.engine.version);
+    } catch {
+      return undefined;
+    }
+  };
+  const cache = readCleanEnvCache(ctx.stateDir, repo.id, rev);
+  const reused = ids.flatMap((id) => {
+    const hit = cache.get(id);
+    const basis = basisOf(id);
+    return hit && basis && hit.basis === basis ? [hit.result] : [];
+  });
+  const missing = ids.filter((id) => !reused.some((r) => r.gate === id));
+  if (!missing.length) return { sha: rev, gates: reused };
   const policy = fallback.length
     ? {
         ...ctx.policy,
-        repositories: ctx.policy.repositories.map((r) =>
-          r.id === repo.id ? { ...repo, gates: [...repo.gates, ...fallback] } : r,
-        ),
+        repositories: ctx.policy.repositories.map((r) => (r.id === repo.id ? cleanRepo : r)),
       }
     : ctx.policy;
-  return checkGates({
-    policy,
-    baseDir: '',
-    repoPath: (r) => ctx.repoPath(r.path),
-    stateDir: ctx.stateDir,
-    repositoryId: repo.id,
-    rev,
-    gates: [...ids],
-    skipCovered: false,
-    cleanEnvironment: true,
-    signal,
-  }).then(
-    (run) => ({ run, durationMs: Date.now() - started }),
-    (e: unknown) => ({
-      error: e instanceof Error ? e.message : String(e),
-      durationMs: Date.now() - started,
+  let run: GatesRun;
+  try {
+    run = await checkGates({
+      policy,
+      baseDir: '',
+      repoPath: (r) => ctx.repoPath(r.path),
+      stateDir: ctx.stateDir,
+      repositoryId: repo.id,
+      rev,
+      gates: missing,
+      skipCovered: false,
+      cleanEnvironment: true,
+      signal,
+    });
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) };
+  }
+  if (run.interrupted) return { error: `прерван: ${run.interrupted}` };
+  const fresh: CleanGateResult[] = run.gates.map((g) => ({ ...g, run: run.id }));
+  writeCleanEnvCache(
+    ctx.stateDir,
+    repo.id,
+    run.sha,
+    fresh.flatMap((g) => {
+      const basis = basisOf(g.gate);
+      return basis ? [{ basis, result: g }] : [];
     }),
   );
+  return {
+    sha: run.sha,
+    gates: [...fresh, ...reused.filter((r) => !fresh.some((f) => f.gate === r.gate))],
+  };
 }
 
 /**
@@ -789,7 +846,7 @@ async function cleanEnvFallbackAt(
 /** Текст находки прохода в чистом окружении (alpha.85). */
 function cleanEnvFindingText(
   repo: ExecutionPolicy['repositories'][number],
-  run: GatesRun,
+  run: { id: string; sha: string },
   g: GatesRun['gates'][number],
   held: readonly string[],
   o: { fallback: boolean; base?: string; baseState?: BaseState; baseReason?: string },
