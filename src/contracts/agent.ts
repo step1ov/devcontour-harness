@@ -124,6 +124,8 @@ export const agentLoopSchema = z.strictObject({
   runtime: z.enum(['codex', 'claude']),
   brief: fileRefSchema,
   answers: fileRefSchema.optional(),
+  /** Digest файла ответов, который уже видела сессия агента: другой — новый текст уходит следующим сообщением. */
+  answersSent: digestSchema.optional(),
   /** База выпуска: SHA, от которого создана ветка, и как её назвали. */
   base: gitShaSchema,
   baseRef: z.string().min(1).max(500),

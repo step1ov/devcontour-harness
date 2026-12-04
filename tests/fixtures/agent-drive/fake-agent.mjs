@@ -54,6 +54,7 @@ writeFileSync(
     prompt,
     cwd: process.cwd(),
     harnessEnv: Object.keys(process.env).filter((k) => k.startsWith('HARNESS_')),
+    compose: process.env.COMPOSE_PROJECT_NAME ?? null,
   }),
 );
 if (step.exit) {
@@ -74,6 +75,13 @@ if (step.commit !== false && Object.keys(step.files ?? {}).length) {
   };
   execFileSync('git', ['add', '-A'], { env });
   execFileSync('git', ['commit', '-qm', `agent step ${n}`], { env });
+}
+// Сбой git после хода: метка индекса дерева (git add harness упадёт).
+if (step.lockIndex) {
+  const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], {
+    encoding: 'utf8',
+  }).trim();
+  writeFileSync(join(gitDir, 'index.lock'), '');
 }
 const text = step.message ?? 'Done: the brief is implemented and committed.';
 const out = (event) => process.stdout.write(JSON.stringify(event) + '\n');

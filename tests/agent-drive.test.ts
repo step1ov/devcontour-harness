@@ -53,6 +53,8 @@ import {
 } from '../src/control/agent-drive.ts';
 import {
   AGENT_FRAME_RULES,
+  acquireDriveLock,
+  releaseDriveLock,
   agentRoundDecision,
   agentTurnArgv,
   answerMessage,
@@ -93,6 +95,7 @@ interface Step {
   message?: string;
   exit?: number;
   stderr?: string;
+  lockIndex?: boolean;
 }
 
 function fixture(patch: (p: Record<string, any>) => void = () => {}) {
@@ -219,6 +222,7 @@ function fixture(patch: (p: Record<string, any>) => void = () => {}) {
       prompt: string;
       cwd: string;
       harnessEnv: string[];
+      compose: string | null;
     };
   const agentCalls = () =>
     existsSync(`${agentScenario}.count`)
@@ -1025,4 +1029,260 @@ test('alpha.85 I5: полный цикл с агентом по протокол
   assert.equal(data.timings.tokens.agent.outputTokens, 400);
   assert.equal(data.timings.tokens.agent.usd, null);
   assert.equal(f.git('rev-parse', f.targetRef), f.git('rev-parse', loop.branch));
+});
+
+/** Сдвинуть цель вбок (коммит от базы, не от ветки агента) при начале ревью раунда 1. */
+const sideways = (f: ReturnType<typeof fixture>) => (l: string) => {
+  f.onLog(l);
+  if (!/^ревью выпуска раунда 1 /.test(l)) return;
+  f.git('checkout', '-q', '-b', 'side');
+  writeFileSync(join(f.app, 'side.txt'), 'side\n');
+  f.git('add', '-A');
+  f.git('commit', '-qm', 'side');
+  f.git('update-ref', f.targetRef, f.git('rev-parse', 'HEAD'));
+  f.git('checkout', '-q', 'main');
+};
+
+test('alpha.85 review A-S1, S3, S4: цель ушла вбок — owner; повтор на том же HEAD повторяет только итог; цель открыта в дереве — owner; CAS цели сорван — owner', async () => {
+  const f = fixture();
+  const branch = f.targetRef.replace(/^refs\/heads\//, '');
+  // Цель сдвигается вбок во время ревью (коммит не от ветки агента).
+  const moved = await f.drive({ onLog: sideways(f) });
+  assert.equal(moved.outcome, 'owner', moved.message);
+  assert.match(moved.message, /ушла вбок/);
+  assert.equal(loopOf(f).stop?.kind, 'target-moved');
+  assert.equal(loopOf(f).rounds.length, 1);
+  // Владелец вернул цель на базу: повтор — только итог, без нового раунда и записи раунда.
+  f.git('update-ref', f.targetRef, f.base);
+  const reviewCalls = fixtureCalls(f.scenarioPath, 'codex', 'reviewer');
+  const done = await f.drive();
+  assert.equal(done.outcome, 'release-done', done.message);
+  const loop = loopOf(f);
+  assert.equal(loop.rounds.length, 1, 'одобренный раунд не записан дважды');
+  assert.equal(
+    fixtureCalls(f.scenarioPath, 'codex', 'reviewer'),
+    reviewCalls,
+    'reviewer не вызывался',
+  );
+  assert.equal(f.git('rev-parse', f.targetRef), f.git('rev-parse', loop.branch));
+  assert.equal(f.agentCalls(), 1);
+
+  // Цель открыта в рабочем дереве владельца: fast-forward не делается.
+  const g = fixture();
+  const co = join(g.root, 'checkout');
+  g.git('worktree', 'add', '-q', co, branch);
+  const open = await g.drive();
+  assert.equal(open.outcome, 'owner', open.message);
+  assert.match(open.message, /открыта в рабочем дереве/);
+  assert.equal(g.git('rev-parse', g.targetRef), g.base, 'цель не тронута');
+  g.git('worktree', 'remove', '--force', co);
+  const after = await g.drive();
+  assert.equal(after.outcome, 'release-done', after.message);
+  assert.equal(loopOf(g).rounds.length, 1);
+
+  // Цель сдвинули между чтением и записью: CAS сорван — owner, цель не перезаписана.
+  const h = fixture();
+  let other = '';
+  const cas = await h.drive({
+    onLog: (l) => {
+      h.onLog(l);
+      if (/^продвигаю /.test(l)) {
+        h.git('checkout', '-q', '-b', 'race');
+        writeFileSync(join(h.app, 'race.txt'), 'race\n');
+        h.git('add', '-A');
+        h.git('commit', '-qm', 'race');
+        other = h.git('rev-parse', 'HEAD');
+        h.git('checkout', '-q', 'main');
+        h.git('update-ref', h.targetRef, other);
+      }
+    },
+  });
+  assert.equal(cas.outcome, 'owner', cas.message);
+  assert.match(cas.message, /сдвинули во время итога/);
+  assert.equal(h.git('rev-parse', h.targetRef), other, 'чужое значение цели не перезаписано');
+  assert.equal(loopOf(h).phase, 'owner');
+  assert.ok(existsSync(loopOf(h).worktree), 'дерево агента не убрано до итога');
+});
+
+test('alpha.85 review A-S1: на пределе раундов новое ревью — owner round-cap (20), --continue-round даёт ещё один раунд ревью без хода агента', async () => {
+  const f = fixture((p) => {
+    p.release.maxRounds = 1;
+  });
+  const moved = await f.drive({ onLog: sideways(f) });
+  assert.equal(moved.outcome, 'owner', moved.message);
+  const side = f.git('rev-parse', f.targetRef);
+  // Владелец свёл ветку с целью: новый HEAD, а раунд 1 из 1 уже был.
+  const loop = loopOf(f);
+  execFileSync('git', ['merge', '-q', '--no-edit', side], {
+    cwd: loop.worktree,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 't',
+      GIT_AUTHOR_EMAIL: 't@t',
+      GIT_COMMITTER_NAME: 't',
+      GIT_COMMITTER_EMAIL: 't@t',
+    },
+  });
+  const capped = await f.drive();
+  assert.equal(capped.outcome, 'owner', capped.message);
+  assert.equal(AGENT_DRIVE_EXIT_CODES[capped.outcome], 20);
+  assert.match(capped.message, /предел раундов ревью выпуска исчерпан/);
+  assert.equal(loopOf(f).stop?.kind, 'round-cap');
+  const again = await f.drive();
+  assert.equal(again.outcome, 'owner', 'повтор без решения — снова владельцу');
+  const cont = await f.drive({ continueRound: true });
+  assert.equal(cont.outcome, 'release-done', cont.message);
+  assert.equal(f.agentCalls(), 1, 'ход агента не понадобился');
+  assert.deepEqual(
+    loopOf(f).rounds.map((r) => r.round),
+    [1, 2],
+  );
+  assert.equal(f.git('rev-parse', f.targetRef), f.git('rev-parse', loopOf(f).branch));
+});
+
+test('alpha.85 review A-S7: метка драйвера — живой держатель отказывает, метку мёртвого процесса драйвер забирает, чужую метку не снимает', async () => {
+  const f = fixture();
+  const id = sha256(f.policy.repositories[0]!.id + '\0' + BRIEF).slice(0, 12);
+  const lock = join(f.state, 'agent', id, 'drive.pid');
+  mkdirSync(dirname(lock), { recursive: true });
+  // Живой держатель (родитель процесса тестов).
+  writeFileSync(lock, `${process.ppid}\n`);
+  await assert.rejects(f.drive(), /уже идёт/);
+  assert.equal(f.agentCalls(), 0);
+  assert.equal(readFileSync(lock, 'utf8').trim(), String(process.ppid), 'чужая метка цела');
+  // Мёртвый держатель: метка забрана, после выхода — снята.
+  const dead = execFileSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], {
+    encoding: 'utf8',
+  });
+  writeFileSync(lock, `${dead}\n`);
+  const done = await f.drive();
+  assert.equal(done.outcome, 'release-done', done.message);
+  assert.equal(existsSync(lock), false);
+  // Снятие — только своей метки.
+  writeFileSync(lock, `${process.ppid}\n`);
+  releaseDriveLock(f.state, id);
+  assert.equal(readFileSync(lock, 'utf8').trim(), String(process.ppid));
+  assert.equal(acquireDriveLock(f.state, id), false);
+  rmSync(lock);
+  assert.equal(acquireDriveLock(f.state, id), true);
+  assert.equal(acquireDriveLock(f.state, id, process.pid), false, 'вторая попытка — отказ (wx)');
+  releaseDriveLock(f.state, id);
+  assert.equal(existsSync(lock), false);
+});
+
+test('alpha.85 review A-S2: коммит остатка без подписи (commit.gpgsign); сбой git после хода — agent-error, ход и сессия записаны, повтор продолжает сессию', async () => {
+  const f = fixture();
+  f.git('config', 'commit.gpgsign', 'true');
+  f.git('config', 'gpg.program', 'false');
+  f.steps([{ files: { 'src/photos.js': 'dirty\n' }, commit: false }]);
+  const done = await f.drive();
+  assert.equal(done.outcome, 'release-done', done.message);
+  assert.ok(loopOf(f).turns[0]!.autoCommit, 'коммит harness без подписи прошёл');
+
+  const g = fixture();
+  g.steps([
+    { files: { 'src/photos.js': 'dirty\n' }, commit: false, lockIndex: true },
+    { files: { 'src/photos.js': 'fixed\n' } },
+  ]);
+  const failed = await g.drive();
+  assert.equal(failed.outcome, 'agent-error', failed.message);
+  assert.equal(AGENT_DRIVE_EXIT_CODES[failed.outcome], 23);
+  assert.match(failed.message, /шаг git после него не удался/);
+  const loop = loopOf(g);
+  assert.ok(loop.session, 'сессия записана');
+  assert.ok(loop.turns[0]!.endedAt, 'ход закончен в записи');
+  assert.equal(loop.turns[0]!.usage?.inputTokens, 1400, 'расход хода записан');
+  const lockFile = join(g.app, '.git', 'worktrees', `hx-agent-${loop.id}`, 'index.lock');
+  assert.ok(existsSync(lockFile), lockFile);
+  rmSync(lockFile);
+  const ok = await g.drive();
+  assert.equal(ok.outcome, 'release-done', ok.message);
+  assert.equal(g.call(1).resumed, loop.session, 'повтор продолжает ту же сессию');
+});
+
+test('alpha.85 review A-B1, S5, N1: дерево агента hx-agent-<id>, COMPOSE_PROJECT_NAME цикла; уборка при выходе драйвера — область с деревом цикла, соседний идущий цикл и репозиторий не тронуты; итог называет уборку этого выхода', async () => {
+  const f = fixture();
+  const id = sha256(f.policy.repositories[0]!.id + '\0' + BRIEF).slice(0, 12);
+  const tree = join(f.state, 'agent', id, `hx-agent-${id}`);
+  const busyTree = join(f.state, 'agent', '0123456789ab', 'hx-agent-0123456789ab');
+  mkdirSync(busyTree, { recursive: true });
+  const at = new Date().toISOString();
+  writeFileSync(
+    join(f.state, 'agent', '0123456789ab', 'loop.json'),
+    JSON.stringify({
+      version: 1,
+      id: '0123456789ab',
+      repositoryId: 'app',
+      runtime: 'claude',
+      brief: { path: f.briefPath, sha256: sha256('x'), bytes: 1 },
+      base: f.base,
+      baseRef: 'main',
+      branch: 'harness/agent-0123456789ab',
+      worktree: busyTree,
+      phase: 'agent',
+      turns: [],
+      rounds: [],
+      questions: [],
+      continued: [],
+      waits: [],
+      createdAt: at,
+      updatedAt: at,
+    }),
+  );
+  writeFileSync(join(f.state, 'agent', '0123456789ab', 'drive.pid'), `${process.pid}\n`);
+  const calls: string[][] = [];
+  const containers = [
+    ['aaaaaa1', 'agent-project', tree],
+    ['aaaaaa3', 'busy', busyTree],
+    ['aaaaaa4', 'foreign', f.app],
+  ];
+  const docker: DockerRun = (args) => {
+    calls.push(args);
+    const stdout = args[0] === 'ps' ? containers.map((c) => c.join('\t')).join('\n') + '\n' : '';
+    return Promise.resolve({ code: 0, stdout, stderr: '' });
+  };
+  const data = await f.drive({ docker });
+  assert.equal(data.outcome, 'release-done', data.message);
+  const loop = loopOf(f);
+  assert.equal(loop.worktree, tree, 'каталог дерева агента — hx-agent-<id>');
+  assert.match(f.call(0).compose ?? '', new RegExp(`^hx-agent-${id}-[0-9a-f]{8}$`));
+  const removed = calls.filter((c) => c[0] === 'rm').flatMap((c) => c.slice(3));
+  assert.deepEqual(removed, ['aaaaaa1'], 'только контейнер дерева цикла');
+  assert.deepEqual(data.teardown?.projects, ['agent-project']);
+  assert.deepEqual(loop.teardown?.projects, ['agent-project']);
+
+  // Выход не release-done: итог называет уборку этого выхода, а не прошлого.
+  const g = fixture();
+  g.steps([{ message: 'nothing to do' }]);
+  const gid = sha256(g.policy.repositories[0]!.id + '\0' + BRIEF).slice(0, 12);
+  const gtree = join(g.state, 'agent', gid, `hx-agent-${gid}`);
+  const gdocker: DockerRun = (args) =>
+    Promise.resolve({
+      code: 0,
+      stdout: args[0] === 'ps' ? `bbbbbb1\tidle\t${gtree}\n` : '',
+      stderr: '',
+    });
+  const idle = await g.drive({ docker: gdocker });
+  assert.equal(idle.outcome, 'no-progress', idle.message);
+  assert.deepEqual(idle.teardown?.projects, ['idle']);
+});
+
+test('alpha.85 review A-N3, N5: новые ответы владельца уходят следующим сообщением той же сессии; продолжение без сообщения — ход continue', async () => {
+  const f = fixture();
+  f.steps([{ exit: 3 }, { files: { 'src/photos.js': 'ok\n' } }]);
+  const failed = await f.drive();
+  assert.equal(failed.outcome, 'agent-error', failed.message);
+  const answersPath = join(f.root, 'answers.md');
+  writeFileSync(answersPath, 'Q1: use WebP thumbnails.\n');
+  const done = await f.drive({ answers: readInputFile(answersPath, '--owner-answers') });
+  assert.equal(done.outcome, 'release-done', done.message);
+  const loop = loopOf(f);
+  assert.deepEqual(
+    loop.turns.map((t) => t.kind),
+    ['start', 'continue'],
+  );
+  assert.equal(f.call(1).resumed, loop.session);
+  assert.match(f.call(1).prompt, /answers to questions about the brief changed/);
+  assert.match(f.call(1).prompt, /use WebP thumbnails/);
+  assert.equal(loop.answersSent, sha256('Q1: use WebP thumbnails.\n'));
 });

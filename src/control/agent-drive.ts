@@ -23,7 +23,6 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  rmSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -48,8 +47,13 @@ import { SESSION_NOT_FOUND } from '../agents/cli-adapter.ts';
 import { usageStream } from '../agents/usage.ts';
 import { git } from '../environment/process.ts';
 import {
+  acquireDriveLock,
   agentBranch,
   agentLoopView,
+  agentProjectName,
+  agentWorktreeName,
+  answersUpdateText,
+  releaseDriveLock,
   agentRoot,
   agentRoundDecision,
   agentTimings,
@@ -59,7 +63,6 @@ import {
   defaultAgentArgv,
   emptyTokens,
   driveLockFile,
-  driveRunning,
   firstPrompt,
   fixMessage,
   loopDir,
@@ -67,7 +70,6 @@ import {
   loopIdOf,
   parseQuestion,
   readLoop,
-  listLoops,
   restartPrompt,
   turnLogDir,
   within,
@@ -75,13 +77,15 @@ import {
 } from './agent.ts';
 import { activeReleaseReview } from './detach.ts';
 import { pairDoctor, readState, type PairCheck } from './drive.ts';
+import { commitWork } from '../thin/tree.ts';
+import { gateOutputPaths } from '../verification/gate-outputs.ts';
 import {
+  policyRepositoryPaths,
   stackTeardownDisabled,
   stateStackScope,
   teardownStateStacks,
   type StackTeardownScope,
 } from './stack-teardown.ts';
-import { checkoutCacheBase, stateHash } from '../environment/checkout-root.ts';
 import type { DockerRun } from '../environment/compose-env.ts';
 import { briefSetupProblem, openBlocking, pairRole, roundBalance } from './pair.ts';
 import type { ReleaseInputs, ReleaseReviewInput } from './review-release.ts';
@@ -154,9 +158,16 @@ export interface AgentDriveInput {
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/** Окружение агента: без переменных harness (проверки «Готово, когда» — без них). */
-export function agentEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith('HARNESS_')));
+/**
+ * Окружение агента: без переменных harness (проверки «Готово, когда» — без
+ * них); `project` — имя проекта compose цикла (`COMPOSE_PROJECT_NAME`,
+ * `agentProjectName`): стек, поднятый агентом, не делит имя с чужим.
+ */
+export function agentEnv(env: NodeJS.ProcessEnv, project?: string): NodeJS.ProcessEnv {
+  return {
+    ...Object.fromEntries(Object.entries(env).filter(([k]) => !k.startsWith('HARNESS_'))),
+    ...(project ? { COMPOSE_PROJECT_NAME: project } : {}),
+  };
 }
 
 /** Итог процесса хода. */
@@ -378,20 +389,20 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
     );
   } else if (input.base && input.base !== loop.baseRef)
     log(`--base ${input.base} не применён: цикл ${id} уже идёт от ${loop.baseRef}`);
-  if (driveRunning(input.stateDir, id))
+  if (!acquireDriveLock(input.stateDir, id))
     throw new HarnessError(
       'NOT_READY',
       `agent drive: драйвер цикла ${id} уже идёт (${driveLockFile(input.stateDir, id)})`,
     );
-  writeFileSync(driveLockFile(input.stateDir, id), String(process.pid) + '\n', { mode: 0o600 });
   let current: AgentLoop = loop;
   const save = (next: AgentLoop) => {
     current = { ...next, updatedAt: iso(now()) };
     writeLoop(input.stateDir, current);
     return current;
   };
+  let data: AgentDriveData | undefined;
   try {
-    return await driveLoop(input, {
+    data = await driveLoop(input, {
       get: () => current,
       save,
       repoPath,
@@ -403,33 +414,40 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
       ref,
     });
   } finally {
-    // Стеки docker состояния (в нём и дерево агента) — при каждом выходе
-    // драйвера (R6): уборка stack-teardown.ts; сбой уборки выход не меняет.
-    if (existsSync(current.worktree)) {
-      const teardown = await agentTeardown(input, id, log);
-      save({ ...current, teardown: { at: iso(now()), ...teardown } });
+    try {
+      // Стеки docker состояния (в нём и дерево агента) — при каждом выходе
+      // драйвера (R6): уборка stack-teardown.ts; сбой уборки выход не меняет.
+      if (existsSync(current.worktree)) {
+        const teardown = await agentTeardown(input, id, log);
+        save({ ...current, teardown: { at: iso(now()), ...teardown } });
+      }
+    } finally {
+      releaseDriveLock(input.stateDir, id);
     }
-    rmSync(driveLockFile(input.stateDir, id), { force: true });
   }
+  // Итог называет уборку этого выхода, а не прошлого.
+  return current.teardown ? { ...data, teardown: current.teardown } : data;
 }
 
 /**
- * Область уборки стеков цикла: область состояния (`stateStackScope` — каталог
- * состояния, кэш его деревьев, деревья и проекты попыток). Дерево агента
- * лежит под каталогом состояния (`<state>/agent/<id>/worktree`) и входит в
- * неё корнем каталога состояния; ничего вне этого состояния не трогается.
- * Деревья циклов с идущим драйвером, кроме этого, — не трогаются.
+ * Область уборки стеков цикла — область всего состояния (`stateStackScope`:
+ * каталог состояния, кэш его деревьев, деревья и проекты попыток, проекты
+ * циклов agent). Дерево агента лежит под каталогом состояния
+ * (`<state>/agent/<id>/hx-agent-<id>`) и входит в неё корнем каталога
+ * состояния; ничего вне этого состояния не трогается. Деревья циклов с
+ * идущим драйвером (кроме этого) и каталоги репозиториев — не трогаются.
  */
-export function agentStackScope(stateDir: string, loopId: string): StackTeardownScope {
+export function agentStackScope(
+  stateDir: string,
+  loopId: string,
+  repositories: readonly string[] = [],
+): StackTeardownScope {
   const dir = resolve(stateDir);
-  const scope: StackTeardownScope = readState(dir, (view) => stateStackScope(view, dir)) ?? {
-    roots: [dir, join(checkoutCacheBase(), stateHash(dir))],
-    projects: [],
-  };
-  const busy = listLoops(dir)
-    .filter((l) => l.id !== loopId && driveRunning(dir, l.id) && within(agentRoot(dir), l.worktree))
-    .map((l) => l.worktree);
-  return { ...scope, keepDirs: [...(scope.keepDirs ?? []), ...busy] };
+  const options = { loop: loopId, repositories };
+  return (
+    readState(dir, (view) => stateStackScope(view, dir, options)) ??
+    stateStackScope({ attempts: () => [] }, dir, options)
+  );
 }
 
 /** Снять стеки docker состояния для цикла: что снято и заметка для записи цикла. */
@@ -444,12 +462,15 @@ async function agentTeardown(
   // Сбой уборки (и разбора области) выход драйвера не меняет: заметка в записи цикла.
   const report = await Promise.resolve()
     .then(() =>
-      teardownStateStacks(agentStackScope(input.stateDir, loopId), {
-        env,
-        ...(input.docker ? { docker: input.docker } : {}),
-        busy: !!activeReleaseReview(input.stateDir),
-        log,
-      }),
+      teardownStateStacks(
+        agentStackScope(input.stateDir, loopId, policyRepositoryPaths(input.policy, input.baseDir)),
+        {
+          env,
+          ...(input.docker ? { docker: input.docker } : {}),
+          busy: !!activeReleaseReview(input.stateDir),
+          log,
+        },
+      ),
     )
     .catch((error: unknown) => ({
       ok: false,
@@ -464,7 +485,9 @@ async function agentTeardown(
     };
   const note = [
     ...report.errors,
-    ...(report.kept.length ? [`не тронуты (идёт попытка): ${report.kept.join(', ')}`] : []),
+    ...(report.kept.length
+      ? [`не тронуты (идёт попытка или цикл, каталог репозитория): ${report.kept.join(', ')}`]
+      : []),
   ].join('; ');
   return {
     projects: report.removed.map((p) => p.project.slice(0, 200)).slice(0, 100),
@@ -508,7 +531,7 @@ async function createLoop(
       `agent drive: ветка ${branch} уже есть, а записи цикла нет (${loopFile(input.stateDir, c.id)}) — уберите ветку (git branch -D ${branch}) или восстановите запись`,
     );
   const dir = loopDir(input.stateDir, c.id);
-  const worktree = join(dir, 'worktree');
+  const worktree = join(dir, agentWorktreeName(c.id));
   if (existsSync(worktree))
     throw new HarnessError(
       'NOT_READY',
@@ -584,9 +607,11 @@ async function driveLoop(input: AgentDriveInput, c: LoopCtx): Promise<AgentDrive
       ...(loop.teardown ? { teardown: loop.teardown } : {}),
     };
   };
-  const lastRecord = () => {
+  const lastRecord = (id?: string) => {
     const last = c.get().rounds.at(-1);
-    return last ? input.review.rounds(last.subject).find((r) => r.id === last.recordId) : undefined;
+    return last
+      ? input.review.rounds(last.subject).find((r) => r.id === (id ?? last.recordId))
+      : undefined;
   };
   // Файл ответов владельца изменился с прошлого запуска: запомнить (для
   // ответа на вопрос — сравнение с digest в момент вопроса).
@@ -627,6 +652,10 @@ async function driveLoop(input: AgentDriveInput, c: LoopCtx): Promise<AgentDrive
         ...loop,
         phase: 'agent',
         stop: undefined,
+        // Ответ из файла несёт его текст целиком: сессия его увидит.
+        ...(!input.answer?.trim() && input.answers
+          ? { answersSent: c.ref(input.answers).sha256 }
+          : {}),
         questions: loop.questions.map((x) => (x.id === q.id ? answered : x)),
         waits: closeWait(loop.waits, c.now()),
         pending: {
@@ -636,13 +665,30 @@ async function driveLoop(input: AgentDriveInput, c: LoopCtx): Promise<AgentDrive
       });
       c.log(`ответ владельца на вопрос ${q.id} записан — продолжаю ту же сессию агента`);
     } else if (stop?.kind === 'target-moved') {
-      // Повтор: владелец мог свести цель с веткой — снова попробовать итог.
+      // Повтор: владелец мог свести цель с веткой (или освободить её). HEAD
+      // ветки — тот же, что одобрен: повторяется только итог (одобренный
+      // раунд уже есть, новое ревью не нужно и упёрлось бы в предел раундов);
+      // HEAD новый — ревью нового HEAD.
+      const record = stop.recordId ? lastRecord(stop.recordId) : undefined;
+      const head = await git(
+        c.repoPath,
+        'rev-parse',
+        '--verify',
+        `refs/heads/${loop.branch}^{commit}`,
+      ).catch(() => undefined);
       loop = c.save({
         ...loop,
         phase: 'review',
         stop: undefined,
         waits: closeWait(loop.waits, c.now()),
       });
+      if (record?.approved && !openBlocking(record).length && head === record.head) {
+        c.log(
+          `повтор итога выпуска: HEAD ${head.slice(0, 12)} уже одобрен в раунде ${record.round}`,
+        );
+        const done = await finishRelease(input, c, record);
+        return result(done.kind === 'owner' ? 'owner' : 'release-done', done.message);
+      }
     } else if (input.continueRound && stop?.recordId) {
       const record = input.review
         .rounds(loop.rounds.at(-1)!.subject)
@@ -652,18 +698,29 @@ async function driveLoop(input: AgentDriveInput, c: LoopCtx): Promise<AgentDrive
           'NOT_FOUND',
           `agent drive --continue-round: запись раунда ${stop.recordId} не найдена`,
         );
+      // Предел упёрся в ревью нового HEAD после одобренного раунда (цель
+      // ушла вбок, владелец свёл ветку): исправлять нечего — ещё одно ревью.
+      const approved = record.approved && !openBlocking(record).length;
       loop = c.save({
         ...loop,
-        phase: 'agent',
+        phase: approved ? 'review' : 'agent',
         stop: undefined,
         continued: [...new Set([...loop.continued, record.id])],
         waits: closeWait(loop.waits, c.now()),
-        pending: {
-          kind: 'continue',
-          message: fixMessage(record, input.brief.text, { continued: true }),
-        },
+        ...(approved
+          ? {}
+          : {
+              pending: {
+                kind: 'continue' as const,
+                message: fixMessage(record, input.brief.text, { continued: true }),
+              },
+            }),
       });
-      c.log(`записано решение владельца: ещё один раунд исправлений после раунда ${record.round}`);
+      c.log(
+        approved
+          ? `записано решение владельца: ещё один раунд ревью после раунда ${record.round}`
+          : `записано решение владельца: ещё один раунд исправлений после раунда ${record.round}`,
+      );
     } else {
       return result('owner', `ждёт решения владельца: ${stop?.reason ?? 'остановка'}`, {
         ...((r) => (r ? { record: r } : {}))(lastRecord()),
@@ -704,6 +761,7 @@ async function driveLoop(input: AgentDriveInput, c: LoopCtx): Promise<AgentDrive
       if (round.kind === 'aborted')
         return result('aborted', 'драйвер прерван сигналом во время ревью выпуска');
       if (round.kind === 'refused') return result('no-progress', round.message);
+      if (round.kind === 'owner') return result('owner', round.message);
       const { record, decision } = round;
       if (decision.kind === 'done') {
         const done = await finishRelease(input, c, record);
@@ -751,13 +809,23 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
     const n = loop.turns.length + 1;
     const resume = !fresh && loop.session ? loop.session : undefined;
     const kind: AgentTurn['kind'] = resume
-      ? (loop.pending?.kind ?? 'fix')
+      ? (loop.pending?.kind ?? 'continue')
       : loop.turns.length
         ? 'restart'
         : 'start';
+    // Новые ответы владельца — сессии, которая их ещё не видела (первый и
+    // новый запрос несут их целиком).
+    const answersSha = input.answers ? c.ref(input.answers).sha256 : undefined;
+    const answersUpdate =
+      resume && input.answers && answersSha !== loop.answersSent
+        ? answersUpdateText(input.answers.text)
+        : undefined;
     const prompt = resume
-      ? (loop.pending?.message ??
-        'Continue the release brief where you stopped; commit your work when you consider it done.')
+      ? [
+          loop.pending?.message ??
+            'Continue the release brief where you stopped; commit your work when you consider it done.',
+          ...(answersUpdate ? [answersUpdate] : []),
+        ].join('\n\n')
       : loop.turns.length
         ? restartPrompt(first(), loop.pending?.message)
         : first();
@@ -770,13 +838,17 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
     const logDir = turnLogDir(input.stateDir, loop.id, n);
     const startedAt = c.now();
     const turn: AgentTurn = { n, kind, startedAt: iso(startedAt), resumed: !!resume, log: logDir };
-    c.save({ ...loop, turns: [...loop.turns, turn] });
+    c.save({
+      ...loop,
+      turns: [...loop.turns, turn],
+      ...(answersSha ? { answersSent: answersSha } : {}),
+    });
     c.log(
       `ход ${n} агента (${kind}${resume ? `, продолжение сессии ${resume}` : ', новая сессия'}): ${argv[0]}`,
     );
     const run = await runTurn(c.runtime, argv, prompt, {
       cwd: loop.worktree,
-      env: agentEnv(input.env ?? process.env),
+      env: agentEnv(input.env ?? process.env, agentProjectName(input.stateDir, loop.id)),
       log: logDir,
       timeoutMs: input.sessionTimeoutMs ?? AGENT_TURN_TIMEOUT_MS,
       killGraceMs: input.killGraceMs ?? 10_000,
@@ -834,27 +906,55 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
         ),
     };
   }
-  // Незакоммиченное агентом — коммит harness до ревью (Z2).
+  // Ход закончен: итог хода и сессия записаны до шагов git (сбой коммита не
+  // теряет сессию и расход хода; повтор продолжает ту же сессию).
+  if (turn.sessionId) c.save({ ...c.get(), session: turn.sessionId });
+  put(turn);
   const tree = c.get().worktree;
-  const dirty = (await git(tree, 'status', '--porcelain', '--untracked-files=all')).trim();
-  if (dirty) {
-    await git(tree, 'add', '-A');
-    await git(
-      tree,
-      '-c',
-      'core.hooksPath=/dev/null',
-      'commit',
-      '--no-verify',
-      '-q',
-      '-m',
-      `harness: commit the agent's uncommitted changes (turn ${turn.n})`,
-    );
-    turn = { ...turn, autoCommit: await git(tree, 'rev-parse', 'HEAD') };
-    c.log(
-      `агент оставил незакоммиченные изменения — harness закоммитил их (${turn.autoCommit!.slice(0, 12)})`,
-    );
+  const branchRef = `refs/heads/${c.get().branch}`;
+  try {
+    // Агент ушёл с ветки цикла (checkout другой ветки): ревью видит только ветку цикла.
+    const on = await git(tree, 'symbolic-ref', '-q', 'HEAD').catch(() => '');
+    if (on !== branchRef)
+      return {
+        kind: 'error',
+        message:
+          `после хода ${turn.n} дерево агента не на ветке ${c.get().branch} (HEAD: ${on || 'отсоединён'}) — коммиты вне ветки цикла ревью не увидит; верните дерево на ветку (git -C ${tree} checkout ${c.get().branch}) и повторите harness agent drive`.slice(
+            0,
+            4000,
+          ),
+      };
+    // Незакоммиченное агентом — коммит harness до ревью (Z2), без подписи и
+    // хуков; новые файлы под выходами gates в коммит не идут.
+    const before = await git(tree, 'rev-parse', 'HEAD');
+    const dirty = (await git(tree, 'status', '--porcelain', '--untracked-files=all')).trim();
+    if (dirty) {
+      const after = await commitWork(
+        tree,
+        `harness: commit the agent's uncommitted changes (turn ${turn.n})`,
+        gateOutputPaths(input.policy.repositories[0]!.gates),
+        (paths) => c.log(`выходы gates не закоммичены: ${paths.slice(0, 10).join(', ')}`),
+      );
+      if (after !== before) {
+        turn = { ...turn, autoCommit: after };
+        c.log(
+          `агент оставил незакоммиченные изменения — harness закоммитил их (${after.slice(0, 12)})`,
+        );
+      }
+    }
+    turn = { ...turn, head: await git(tree, 'rev-parse', 'HEAD') };
+  } catch (error) {
+    const why = error instanceof Error ? error.message : String(error);
+    put({ ...turn, error: `после хода: ${why}`.slice(0, 2000) });
+    return {
+      kind: 'error',
+      message:
+        `ход ${turn.n} агента закончен, но шаг git после него не удался: ${why} — сессия записана; повтор драйвера продолжит её`.slice(
+          0,
+          4000,
+        ),
+    };
   }
-  turn = { ...turn, head: await git(tree, 'rev-parse', 'HEAD') };
   const parsed = parseQuestion(run.final);
   if (parsed) {
     const loop = c.get();
@@ -871,7 +971,6 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
     put(
       { ...turn, question: q.id },
       {
-        ...(turn.sessionId ? { session: turn.sessionId } : {}),
         phase: 'owner',
         pending: undefined,
         stop: { kind: 'question', reason, at: q.at },
@@ -888,7 +987,7 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
         ),
     };
   }
-  put(turn, turn.sessionId ? { session: turn.sessionId } : {});
+  put(turn);
   return { kind: 'ok' };
 }
 
@@ -897,14 +996,16 @@ async function restoreWorktree(input: AgentDriveInput, c: LoopCtx) {
   const loop = c.get();
   if (!within(agentRoot(input.stateDir), loop.worktree))
     throw new HarnessError('NOT_READY', `agent drive: дерево ${loop.worktree} вне каталога циклов`);
-  await git(c.repoPath, 'worktree', 'prune');
-  await git(c.repoPath, 'worktree', 'add', loop.worktree, loop.branch);
+  // `--force`: запись пропавшего дерева этого цикла ещё зарегистрирована —
+  // без prune всего репозитория (чужие записи остаются как есть).
+  await git(c.repoPath, 'worktree', 'add', '--force', loop.worktree, loop.branch);
   c.log(`дерево агента восстановлено на ветке ${loop.branch}`);
 }
 
 type RoundOutcome =
   | { kind: 'aborted' }
   | { kind: 'refused'; message: string }
+  | { kind: 'owner'; message: string }
   | {
       kind: 'ok';
       record: CodeReviewRecord;
@@ -919,6 +1020,7 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
   c.log(
     `ревью выпуска раунда ${loop.rounds.length + 1} на ${head.slice(0, 12)} (полный прогон gates параллельно)`,
   );
+  const maxRounds = c.cap + loop.continued.length;
   let record: CodeReviewRecord;
   try {
     record = await input.review.review({
@@ -931,12 +1033,31 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
           : {}),
       },
       subject: loop.id,
-      maxRounds: c.cap + loop.continued.length,
+      maxRounds,
       ...(input.signal ? { signal: input.signal } : {}),
     });
   } catch (error) {
     if (input.signal?.aborted) return { kind: 'aborted' };
     const message = error instanceof Error ? error.message : String(error);
+    // Предел раундов исчерпан (ревью нового HEAD после последнего раунда):
+    // повтор не поможет — решение владельца (`--continue-round` по последнему раунду).
+    if (error instanceof HarnessError && error.code === 'ATTEMPTS_EXHAUSTED') {
+      loop = c.get();
+      const at = iso(c.now());
+      const last = loop.rounds.at(-1);
+      const reason =
+        `предел раундов ревью выпуска исчерпан (${maxRounds}, release.maxRounds): ревью HEAD ${head.slice(0, 12)} не начато — решите: ещё один раунд — тот же harness agent drive с флагом --continue-round; больше раундов — поднять release.maxRounds; или изменить постановку`.slice(
+          0,
+          4000,
+        );
+      c.save({
+        ...loop,
+        phase: 'owner',
+        stop: { kind: 'round-cap', reason, at, ...(last ? { recordId: last.recordId } : {}) },
+        waits: [...loop.waits, { kind: 'round-cap', from: at }],
+      });
+      return { kind: 'owner', message: reason };
+    }
     return {
       kind: 'refused',
       message:
@@ -971,7 +1092,10 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
     decision: decision.kind,
     ...(reviewer ? { reviewer } : {}),
   };
-  const rounds = [...loop.rounds, entry];
+  // Одобренный раунд из кэша (повтор после остановки): запись раунда уже есть.
+  const rounds = loop.rounds.some((r) => r.recordId === record.id)
+    ? loop.rounds
+    : [...loop.rounds, entry];
   if (decision.kind === 'fix') {
     c.save({
       ...loop,
@@ -997,8 +1121,13 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
 
 /**
  * Выпуск готов (Z-D3): цель репозитория продвигается на HEAD ветки агента —
- * fast-forward с CAS прежнего значения; цель ушла вбок (не предок HEAD) —
- * владельцу. Дерево агента убирается (ветка остаётся).
+ * fast-forward с CAS прежнего значения (нет цели — создание только при её
+ * отсутствии). Цель ушла вбок (не предок HEAD), её сдвинули между чтением и
+ * записью или она открыта в рабочем дереве (индекс и файлы того дерева
+ * остались бы на старом дереве, и следующий коммит там откатил бы выпуск) —
+ * владельцу (`target-moved`). Стеки docker снимаются и дерево агента
+ * убирается (ветка остаётся) до записи `done`: прерванный итог повтор
+ * доделывает (цель уже на HEAD — повторной записи нет).
  */
 async function finishRelease(
   input: AgentDriveInput,
@@ -1008,32 +1137,57 @@ async function finishRelease(
   const repo = input.policy.repositories[0]!;
   const loop = c.get();
   const head = record.head;
-  const target = await git(
-    c.repoPath,
-    'rev-parse',
-    '--verify',
-    '--quiet',
-    `${repo.targetRef}^{commit}`,
-  ).catch(() => undefined);
+  const stop = (reason: string) => {
+    const at = iso(c.now());
+    c.save({
+      ...c.get(),
+      phase: 'owner',
+      stop: { kind: 'target-moved', reason: reason.slice(0, 4000), at, recordId: record.id },
+      waits: [...c.get().waits, { kind: 'target-moved', from: at }],
+    });
+    return { kind: 'owner' as const, message: reason.slice(0, 4000) };
+  };
+  const readTarget = () =>
+    git(c.repoPath, 'rev-parse', '--verify', '--quiet', `${repo.targetRef}^{commit}`).catch(
+      () => undefined,
+    );
+  const target = await readTarget();
+  const sideways = () =>
+    `раунд ${record.round} одобрен, но ${repo.targetRef} (${target?.slice(0, 12)}) ушла вбок от ветки ${loop.branch}: fast-forward невозможен — сведите цель с веткой (или ветку с целью) и повторите harness agent drive`;
   if (target && target !== head) {
     const ancestor = await git(c.repoPath, 'merge-base', '--is-ancestor', target, head)
       .then(() => true)
       .catch(() => false);
-    if (!ancestor) {
-      const at = iso(c.now());
-      const reason = `раунд ${record.round} одобрен, но ${repo.targetRef} (${target.slice(0, 12)}) ушла вбок от ветки ${loop.branch}: fast-forward невозможен — сведите цель с веткой (или ветку с целью) и повторите harness agent drive`;
-      c.save({
-        ...loop,
-        phase: 'owner',
-        stop: { kind: 'target-moved', reason, at, recordId: record.id },
-        waits: [...loop.waits, { kind: 'target-moved', from: at }],
-      });
-      return { kind: 'owner', message: reason };
+    if (!ancestor) return stop(sideways());
+  }
+  if (target !== head) {
+    const worktrees = await git(c.repoPath, 'worktree', 'list', '--porcelain').catch(() => '');
+    if (worktrees.split('\n').includes(`branch ${repo.targetRef}`))
+      return stop(
+        `раунд ${record.round} одобрен, но ${repo.targetRef} открыта в рабочем дереве репозитория: fast-forward оставил бы его индекс и файлы на прежнем дереве (следующий коммит там откатил бы выпуск) — переключите то дерево на другую ветку (или отсоедините HEAD) и повторите harness agent drive`,
+      );
+    c.log(
+      `продвигаю ${repo.targetRef}: ${target?.slice(0, 12) ?? 'нет'} → ${head.slice(0, 12)}`,
+    );
+    // CAS: нет цели — создание только при её отсутствии (пустое прежнее значение).
+    const moved = await git(c.repoPath, 'update-ref', repo.targetRef, head, target ?? '')
+      .then(() => false)
+      .catch(() => true);
+    if (moved) {
+      const now = await readTarget();
+      if (now !== head)
+        return stop(
+          `раунд ${record.round} одобрен, но ${repo.targetRef} сдвинули во время итога (была ${target?.slice(0, 12) ?? 'нет'}, теперь ${now?.slice(0, 12) ?? 'нет'}): цель не продвинута — сведите цель с веткой ${loop.branch} и повторите harness agent drive`,
+        );
     }
   }
-  if (target !== head)
-    await git(c.repoPath, 'update-ref', repo.targetRef, head, ...(target ? [target] : []));
   const at = iso(c.now());
+  // Стеки docker — до удаления дерева (их рабочий каталог в нём).
+  const t = await agentTeardown(input, loop.id, c.log);
+  if (existsSync(loop.worktree) && within(agentRoot(input.stateDir), loop.worktree))
+    await git(c.repoPath, 'worktree', 'remove', '--force', loop.worktree).catch((e: unknown) =>
+      c.log(`дерево агента не убрано: ${(e as Error).message}`.slice(0, 500)),
+    );
   c.save({
     ...c.get(),
     phase: 'done',
@@ -1046,20 +1200,11 @@ async function finishRelease(
       from: target ?? loop.base,
       recordId: record.id,
     },
-  });
-  // Стеки docker — до удаления дерева (их рабочий каталог в нём).
-  const t = await agentTeardown(input, loop.id, c.log);
-  if (existsSync(loop.worktree) && within(agentRoot(input.stateDir), loop.worktree))
-    await git(c.repoPath, 'worktree', 'remove', '--force', loop.worktree).catch((e: unknown) =>
-      c.log(`дерево агента не убрано: ${(e as Error).message}`.slice(0, 500)),
-    );
-  c.save({
-    ...c.get(),
     teardown: { at, ...t },
   });
   return {
     kind: 'done',
-    message: `выпуск готов: раунд ${record.round} одобрен, gates зелёные — ${repo.targetRef} продвинута ${target ? `с ${target.slice(0, 12)} ` : ''}до ${head.slice(0, 12)} (ветка ${loop.branch}); никого не будили`,
+    message: `выпуск готов: раунд ${record.round} одобрен, gates зелёные — ${repo.targetRef} продвинута ${target && target !== head ? `с ${target.slice(0, 12)} ` : ''}до ${head.slice(0, 12)} (ветка ${loop.branch}); никого не будили`,
   };
 }
 
