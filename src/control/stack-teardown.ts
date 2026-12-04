@@ -86,6 +86,10 @@ export const policyRepositoryPaths = (
  * идущие попытки, деревья циклов agent с идущим драйвером (кроме `loop` —
  * цикла, который убирает сам) и каталоги репозиториев (`repositories`:
  * собственный стек владельца, если каталог состояния их содержит).
+ * Репозиторий — сам каталог состояния (ревью R2-N1): корень — не весь
+ * каталог, а только подкаталоги harness — деревья попыток и
+ * `<состояние>/agent` (и кэш деревьев вне него); стек владельца из любого
+ * другого подкаталога репозитория не трогается.
  */
 export function stateStackScope(
   view: Pick<ExecutionView, 'attempts'>,
@@ -98,9 +102,10 @@ export function stateStackScope(
     within(norm(l.worktree), norm(agentRoot(stateDir))),
   );
   const busy = loops.filter((l) => l.id !== options.loop && driveRunning(stateDir, l.id));
+  const repoIsState = (options.repositories ?? []).some((r) => norm(r) === norm(stateDir));
   return {
     roots: [
-      stateDir,
+      repoIsState ? agentRoot(stateDir) : stateDir,
       join(checkoutCacheBase(), stateHash(stateDir)),
       ...attempts.flatMap((a) => (a.worktree ? [a.worktree] : [])),
     ],
@@ -149,8 +154,11 @@ export async function teardownStacks(
   const keep = new Set(scope.keepProjects ?? []);
   // Самый вложенный каталог решает: каталог состояния внутри репозитория —
   // свой, дерево идущего цикла внутри каталога состояния — нетронутое.
-  // Каталог keep, совпавший с корнем (репозиторий — сам каталог состояния),
-  // держит только стек, запущенный ровно из него.
+  // Каталог keep, совпавший с корнем, держит только стек, запущенный ровно
+  // из него: так бывает только у дерева идущей попытки (корень и keep
+  // сразу), а тогда уборка отложена целиком (`teardownStateStacks`).
+  // Репозиторий, совпавший с каталогом состояния, корнем не бывает:
+  // `stateStackScope` берёт тогда корнем только подкаталоги harness.
   const depth = (dir: string, list: readonly string[], exact: ReadonlySet<string> = new Set()) =>
     Math.max(
       -1,

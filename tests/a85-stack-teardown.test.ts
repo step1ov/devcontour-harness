@@ -290,28 +290,40 @@ test('alpha.85 review: каталог состояния внутри репоз
   );
 });
 
-test('alpha.85 review: репозиторий — сам каталог состояния — держит только стек, запущенный ровно из него', async () => {
+test('ревью R2-N1: репозиторий — сам каталог состояния — снимаются только стеки из подкаталогов harness (деревья попыток, <состояние>/agent); стеки владельца из каталога и его подкаталогов целы', async () => {
   const state = realpathSync(mkdtempSync(join(tmpdir(), 'harness-a85-teardown-')));
+  const view = {
+    attempts: () =>
+      [
+        {
+          id: 'A1',
+          repositoryId: 'app',
+          status: 'succeeded',
+          worktree: join(state, 'trees', 'A1'),
+        },
+      ] as never,
+  };
+  const scope = stateStackScope(view, state, { repositories: [state] });
+  assert.equal(scope.roots[0], join(state, 'agent'), 'корень — не весь каталог состояния');
+  assert.ok(!scope.roots.includes(state));
   const fake: Fake = {
     containers: [
-      { id: 'aaaaaa01', project: 'mine', dir: join(state, 'tree') },
+      { id: 'aaaaaa01', project: 'attempt', dir: join(state, 'trees', 'A1') },
+      { id: 'aaaaaa02', project: 'loop', dir: join(state, 'agent', 'L1', 'worktree') },
       { id: 'cccccc01', project: 'app', dir: state },
+      { id: 'cccccc02', project: 'owner', dir: join(state, 'docker') },
+      { id: 'cccccc03', project: 'tools', dir: join(state, 'tree') },
     ],
     networks: [],
     volumes: [],
     images: [],
   };
   const { docker } = fakeDocker(fake);
-  const report = await teardownStacks(
-    { roots: [state], projects: [], keepDirs: [state] },
-    { docker },
-  );
-  assert.deepEqual(
-    report.removed.map((r) => r.project),
-    ['mine'],
-  );
+  const report = await teardownStacks(scope, { docker });
+  assert.deepEqual(report.removed.map((r) => r.project).sort(), ['attempt', 'loop']);
   assert.deepEqual(
     fake.containers.map((c) => c.id),
-    ['cccccc01'],
+    ['cccccc01', 'cccccc02', 'cccccc03'],
+    'стеки владельца из каталога репозитория и его подкаталогов целы',
   );
 });
