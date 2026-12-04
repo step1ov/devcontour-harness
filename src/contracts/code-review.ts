@@ -89,6 +89,21 @@ export const codeReviewRecordSchema = z.strictObject({
   reviewerBinding: digestSchema,
   /** Итог `harness gates --sha` на head, если он есть в каталоге состояния. */
   gates: codeReviewGatesSchema.optional(),
+  /**
+   * Полный прогон gates, исполненный ревью выпуска параллельно с проходами
+   * reviewer (alpha.84): его ID и итог, длительность прогона и проходов и
+   * стена раунда (от начала раньшего до записи — не сумма). Провалившиеся
+   * gates — находки раунда с правилом `controller-gate:<id>`.
+   */
+  gatesRun: z
+    .strictObject({
+      id: z.string().min(1).max(200),
+      passed: z.boolean(),
+      durationMs: z.number().int().nonnegative(),
+      reviewMs: z.number().int().nonnegative(),
+      wallMs: z.number().int().nonnegative(),
+    })
+    .optional(),
   /** Второй проход (0.1.0-alpha.70; приёмка выпуска — умолчание `always`). */
   passes: reviewPassesRecordSchema.optional(),
   /**

@@ -32,14 +32,17 @@ import {
 import { requestsOf } from '../engine/input-requests.ts';
 import { releaseBaseSha } from '../engine/runner.ts';
 import { recordDocsWorks } from './lead.ts';
+import { failureSummaryLine } from '../verification/failure-summary.ts';
 import { checkGates, commitOf } from './gates-check.ts';
 import { fullGatesProblem, recordGatesRun } from './release-gates.ts';
 import {
+  gatesEvidenceFor,
   rawGit,
   reviewBranch,
   reviewRepository,
   type CodeReviewContext,
   type CodeReviewInput,
+  type ReleaseGatesOutcome,
 } from './review-code.ts';
 
 export interface ReleaseReviewInput {
@@ -298,60 +301,152 @@ export async function reviewRelease(
   if (input.docsWorks?.length && docs.declared?.length)
     recordDocsWorks(ctx.engine, docs.declared, 'review-release');
   // Полный прогон gates на цели выпуска (alpha.71, ревью B): нет годного —
-  // review-release исполняет его сам; не прошёл — отказ до ревью.
+  // review-release исполняет его сам. С alpha.84 (A4) — одновременно с
+  // проходами reviewer на том же коммите, а не до них: провалившийся gate —
+  // блокирующая находка этого же раунда (`controller-gate:<id>`), без
+  // отдельного раунда ради красного gate.
   const path = ctx.repoPath(repo.path);
   const sha = await commitOf(path, head, repo.id);
   const problem = () =>
     ctx.engine.read((v) =>
       fullGatesProblem(v, ctx.stateDir, ctx.policy, repo, sha, ctx.engine.version),
     );
-  if (problem()) {
-    const run = await checkGates({
+  // Прерванный прогон (отмена, предел времени) — не провал кода: он
+  // останавливает и проходы, раунд не записывается.
+  const stop = new AbortController();
+  const gates = problem() ? releaseGates(ctx, repo, sha, input.signal, stop) : undefined;
+  // Обещание ждёт обзор; отказ до ожидания — не «необработанный».
+  gates?.catch(() => undefined);
+  try {
+    return await reviewBranch(
+      ctx,
+      {
+        base,
+        head,
+        ...(input.role ? { role: input.role } : {}),
+        ...(input.author ? { author: input.author } : {}),
+        repositoryId: repo.id,
+        // Свой предел reviewer, не общий с прогоном gates (ревью final M3).
+        signal: AbortSignal.any([
+          withTimeout(input.signal, ctx.policy.runTimeoutMs + 5000),
+          stop.signal,
+        ]),
+      },
+      {
+        contract: async ({ path, head: sha }) => {
+          const c = await releaseContract(ctx, repo.id, path, sha);
+          return { prompt: c.prompt, digest: c.digest };
+        },
+        ...(gates ? { gates } : {}),
+        // Поток pair (alpha.84): ревью сдачи не было — чувствительная работа
+        // выпуска делает строгим второй проход ревью выпуска.
+        ...(pairFlowOn(ctx.policy)
+          ? { pair: { strict: ctx.engine.read((v) => sensitiveRelease(v, ctx.policy, repo.id)) } }
+          : {}),
+      },
+    );
+  } catch (error) {
+    // Обзор не дал раунда: прогон gates доживает до конца и записывается
+    // (следующий вызов его не повторяет); отмена человеком прервала и его.
+    // Прогон прерван — причина отказа его (`NOT_READY` с ходом повтора).
+    const failed = await gates?.then(
+      () => undefined,
+      (e: unknown) => (e instanceof Error ? e : new Error(String(e))),
+    );
+    if (failed && stop.signal.aborted) throw failed;
+    throw error;
+  }
+}
+
+/**
+ * Полный прогон gates ревью выпуска (alpha.84, A4): исполняется и
+ * записывается в состояние, провалы — находки раунда. Прерванный прогон или
+ * несогласованная запись — отказ `NOT_READY` и остановка проходов (`stop`).
+ */
+async function releaseGates(
+  ctx: CodeReviewContext,
+  repo: ExecutionPolicy['repositories'][number],
+  sha: string,
+  signal: AbortSignal | undefined,
+  stop: AbortController,
+): Promise<ReleaseGatesOutcome> {
+  const startedAt = Date.now();
+  const refuse = (message: string) => {
+    const error = new HarnessError('NOT_READY', message);
+    stop.abort(error);
+    return error;
+  };
+  let run: Awaited<ReturnType<typeof checkGates>>;
+  try {
+    run = await checkGates({
       policy: ctx.policy,
       baseDir: '',
       repoPath: (r) => ctx.repoPath(r.path),
       stateDir: ctx.stateDir,
       repositoryId: repo.id,
       rev: sha,
-      signal: withTimeout(input.signal, fullGatesBudgetMs(ctx.policy, repo)),
+      signal: withTimeout(signal, fullGatesBudgetMs(ctx.policy, repo)),
     });
-    // Прерванный прогон не записывается и не провал кода (ревью final M3).
-    if (run.interrupted)
-      throw new HarnessError(
-        'NOT_READY',
-        `review-release: полный прогон gates ${repo.id} на ${sha.slice(0, 12)} прерван (${run.interrupted}) — это не провал кода: повторите review-release (или harness gates --sha ${sha})`,
-      );
-    recordGatesRun(ctx.engine, ctx.policy, run);
+  } catch (error) {
+    stop.abort(error);
+    throw error;
   }
-  const gates = problem();
-  if (gates)
-    throw new HarnessError(
-      'NOT_READY',
-      `review-release: ${gates}. Приёмка выпуска опирается на полный прогон всех gates на цели (без неприменимости и переноса); после исправления повторите review-release`,
+  // Прерванный прогон не записывается и не провал кода (ревью final M3).
+  if (run.interrupted)
+    throw refuse(
+      `review-release: полный прогон gates ${repo.id} на ${sha.slice(0, 12)} прерван (${run.interrupted}) — это не провал кода: повторите review-release (или harness gates --sha ${sha})`,
     );
-  return reviewBranch(
-    ctx,
-    {
-      base,
-      head,
-      ...(input.role ? { role: input.role } : {}),
-      ...(input.author ? { author: input.author } : {}),
-      repositoryId: repo.id,
-      // Свой предел reviewer — после прогона gates, не остаток общего (ревью final M3).
-      signal: withTimeout(input.signal, ctx.policy.runTimeoutMs + 5000),
-    },
-    {
-      contract: async ({ path, head: sha }) => {
-        const c = await releaseContract(ctx, repo.id, path, sha);
-        return { prompt: c.prompt, digest: c.digest };
-      },
-      // Поток pair (alpha.84): ревью сдачи не было — чувствительная работа
-      // выпуска делает строгим второй проход ревью выпуска.
-      ...(pairFlowOn(ctx.policy)
-        ? { pair: { strict: ctx.engine.read((v) => sensitiveRelease(v, ctx.policy, repo.id)) } }
-        : {}),
-    },
+  recordGatesRun(ctx.engine, ctx.policy, run);
+  const failed = run.gates.filter(
+    (g) =>
+      g.status !== 'passed' &&
+      !(
+        g.status === 'skipped-covered' &&
+        g.coveredBy &&
+        run.gates.some((x) => x.gate === g.coveredBy)
+      ),
   );
+  // Прогон прошёл, а запись состояния его не принимает (итог не записан,
+  // основание другое) — не провал кода: прежний отказ до приёмки.
+  const problem = ctx.engine.read((v) =>
+    fullGatesProblem(v, ctx.stateDir, ctx.policy, repo, sha, ctx.engine.version),
+  );
+  if (problem && !failed.length)
+    throw refuse(
+      `review-release: ${problem}. Приёмка выпуска опирается на полный прогон всех gates на цели (без неприменимости и переноса); после исправления повторите review-release`,
+    );
+  const evidence = await gatesEvidenceFor(ctx.stateDir, repo.id, sha);
+  return {
+    ...(evidence ? { evidence } : {}),
+    findings: failed.map((g) => ({ gate: g.gate, message: gateFindingText(repo, run, g) })),
+    run: { id: run.id, passed: run.passed, durationMs: run.durationMs },
+    startedAt,
+  };
+}
+
+/** Текст находки провалившегося gate: команда, исход и выжимка провала. */
+function gateFindingText(
+  repo: ExecutionPolicy['repositories'][number],
+  run: Awaited<ReturnType<typeof checkGates>>,
+  g: Awaited<ReturnType<typeof checkGates>>['gates'][number],
+): string {
+  const command = repo.gates.find((x) => x.id === g.gate)?.command;
+  const detail = (
+    g.failureSummary ? failureSummaryLine(g.failureSummary) : (g.message ?? g.summary ?? '')
+  )
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 2000);
+  return [
+    `Gate ${g.gate} ${g.status === 'failed' ? 'failed' : `did not pass (${g.status})`} in the full gates run ${run.id} on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
+    command ? `Command: ${command.join(' ')}.` : '',
+    g.environment
+      ? `This is an environment or tool failure (${g.environment}), not a code defect: fix the environment or the gate definition, then rerun the release review.`
+      : 'Fix the code so that the gate passes; the next release round reruns the full gates.',
+    '(Recorded by the controller from the gate run, no model call.)',
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 /**

@@ -1,0 +1,225 @@
+// Механическая сверка настроек перед раундом 2+ ревью выпуска (0.1.0-alpha.84):
+// исправление по находке добавляло переменную окружения в пример окружения и
+// документ, но не в генератор окружения рабочих деревьев — reviewer ловил это
+// только следующим раундом. Сверка — без вызова модели: каждая переменная,
+// добавленная изменениями с прошлого раунда в файл семейства настроек (пример
+// окружения или compose), должна быть во всех местах этого семейства.
+//
+// Места семейства выводятся из уже существующих переменных, консервативно
+// (ложная находка хуже пропуска; не уверены — пропуск):
+// - семейство — переменные одного файла-источника на прошлом head раунда
+//   (`.env.example`, `env.example`, `*.env.example`, `.env.<имя>.example`;
+//   compose: имена подстановок `${NAME}` и сквозных записей `environment`
+//   без значения — жёстко заданные значения сервисов в семейство не входят);
+//   источника не было или в нём меньше `SETTING_FAMILY_MIN` переменных — пропуск;
+//   источник переписан (осталось меньше половины прежних) — пропуск;
+// - место — любой другой отслеживаемый текстовый файл (пример окружения,
+//   схема конфигурации, генератор окружения, документ), где на прошлом head
+//   есть не меньше `SETTING_PLACE_SHARE` переменных семейства (и не меньше
+//   `SETTING_FAMILY_MIN`) целым словом. Тесты, зависимости, сборка,
+//   lock-файлы и журналы изменений местами не считаются: перечень в них не
+//   обязан быть полным;
+// - находка — добавленная переменная, которой нет целым словом в месте на
+//   нынешнем head (файл места удалён — пропуск).
+
+import { rawGit } from './review-code.ts';
+
+/** Доля существующих переменных семейства, с которой файл — место семейства. */
+export const SETTING_PLACE_SHARE = 0.8;
+/** Меньше переменных в семействе (и совпадений в месте) — семейство не выводится. */
+export const SETTING_FAMILY_MIN = 4;
+/** Правило находки сверки: `controller-setting:<ПЕРЕМЕННАЯ>`. */
+export const SETTING_RULE_PREFIX = 'controller-setting:';
+
+const KEY = '[A-Z][A-Z0-9_]{2,}';
+
+/** Файл примера окружения по имени. */
+export const isEnvExample = (path: string) =>
+  /^(?:\.?env|.+\.env|\.env\.[\w.-]+)\.example$/i.test(path.split('/').at(-1) ?? '');
+
+/** Файл compose по имени. */
+export const isComposeFile = (path: string) =>
+  /^(?:docker-)?compose(?:[.-][\w.-]+)?\.ya?ml$/i.test(path.split('/').at(-1) ?? '');
+
+/** Не место семейства: тесты, зависимости, сборка, lock-файлы, журналы изменений. */
+const notPlace = (path: string) =>
+  /(?:^|\/)(?:node_modules|dist|build|vendor|\.git|test|tests|__tests__|fixtures?)\//.test(path) ||
+  /\.(?:test|spec)\.[^/]+$/.test(path) ||
+  /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|[^/]*\.lock|CHANGELOG[^/]*)$/i.test(
+    path,
+  );
+
+/** Переменные файла-источника; не источник — undefined. */
+export function settingKeys(path: string, text: string): Set<string> | undefined {
+  if (isEnvExample(path))
+    // `KEY=…`, `export KEY=…` и закомментированный `# KEY=…` (необязательная настройка).
+    return new Set(
+      [
+        ...text.matchAll(
+          new RegExp(`^[ \\t]*(?:#[ \\t]*)?(?:export[ \\t]+)?(${KEY})[ \\t]*=`, 'gm'),
+        ),
+      ].map((m) => m[1]!),
+    );
+  if (isComposeFile(path))
+    return new Set([
+      // Подстановка из окружения: `${KEY}`, `${KEY:-x}`, `${KEY?err}`; `$${…}` — литерал.
+      ...[...text.matchAll(new RegExp(`(?<!\\$)\\$\\{(${KEY})(?:[:?+-][^}]*)?\\}`, 'g'))].map(
+        (m) => m[1]!,
+      ),
+      // Сквозная запись `environment` без значения: `- KEY` или `KEY:`.
+      ...[...text.matchAll(new RegExp(`^[ \\t]+-[ \\t]+(${KEY})[ \\t]*$`, 'gm'))].map((m) => m[1]!),
+      ...[...text.matchAll(new RegExp(`^[ \\t]+(${KEY}):[ \\t]*$`, 'gm'))].map((m) => m[1]!),
+    ]);
+  return undefined;
+}
+
+export interface SettingMiss {
+  key: string;
+  /** Файл-источник, куда переменную добавили. */
+  source: string;
+  /** Место семейства, где её нет. */
+  place: string;
+  /** Переменных семейства в месте на прошлом head и всего в семействе. */
+  matched: number;
+  family: number;
+}
+
+const show = (repo: string, rev: string, path: string) =>
+  rawGit(repo, ['show', `${rev}:${path}`]).then(
+    (b) => b.toString('utf8'),
+    () => undefined,
+  );
+
+/** Найденные целым словом переменные по файлам: `git grep -o -w -F` на ревизии. */
+async function grepKeys(
+  repo: string,
+  rev: string,
+  keys: readonly string[],
+  paths: readonly string[] = [],
+): Promise<Map<string, Set<string>>> {
+  const out = new Map<string, Set<string>>();
+  if (!keys.length) return out;
+  let text: string;
+  try {
+    text = (
+      await rawGit(repo, [
+        'grep',
+        '-I',
+        '-o',
+        '-w',
+        '-F',
+        ...keys.flatMap((k) => ['-e', k]),
+        rev,
+        '--',
+        ...(paths.length ? paths.map((p) => `:(literal)${p}`) : ['.']),
+      ])
+    ).toString('utf8');
+  } catch {
+    // Код 1 — совпадений нет; иной отказ — сверка пропускается тем же путём.
+    return out;
+  }
+  for (const line of text.split('\n')) {
+    if (!line.startsWith(rev + ':')) continue;
+    const rest = line.slice(rev.length + 1);
+    const at = rest.lastIndexOf(':');
+    if (at <= 0) continue;
+    const path = rest.slice(0, at);
+    const key = rest.slice(at + 1);
+    let set = out.get(path);
+    if (!set) out.set(path, (set = new Set()));
+    set.add(key);
+  }
+  return out;
+}
+
+/**
+ * Пропуски настроек изменений `from..head`: каждая переменная, добавленная
+ * в файл-источник, которой нет в месте её семейства (см. начало файла).
+ * Любой отказ git — пустой список: сверка ничего не утверждает.
+ */
+export async function settingMisses(
+  repo: string,
+  from: string,
+  head: string,
+): Promise<SettingMiss[]> {
+  let changed: string[];
+  try {
+    changed = (await rawGit(repo, ['diff', '--name-only', '-z', '--no-renames', from, head]))
+      .toString('utf8')
+      .split('\0')
+      .filter((n) => n && (isEnvExample(n) || isComposeFile(n)));
+  } catch {
+    return [];
+  }
+  const misses: SettingMiss[] = [];
+  for (const source of changed) {
+    const [before, after] = await Promise.all([show(repo, from, source), show(repo, head, source)]);
+    if (before === undefined || after === undefined) continue;
+    const old = settingKeys(source, before)!;
+    const now = settingKeys(source, after)!;
+    if (old.size < SETTING_FAMILY_MIN) continue;
+    if ([...old].filter((k) => now.has(k)).length * 2 < old.size) continue;
+    const added = [...now].filter((k) => !old.has(k)).sort();
+    if (!added.length) continue;
+    const need = Math.max(SETTING_FAMILY_MIN, Math.ceil(old.size * SETTING_PLACE_SHARE));
+    const seen = await grepKeys(repo, from, [...old]);
+    const places = [...seen]
+      .filter(([path, keys]) => path !== source && !notPlace(path) && keys.size >= need)
+      .map(([path, keys]) => ({ path, matched: keys.size }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    if (!places.length) continue;
+    const present = await grepKeys(
+      repo,
+      head,
+      added,
+      places.map((p) => p.path),
+    );
+    for (const place of places) {
+      // Место удалено на head — пропуск.
+      if ((await show(repo, head, place.path)) === undefined) continue;
+      for (const key of added)
+        if (!present.get(place.path)?.has(key))
+          misses.push({
+            key,
+            source,
+            place: place.path,
+            matched: place.matched,
+            family: old.size,
+          });
+    }
+  }
+  return misses;
+}
+
+/** Текст находки пропуска; источник читает `settingMissSource` при пересверке. */
+export const settingMissMessage = (m: SettingMiss) =>
+  `Setting ${m.key} was added since the previous release round to ${m.source}, but ${m.place} does not mention it, although that file lists ${m.matched} of the ${m.family} settings ${m.source} had before (a place of the same settings family: environment example, config schema, environment generator or setup doc). Add ${m.key} to ${m.place} too, or drop it from ${m.source}. (Mechanical check by the controller, no model call.)`;
+
+/** Источник из текста находки пропуска (`settingMissMessage`). */
+export const settingMissSource = (message: string) =>
+  /was added since the previous release round to (.+?), but /.exec(message)?.[1];
+
+/**
+ * Прежняя находка пропуска ещё держится: переменная есть в источнике на head
+ * и её нет в месте. Место или источник удалены, переменную добавили в место
+ * или убрали из источника — закрыта (строка основания); ошибка git —
+ * держится (без основания закрывать нельзя).
+ */
+export async function settingMissOpen(
+  repo: string,
+  head: string,
+  key: string,
+  place: string,
+  source: string | undefined,
+): Promise<{ open: true } | { open: false; basis: string }> {
+  const text = await show(repo, head, place);
+  if (text === undefined) return { open: false, basis: `${place} no longer exists at head` };
+  if (new RegExp(`(?<![A-Za-z0-9_])${key}(?![A-Za-z0-9_])`).test(text))
+    return { open: false, basis: `${key} is present in ${place} at head` };
+  if (source) {
+    const src = await show(repo, head, source);
+    const keys = src === undefined ? undefined : settingKeys(source, src);
+    if (!keys?.has(key)) return { open: false, basis: `${key} is no longer set in ${source}` };
+  }
+  return { open: true };
+}
