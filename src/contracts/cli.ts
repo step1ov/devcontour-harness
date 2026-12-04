@@ -3872,6 +3872,7 @@ export const controllerTempSweepSchema = z.strictObject({
       action: z.enum(['removed', 'removable', 'kept', 'failed']),
       reason: z.enum([
         'state-gone',
+        'same-state',
         'stale',
         'legacy-stale',
         'live-owner',

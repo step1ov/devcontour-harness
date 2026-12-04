@@ -35,7 +35,12 @@ import { recordDocsWorks } from './lead.ts';
 import { pairReleaseReviewCap } from './pair.ts';
 import { failureSummaryLine } from '../verification/failure-summary.ts';
 import { checkGates, commitOf } from './gates-check.ts';
-import { fullGatesProblem, recordGatesRun } from './release-gates.ts';
+import {
+  cleanEnvGatesOf,
+  foldHeldBack,
+  fullGatesProblem,
+  recordGatesRun,
+} from './release-gates.ts';
 import {
   GATE_ENVIRONMENT_TEXT,
   gatesEvidenceFor,
@@ -443,6 +448,34 @@ async function releaseGates(
     stop.abort(error);
     return error;
   };
+  // Проход в чистом окружении (alpha.85, R3): собственные проверки проекта
+  // ещё раз — без переменных harness и без `.env`, одновременно с полным
+  // прогоном. Его отказ (не провал gate) раунд не останавливает.
+  const cleanIds = cleanEnvGatesOf(ctx.policy, repo);
+  const cleanStarted = Date.now();
+  const clean = cleanIds.length
+    ? checkGates({
+        policy: ctx.policy,
+        baseDir: '',
+        repoPath: (r) => ctx.repoPath(r.path),
+        stateDir: ctx.stateDir,
+        repositoryId: repo.id,
+        rev: sha,
+        gates: cleanIds,
+        skipCovered: false,
+        cleanEnvironment: true,
+        signal: AbortSignal.any([
+          withTimeout(signal, fullGatesBudgetMs(ctx.policy, repo)),
+          stop.signal,
+        ]),
+      }).then(
+        (r) => ({ run: r, durationMs: Date.now() - cleanStarted }),
+        (e: unknown) => ({
+          error: e instanceof Error ? e.message : String(e),
+          durationMs: Date.now() - cleanStarted,
+        }),
+      )
+    : undefined;
   let run: Awaited<ReturnType<typeof checkGates>>;
   try {
     run = await checkGates({
@@ -456,13 +489,17 @@ async function releaseGates(
     });
   } catch (error) {
     stop.abort(error);
+    await clean;
     throw error;
   }
   // Прерванный прогон не записывается и не провал кода (ревью final M3).
-  if (run.interrupted)
-    throw refuse(
+  if (run.interrupted) {
+    const error = refuse(
       `review-release: полный прогон gates ${repo.id} на ${sha.slice(0, 12)} прерван (${run.interrupted}) — это не провал кода: повторите review-release (или harness gates --sha ${sha})`,
     );
+    await clean;
+    throw error;
+  }
   recordGatesRun(ctx.engine, ctx.policy, run);
   const failed = run.gates.filter(
     (g) =>
@@ -473,13 +510,18 @@ async function releaseGates(
         run.gates.some((x) => x.gate === g.coveredBy)
       ),
   );
+  // Каскад `not-run` (alpha.85): gate, не исполненный из-за провала своей
+  // предпосылки, — не находка; находка — у провалившегося корня, и она
+  // называет удержанные им gates.
+  const { roots, held } = foldHeldBack(repo, failed);
+  const rootGates = failed.filter((g) => roots.includes(g.gate));
   // Каждый провал — окружение или инструмент (alpha.84, решение D8): код
   // ни при чём, исправлять в раунде нечего — отказ `NOT_READY` с причиной
   // окружения, раунд не записывается, проходы останавливаются. Провал кода
   // рядом с провалом окружения — находки раунда, как прежде.
-  if (failed.length && failed.every((g) => g.environment))
+  if (rootGates.length && rootGates.every((g) => g.environment))
     throw refuse(
-      `review-release: полный прогон gates ${repo.id} на ${sha.slice(0, 12)} не прошёл только по окружению или инструменту (${failed.map((g) => `${g.gate}: ${g.environment}`).join('; ')}) — это не провал кода, раунд ревью не записан: исправьте окружение или определение gate и повторите review-release`,
+      `review-release: полный прогон gates ${repo.id} на ${sha.slice(0, 12)} не прошёл только по окружению или инструменту (${rootGates.map((g) => `${g.gate}: ${g.environment}`).join('; ')}) — это не провал кода, раунд ревью не записан: исправьте окружение или определение gate и повторите review-release`,
     );
   // Прогон прошёл, а запись состояния его не принимает (итог не записан,
   // основание другое) — не провал кода: прежний отказ до приёмки.
@@ -491,12 +533,98 @@ async function releaseGates(
       `review-release: ${problem}. Приёмка выпуска опирается на полный прогон всех gates на цели (без неприменимости и переноса); после исправления повторите review-release`,
     );
   const evidence = await gatesEvidenceFor(ctx.stateDir, repo.id, sha);
+  const cleanOutcome = clean ? cleanEnvOutcome(repo, run, cleanIds, await clean) : undefined;
   return {
     ...(evidence ? { evidence } : {}),
-    findings: failed.map((g) => ({ gate: g.gate, message: gateFindingText(repo, run, g) })),
+    ...(cleanOutcome ?? {}),
+    findings: rootGates.map((g) => ({
+      gate: g.gate,
+      message: gateFindingText(repo, run, g, held.get(g.gate) ?? []),
+    })),
+    heldBack: [...held.values()].flat(),
     run: { id: run.id, passed: run.passed, durationMs: run.durationMs },
     startedAt,
   };
+}
+
+/**
+ * Итог прохода в чистом окружении (alpha.85, R3): находка — у gate, который
+ * в полном прогоне прошёл, а в чистом окружении — нет (корень каскада
+ * `not-run`); провал gate, красного и в полном прогоне, — его находка.
+ * Отказ прохода (не провал gate) — без находок, с причиной в записи.
+ */
+function cleanEnvOutcome(
+  repo: ExecutionPolicy['repositories'][number],
+  run: Awaited<ReturnType<typeof checkGates>>,
+  ids: readonly string[],
+  result:
+    | { run: Awaited<ReturnType<typeof checkGates>>; durationMs: number }
+    | { error: string; durationMs: number },
+): Pick<ReleaseGatesOutcome, 'cleanFindings' | 'cleanEnv'> {
+  if ('error' in result || result.run.interrupted)
+    return {
+      cleanFindings: [],
+      cleanEnv: {
+        gates: [...ids],
+        passed: false,
+        durationMs: result.durationMs,
+        error: ('error' in result ? result.error : `прерван: ${result.run.interrupted}`).slice(
+          0,
+          2000,
+        ),
+        passedGates: [],
+      },
+    };
+  const clean = result.run;
+  const green = new Set(
+    run.gates
+      .filter((g) => g.status === 'passed' || g.status === 'skipped-covered')
+      .map((g) => g.gate),
+  );
+  const failed = clean.gates.filter((g) => g.status !== 'passed');
+  const { roots, held } = foldHeldBack(repo, failed);
+  const cleanFindings = failed
+    .filter((g) => roots.includes(g.gate) && green.has(g.gate))
+    .map((g) => ({
+      gate: g.gate,
+      message: cleanEnvFindingText(repo, clean, g, held.get(g.gate) ?? []),
+    }));
+  return {
+    cleanFindings,
+    cleanEnv: {
+      gates: [...ids],
+      passed: clean.passed,
+      durationMs: result.durationMs,
+      passedGates: clean.gates.filter((g) => g.status === 'passed').map((g) => g.gate),
+    },
+  };
+}
+
+/** Текст находки прохода в чистом окружении (alpha.85). */
+function cleanEnvFindingText(
+  repo: ExecutionPolicy['repositories'][number],
+  run: Awaited<ReturnType<typeof checkGates>>,
+  g: Awaited<ReturnType<typeof checkGates>>['gates'][number],
+  held: readonly string[],
+): string {
+  const command = repo.gates.find((x) => x.id === g.gate)?.command;
+  const detail = (
+    g.failureSummary ? failureSummaryLine(g.failureSummary) : (g.message ?? g.summary ?? '')
+  )
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 2000);
+  return [
+    `Gate ${g.gate} passes in the full gates run but ${g.status === 'failed' ? 'fails' : `does not pass (${g.status})`} in a clean environment (no harness or policy variables, no .env files; only PATH, HOME, locale and the pinned toolchain; run ${run.id}) on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
+    command ? `Command: ${command.join(' ')}.` : '',
+    held.length ? `It held back: ${held.join(', ')}.` : '',
+    g.environment
+      ? `${GATE_ENVIRONMENT_TEXT} (${g.environment}), not a code defect: fix the environment or the gate definition, then rerun the release review.`
+      : "The project's own check must pass on a plain checkout: give settings safe defaults or document how to set them, and do not depend on harness variables or .env files the harness writes.",
+    '(Recorded by the controller from the clean-environment run, no model call.)',
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 /** Текст находки провалившегося gate: команда, исход и выжимка провала. */
@@ -504,6 +632,7 @@ function gateFindingText(
   repo: ExecutionPolicy['repositories'][number],
   run: Awaited<ReturnType<typeof checkGates>>,
   g: Awaited<ReturnType<typeof checkGates>>['gates'][number],
+  held: readonly string[] = [],
 ): string {
   const command = repo.gates.find((x) => x.id === g.gate)?.command;
   const detail = (
@@ -515,6 +644,9 @@ function gateFindingText(
   return [
     `Gate ${g.gate} ${g.status === 'failed' ? 'failed' : `did not pass (${g.status})`} in the full gates run ${run.id} on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
     command ? `Command: ${command.join(' ')}.` : '',
+    held.length
+      ? `It held back ${held.length} gate${held.length === 1 ? '' : 's'} that depend${held.length === 1 ? 's' : ''} on it and did not run: ${held.join(', ')} (not separate findings; they run again in the next release round).`
+      : '',
     g.environment
       ? `${GATE_ENVIRONMENT_TEXT} (${g.environment}), not a code defect: fix the environment or the gate definition, then rerun the release review.`
       : 'Fix the code so that the gate passes; the next release round reruns the full gates.',

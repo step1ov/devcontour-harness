@@ -26,7 +26,11 @@
 //   lock-файлы и журналы изменений местами не считаются: перечень в них не
 //   обязан быть полным;
 // - находка — добавленная переменная, которой нет целым словом в месте на
-//   нынешнем head (файл места удалён — пропуск).
+//   нынешнем head (файл места удалён — пропуск);
+// - только переменная, которую читает код продукта (alpha.85): она есть
+//   целым словом на head в файле вне примеров окружения, `.env`, compose,
+//   Dockerfile, документации, тестов и сборки. Переменная только для compose
+//   (её читает entrypoint образа, например пользователь брокера) — не находка.
 //
 // Выход из ложной находки — тот же, что закрывает настоящую: упомянуть
 // переменную целым словом в месте (хотя бы комментарием, что здесь она не
@@ -85,6 +89,29 @@ const notPlace = (path: string) =>
   /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|[^/]*\.lock|CHANGELOG[^/]*)$/i.test(
     path,
   );
+
+/** Файл окружения (`.env`, `.env.local`, `prod.env`): не код продукта. */
+const isEnvFile = (path: string) =>
+  /^(?:\.env(?:\..+)?|.+\.env)$/i.test(path.split('/').at(-1) ?? '');
+/** Документация: не код продукта. */
+const isDoc = (path: string) =>
+  /\.(?:md|mdx|markdown|rst|txt|adoc)$/i.test(path) || /(?:^|\/)docs?\//i.test(path);
+/** Dockerfile: настройка образа, не код продукта. */
+const isDockerfile = (path: string) =>
+  /(?:^|\/)(?:[^/]*\.)?Dockerfile(?:\.[^/]*)?$|\.dockerfile$/i.test(path);
+
+/**
+ * Файл, чтение настройки в котором — чтение кодом продукта (alpha.85): не
+ * пример окружения, не `.env`, не compose, не Dockerfile, не документация,
+ * не тест, зависимость, сборка или lock-файл.
+ */
+export const productCodeFile = (path: string) =>
+  !isEnvExample(path) &&
+  !isEnvFile(path) &&
+  !isComposeFile(path) &&
+  !isDockerfile(path) &&
+  !isDoc(path) &&
+  !notPlace(path);
 
 /** Переменные файла-источника; не источник — undefined. */
 export function settingKeys(path: string, text: string): Set<string> | undefined {
@@ -210,6 +237,20 @@ export async function settingMisses(
     return [];
   }
   const misses: SettingMiss[] = [];
+  /** Переменные, которые читает код продукта на head (alpha.85), по запросу. */
+  const readCache = new Map<string, boolean>();
+  const productReads = async (keys: string[]) => {
+    const unknown = keys.filter((k) => !readCache.has(k));
+    if (unknown.length) {
+      const found = await grepKeys(repo, head, unknown);
+      for (const k of unknown)
+        readCache.set(
+          k,
+          [...found].some(([path, set]) => set.has(k) && productCodeFile(path)),
+        );
+    }
+    return keys.filter((k) => readCache.get(k));
+  };
   for (const source of changed) {
     const [before, after] = await Promise.all([show(repo, from, source), show(repo, head, source)]);
     if (before === undefined || after === undefined) continue;
@@ -217,7 +258,8 @@ export async function settingMisses(
     const now = settingKeys(source, after)!;
     if (old.size < SETTING_FAMILY_MIN) continue;
     if ([...old].filter((k) => now.has(k)).length * 2 < old.size) continue;
-    const added = [...now].filter((k) => !old.has(k)).sort();
+    // Только переменные, которые читает код продукта (alpha.85).
+    const added = await productReads([...now].filter((k) => !old.has(k)).sort());
     if (!added.length) continue;
     const need = Math.max(SETTING_FAMILY_MIN, Math.ceil(old.size * SETTING_PLACE_SHARE));
     const seen = await grepKeys(repo, from, [...old]);
@@ -286,5 +328,9 @@ export async function settingMissOpen(
     const keys = src === undefined ? undefined : settingKeys(source, src);
     if (!keys?.has(key)) return { open: false, basis: `${key} is no longer set in ${source}` };
   }
+  // Код продукта её не читает (alpha.85) — закрыта: такая переменная не находка.
+  const found = await grepKeys(repo, head, [key]);
+  if (![...found].some(([path, set]) => set.has(key) && productCodeFile(path)))
+    return { open: false, basis: `${key} is not read by product code at head` };
   return { open: true };
 }

@@ -65,6 +65,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import {
   HarnessError,
   WORKSPACE_OWNER,
+  harnessModeOf,
   inputPolicyOf,
   leadAnswerBasis,
   pairFlowOn,
@@ -99,6 +100,7 @@ import {
 } from './detach.ts';
 import { releaseReviewRequired, releaseReviewState } from './release-review-state.ts';
 import { pairReleaseGraph, pairRoundDecision, pairSetupProblem } from './pair.ts';
+import { stateStackScope, teardownStateStacks } from './stack-teardown.ts';
 import { pendingKind, releaseReady, waitForEvents, waitStatusLine, type WaitData } from './wait.ts';
 
 /** Исходы драйвера и их коды выхода (коды `wait` 10–16 не пересекаются, кроме aborted). */
@@ -983,9 +985,12 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   // своего run, и уборка старта Runner в нём не шла. Те же условия, что у
   // старта Runner: только корни с меткой, без живого процесса-владельца.
   if (input.tempBase !== undefined || !controllerTempSweepDisabled()) {
-    const swept = await sweepControllerTemp(
-      input.tempBase !== undefined ? { base: input.tempBase } : {},
-    ).catch(() => undefined);
+    // Корень этого же состояния (alpha.85, R7) — и моложе суток: в нём
+    // остатки сессии настройки; корень живого процесса не трогается.
+    const swept = await sweepControllerTemp({
+      ...(input.tempBase !== undefined ? { base: input.tempBase } : {}),
+      stateDir: resolve(input.stateDir),
+    }).catch(() => undefined);
     if (swept?.removed) log(`убраны брошенные корни controller в ${swept.base}: ${swept.removed}`);
   }
   const sessions: DriveSession[] = [];
@@ -1952,6 +1957,25 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   } finally {
     pairSmoke.abort();
     unmark?.();
+    // Корень controller этого состояния на выходе (alpha.85, R7): процессов
+    // с его меткой больше нет — он убран, как при старте.
+    if (input.tempBase !== undefined || !controllerTempSweepDisabled())
+      await sweepControllerTemp({
+        ...(input.tempBase !== undefined ? { base: input.tempBase } : {}),
+        stateDir: resolve(input.stateDir),
+      }).catch(() => undefined);
+    // Выход драйвера тонкого режима (alpha.85): стеки docker попыток этого
+    // состояния сняты, если ничего не идёт; сбой уборки выход не меняет.
+    if (harnessModeOf(input.policy) === 'thin') {
+      const scope = readState(input.stateDir, (view) =>
+        stateStackScope(view, resolve(input.stateDir)),
+      );
+      if (scope)
+        await teardownStateStacks(scope, {
+          busy: !!activeReleaseReview(input.stateDir),
+          log,
+        }).catch(() => undefined);
+    }
     if (!input.logDir) rmSync(promptDir, { recursive: true, force: true });
     if (wrapperDir !== promptDir) rmSync(wrapperDir, { recursive: true, force: true });
   }

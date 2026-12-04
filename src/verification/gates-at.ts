@@ -124,6 +124,45 @@ export interface GatesAtInput {
     boundary: { hidden: string[]; readable: string[]; checkouts: string[] };
     signal: AbortSignal;
   }): Promise<void>;
+  /**
+   * Чистое окружение команд gates (alpha.85, проход ревью выпуска): только
+   * PATH, HOME, TMPDIR, USER, локаль и toolchain политики — без переменных
+   * политики, попытки и harness; неотслеживаемые файлы `.env*` дерева
+   * (кроме примеров) убираются перед gates. Подготовка и lifecycle — как
+   * обычно.
+   */
+  cleanEnvironment?: boolean;
+}
+
+/** Переменные хоста чистого окружения gates (alpha.85). */
+const CLEAN_ENV_KEYS = ['PATH', 'HOME', 'TMPDIR', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE'];
+
+/** Файл окружения, который читает загрузчик `.env` (не пример). */
+const dotenvFile = (path: string) => {
+  const name = path.split('/').at(-1) ?? '';
+  return /^\.env(?:\..+)?$/.test(name) && !/\.(?:example|sample|template|dist)$/i.test(name);
+};
+
+/**
+ * Убрать неотслеживаемые и игнорируемые файлы `.env*` дерева проверки
+ * (alpha.85): только внутри `cwd` и только файлы, которых нет в git.
+ */
+async function removeDotenvFiles(cwd: string): Promise<string[]> {
+  // Все неотслеживаемые, и игнорируемые тоже (без `--exclude-standard`).
+  const out = await git(cwd, 'ls-files', '-z', '--others', '--', '.env*', '*/.env*').catch(
+    () => '',
+  );
+  const removed: string[] = [];
+  for (const rel of out.split('\0').filter(Boolean)) {
+    if (!dotenvFile(rel) || rel.startsWith('/') || rel.split('/').includes('..')) continue;
+    const file = join(cwd, rel);
+    if (!file.startsWith(cwd + '/')) continue;
+    await rm(file, { force: true }).then(
+      () => removed.push(rel),
+      () => undefined,
+    );
+  }
+  return removed;
 }
 
 /** Переход живости проверки вне попытки (нагрузка `attempt.liveness`). */
@@ -452,6 +491,27 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
                 signal,
               });
             let reapedBy: string | undefined;
+            // Чистое окружение (alpha.85): команды gates — без переменных
+            // политики и harness и без файлов `.env`; маска — прежняя.
+            let gateExecution = execution;
+            if (input.cleanEnvironment) {
+              const clean = executionEnvironment(
+                [],
+                {},
+                Object.fromEntries(
+                  CLEAN_ENV_KEYS.filter((k) => source[k] !== undefined).map((k) => [k, source[k]]),
+                ),
+                ctx.policy.toolchain,
+              );
+              for (const k of ['LANG', 'LC_ALL', 'LC_CTYPE'])
+                if (source[k] !== undefined) clean.env[k] = source[k];
+              gateExecution = { ...clean, redact: execution.redact };
+              const removed = await removeDotenvFiles(cwd);
+              if (removed.length)
+                warnings.push(
+                  `чистое окружение: убраны файлы .env дерева проверки: ${removed.join(', ')}`,
+                );
+            }
             for (const gate of gates) {
               if (interrupted) {
                 skipped.push(gate.id);
@@ -516,7 +576,7 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
                   gate,
                   artifactDir: artifacts,
                   signal,
-                  execution,
+                  execution: gateExecution,
                   boundary: {
                     hidden: boundary.hidden,
                     readable: [...boundary.readable, ...snapshots.map((d) => d.path)],

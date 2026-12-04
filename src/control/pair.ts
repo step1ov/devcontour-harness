@@ -27,7 +27,11 @@ import {
   type ExecutionView,
   type WorkGraph,
 } from '../contracts/index.ts';
-import { PAIR_SAME_CLASS_TEXT, RELEASE_FIX_SETTING_TEXT } from '../thin/prompt.ts';
+import {
+  PAIR_SAME_CLASS_TEXT,
+  RELEASE_FIX_SETTING_TEXT,
+  RELEASE_FRAME_FIX_TEXT,
+} from '../thin/prompt.ts';
 import { pairContinuedRecords } from './lead.ts';
 import { environmentGateFinding } from './review-code.ts';
 
@@ -98,6 +102,46 @@ export function briefCriteria(brief: string): string[] {
   return criteria.length
     ? criteria
     : ['Everything the release brief asks for works as the brief describes'];
+}
+
+const FRAME_HEADING =
+  /^#{1,6}\s*.*(не трогать|ограничени|рамк|frame|constraint|out of scope|вне рамок|не входит|готово,?\s+когда|done when|definition of done)/i;
+const FRAME_LINE =
+  /не трога|не меня|не лома|как (и )?раньше|как прежде|прежн(ее|ем|им) поведени|продолжа(ет|ют) работать|do not (touch|change|modify|break)|must not (touch|change|break)|keeps? working|unchanged|as before/i;
+
+/**
+ * Рамки постановки (alpha.85): пункты разделов «не трогать», «ограничения»,
+ * «Готово, когда» и строки, которые запрещают трогать область или требуют
+ * прежнего поведения. Не больше 12, каждая до 300 знаков. Это подсказка
+ * поручению исправлений; полные рамки reviewer выписывает из постановки сам.
+ */
+export function briefFrameConditions(brief: string): string[] {
+  const out: string[] = [];
+  const add = (text: string) => {
+    const t = text.replace(/\s+/g, ' ').trim();
+    if (t.length < 3 || out.includes(t)) return;
+    out.push(t.length > 300 ? t.slice(0, 297) + '...' : t);
+  };
+  let section = false;
+  for (const line of brief.split('\n')) {
+    if (/^#{1,6}\s/.test(line)) {
+      section = FRAME_HEADING.test(line.trim());
+      continue;
+    }
+    const item = ITEM.exec(line)?.[1]?.trim();
+    if (section && item) add(item);
+    else if (FRAME_LINE.test(line)) add(item ?? line);
+  }
+  return out.slice(0, 12);
+}
+
+/** Рамки постановок нынешнего выпуска репозитория из состояния (`release-brief`). */
+export function releaseFrameConditions(view: Pick<ExecutionView, 'local'>): string[] {
+  const done = view.local('lead', WORKSPACE_OWNER, 'log')?.release?.doneAt;
+  const briefs = (view.local('release-brief', WORKSPACE_OWNER, 'briefs')?.items ?? []).filter(
+    (b) => !done || b.at >= done,
+  );
+  return [...new Set(briefs.flatMap((b) => briefFrameConditions(b.text)))].slice(0, 12);
 }
 
 /** Предел цели поручения (`workOrderSchema.goal`) с запасом. */
@@ -229,12 +273,25 @@ const findingLine = (f: CodeReviewRecord['findings'][number], i: number) =>
  * gates — как у поручения выпуска; работа регистрируется после раунда и
  * потому — исправление выпуска (`work-seen.releaseFix`).
  */
-export function pairFixGraph(policy: ExecutionPolicy, record: CodeReviewRecord): WorkGraph {
+export function pairFixGraph(
+  policy: ExecutionPolicy,
+  record: CodeReviewRecord,
+  frame: readonly string[] = [],
+): WorkGraph {
   const repo = policy.repositories.find((r) => r.id === record.repositoryId)!;
   const findings = openBlocking(record);
   const key = short(record.id, 8);
   const head = `Release review round ${record.round} (on ${record.head.slice(0, 12)}) found ${findings.length} blocking defect${findings.length === 1 ? '' : 's'} in this release. Fix each of them in this repository; the next release review round checks every one of them again.`;
-  const notes = [RELEASE_FIX_SETTING_TEXT, PAIR_SAME_CLASS_TEXT].join('\n\n');
+  // Только блокирующие находки (заметки, в том числе «вне выпуска», — нет) и
+  // рамки постановки (alpha.85).
+  const notes = [
+    RELEASE_FIX_SETTING_TEXT,
+    PAIR_SAME_CLASS_TEXT,
+    RELEASE_FRAME_FIX_TEXT +
+      (frame.length
+        ? ' Frame conditions found in the brief:\n' + frame.map((x) => `- ${x}`).join('\n')
+        : ''),
+  ].join('\n\n');
   // Правила — до списка, находки обрезаются по одной без нижнего предела:
   // заголовок и правила входят в цель всегда, обрезка — только у списка.
   const room = GOAL_LIMIT - head.length - notes.length - 100;
@@ -315,7 +372,7 @@ export function pairRoundDecision(
   // Gate упал по окружению или инструменту: исполнитель его не исправит —
   // раунд решает ведущий (технический ремонт), а не поручение исправлений.
   if (findings.some((f) => environmentGateFinding(record.subject, f))) return { kind: 'none' };
-  const graph = pairFixGraph(policy, record);
+  const graph = pairFixGraph(policy, record, releaseFrameConditions(view));
   if (view.graph(graph.id)) return { kind: 'none' };
   // Владелец продолжил выпуск после остановки на этом раунде (`lead drive
   // --continue-round`): ещё одно поручение исправлений — только для него.

@@ -16,3 +16,7 @@ process.env.HARNESS_PROVIDER_BACKOFF_MS ??= '0';
 // каталог явно (`sweepControllerTemp({ base })`). Значение задаётся всегда, а не
 // только при отсутствии: внешнее `HARNESS_TEMP_SWEEP=on` не включает уборку в тестах.
 process.env.HARNESS_TEMP_SWEEP = 'off';
+
+// Уборка стеков docker состояния (alpha.85) в тестах выключена так же: тест
+// уборки передаёт docker явно (`teardownStacks({ docker })`).
+process.env.HARNESS_STACK_TEARDOWN = 'off';

@@ -20,6 +20,7 @@ import {
 } from '../contracts/index.ts';
 import type { Engine } from '../engine/engine.ts';
 import { gateBasis } from '../verification/applicability.ts';
+import { explicitPrerequisites } from '../verification/gate-scope.ts';
 import { GATES_RESULT_FILE, type checkGates } from './gates-check.ts';
 
 type Repo = ExecutionPolicy['repositories'][number];
@@ -176,4 +177,61 @@ export function releaseGatesProblems(
       : `цель ${repo.targetRef} репозитория ${repo.id} не читается — полный прогон gates на ней не проверить: исправьте targetRef или путь checkout, затем harness review-release`;
   }
   return out;
+}
+
+/**
+ * Каскад `not-run` (alpha.85): gate, не исполненный потому, что не прошла его
+ * явная предпосылка (`dependsOn`), — не своя находка: его держит провал
+ * предпосылки. Корни — непрошедшие gates, которых каскад не держит; у
+ * каждого — gates, которые он удержал (транзитивно, в порядке репозитория).
+ * Не исполненный по другой причине (потомки прежнего gate не остановлены) —
+ * корень, как прежде. Покрытые (`skipped-covered`) сюда не передаются.
+ */
+export function foldHeldBack(
+  repo: Pick<Repo, 'gates'>,
+  failed: readonly { gate: string; status: string }[],
+): { roots: string[]; held: Map<string, string[]> } {
+  const failedIds = new Set(failed.map((g) => g.gate));
+  const prerequisites = (id: string) => {
+    if (!repo.gates.some((g) => g.id === id)) return [];
+    try {
+      return explicitPrerequisites(repo.gates, id);
+    } catch {
+      return [];
+    }
+  };
+  const cascade = new Set(
+    failed
+      .filter((g) => g.status === 'not-run' && prerequisites(g.gate).some((p) => failedIds.has(p)))
+      .map((g) => g.gate),
+  );
+  const roots = failed.map((g) => g.gate).filter((id) => !cascade.has(id));
+  const held = new Map<string, string[]>(roots.map((r) => [r, []]));
+  for (const g of failed)
+    if (cascade.has(g.gate))
+      for (const p of prerequisites(g.gate))
+        if (held.has(p) && !held.get(p)!.includes(g.gate)) held.get(p)!.push(g.gate);
+  return { roots, held };
+}
+
+/** Команда gate — сценарий `check`/`test` менеджера пакетов (`pnpm test`, `npm run check`). */
+const packageCheckScript = (command: readonly string[]) => {
+  const [tool, ...rest] = command;
+  if (!tool || !/^(?:pnpm|npm|yarn|bun)$/.test(tool.split('/').at(-1) ?? '')) return false;
+  const args = rest[0] === 'run' ? rest.slice(1) : rest;
+  return args.length === 1 && (args[0] === 'check' || args[0] === 'test');
+};
+
+/**
+ * Gates прохода в чистом окружении ревью выпуска (alpha.85): явный
+ * `release.cleanEnvGates` (только объявленные gates репозитория) или по
+ * умолчанию — gates с ID `check`/`test` и gates, чья команда — сценарий
+ * `check`/`test` менеджера пакетов: собственные проверки проекта.
+ */
+export function cleanEnvGatesOf(policy: Pick<ExecutionPolicy, 'release'>, repo: Repo): string[] {
+  const explicit = policy.release?.cleanEnvGates;
+  if (explicit) return explicit.filter((id) => repo.gates.some((g) => g.id === id));
+  return repo.gates
+    .filter((g) => g.id === 'check' || g.id === 'test' || packageCheckScript(g.command))
+    .map((g) => g.id);
 }
