@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { leadDriveActive, markReleaseReview } from './detach.ts';
 import {
   executionDigest,
+  pairFlowOn,
   API_VERSION,
   HarnessError,
   WORKSPACE_OWNER,
@@ -1269,7 +1270,11 @@ export class Harness {
       graph.policyDigest !== executionDigest(this.policy) ||
       contextChanged
     ) {
-      if (this.policy.approvalMode === 'agent') {
+      if (this.policy.approvalMode === 'agent' && pairFlowOn(this.policy) && !context)
+        // Поток pair (alpha.84): ревью плана нет — постановка выпуска
+        // становится поручением исполнителя как есть; проверка — раунд выпуска.
+        this.engine.approve(graph.id, 'agent');
+      else if (this.policy.approvalMode === 'agent') {
         const record = await this.review({
           kind: 'plan',
           graph: input.graph,

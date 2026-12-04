@@ -33,8 +33,12 @@ export const DEFAULT_HARNESS_MODE: HarnessMode = 'light';
  * (работа исправлений по ревью выпуска продолжает ту же сессию); полный
  * прогон gates и независимое ревью — один раз, у выпуска. Только при
  * `harnessMode: thin`. Как и `harnessMode`, не входит в `executionDigest`.
+ * `pair` (0.1.0-alpha.84) — один исполнитель и цикл ревью выпуска: нить
+ * solo без координации вокруг неё — без сессии ведущего на старте
+ * настроенного репозитория, без ревью плана, без ревью и gates сдачи;
+ * находки выпуска возвращаются в ту же сессию исполнителя (`pairFlowOn`).
  */
-export const thinFlowSchema = z.enum(['works', 'solo']);
+export const thinFlowSchema = z.enum(['works', 'solo', 'pair']);
 export type ThinFlow = z.infer<typeof thinFlowSchema>;
 
 /** Путь границы записи: абсолютный или от домашнего каталога (`~/…`). */
@@ -265,6 +269,12 @@ export const releasePolicySchema = z.strictObject({
    * `review-release` называют, чего не хватает; `off` — шага нет.
    */
   docs: z.enum(['required', 'advisory', 'off']).optional(),
+  /**
+   * Предел раундов ревью выпуска потока pair (0.1.0-alpha.84): нет поля —
+   * `PAIR_RELEASE_ROUNDS` (4). Раунд сверх предела не запускается: драйвер
+   * останавливается и спрашивает владельца. Вне pair поле не действует.
+   */
+  maxRounds: z.number().int().min(1).max(20).optional(),
 });
 export type ReleasePolicy = z.infer<typeof releasePolicySchema>;
 

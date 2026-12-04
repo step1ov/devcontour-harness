@@ -147,7 +147,29 @@ export interface ReleaseContract {
    * тоже другой договор).
    */
   contract(at: { path: string; head: string }): Promise<{ prompt: string; digest: string }>;
+  /**
+   * Поток pair (alpha.84): сдачи шли без gates и ревью — раздел запроса
+   * (`PAIR_RELEASE_TEXT`) вместо «каждая работа прошла свои gates и ревью».
+   */
+  pair?: {
+    /** В выпуске есть чувствительная работа: второй проход строгий, как у ревью сдачи. */
+    strict: boolean;
+  };
 }
+
+/** Начало запроса ревью выпуска: в потоке pair (alpha.84) работы gates и ревью сдачи не проходили. */
+const RELEASE_HEAD =
+  'You independently review a release before it is declared done: the accepted target of all works of this release. Do not edit files. Every work already passed its own gates and per-attempt review; your job is';
+const PAIR_RELEASE_HEAD =
+  'You independently review a release before it is declared done: the accepted target of all works of this release. Do not edit files. Your job is';
+
+/**
+ * Ревью выпуска потока pair (alpha.84): у работ не было ни gates, ни ревью
+ * сдачи — раунд выпуска единственная проверка; классы дефектов, которые в
+ * других потоках ловит ревью сдачи, — пунктами чек-листа.
+ */
+export const PAIR_RELEASE_TEXT =
+  'Pair flow: the works of this release had no gates and no review at their handovers; the writer ran the gates itself, and this round (with the full gates run on head) is the only independent check of the code. Check these classes everywhere they apply, each instance a blocking finding with path and line: tests weakened by skips, `.only`, disabled assertions, mocked-out subjects or fallbacks that make a failing path pass; settings that silently fall back to a standard port, host or value when unset instead of failing or using the documented default; untrusted input (uploads, file contents and types, request bodies, query and path parameters, headers) used without decoding and validating it (type, size, format, content) on the server.';
 
 /** Роли, применимые к репозиторию: общие и свои роли репозитория. */
 const rolesOf = (policy: ExecutionPolicy, repositoryId: string) => [
@@ -401,7 +423,8 @@ export async function reviewBranch(
   const assemble = (angle?: string) =>
     [
       release
-        ? 'You independently review a release before it is declared done: the accepted target of all works of this release. Do not edit files. Every work already passed its own gates and per-attempt review; your job is the release as a whole against the RELEASE CONTRACT below: the orders and their acceptance criteria, the briefs, the owner answers and answer documents, and the deploy topology. Check that what the tests exercised is what production will run: production routing and environment (gateway/proxy configs, production env files, public URLs of media, uploads and API) must route every user-visible path the works added, not only the API port the tests called directly. A missing or inconsistent production route, env value or deploy step is a blocking finding. Report concrete findings with path, line, rule, consequence and evidence.'
+        ? (release.pair ? PAIR_RELEASE_HEAD : RELEASE_HEAD) +
+          ' the release as a whole against the RELEASE CONTRACT below: the orders and their acceptance criteria, the briefs, the owner answers and answer documents, and the deploy topology. Check that what the tests exercised is what production will run: production routing and environment (gateway/proxy configs, production env files, public URLs of media, uploads and API) must route every user-visible path the works added, not only the API port the tests called directly. A missing or inconsistent production route, env value or deploy step is a blocking finding. Report concrete findings with path, line, rule, consequence and evidence.'
         : 'You independently review an already written branch: code written outside the harness. Do not edit files. This is a technical review, not acceptance. Reject missing tests, weakened tests or checks, policy changes and unsafe changes. Report concrete findings with path, line, rule, consequence and evidence.',
       `Role: ${role}. Repository: ${repo.id}. Author: ${author}. Review subject round ${round}.`,
       `Base ${input.base} (${base}); merge base ${mergeBase}; head ${input.head} (${head}); ${commits} commits, ${names.length} files. The working directory is a detached checkout of head.`,
@@ -417,6 +440,7 @@ export async function reviewBranch(
         : '',
       delta ? releaseDeltaText(delta, last!.round) : '',
       contract?.prompt ?? '',
+      release?.pair ? PAIR_RELEASE_TEXT : '',
       release ? FAILURE_PATHS_RELEASE_TEXT : '',
       release ? RELEASE_REVIEW_COMPLETENESS_TEXT : '',
       release ? PLAIN_CHECKOUT_RELEASE_TEXT : '',
@@ -705,11 +729,14 @@ export async function reviewBranch(
                 lastFindings.find((f) => f.id === t.id)?.severity === 'blocking',
             );
             // Ревью выпуска не строгое (ревью alpha.83 S3): статическая
-            // пропущенная находка против одобрения — заметка.
+            // пропущенная находка против одобрения — заметка. Поток pair с
+            // чувствительной работой в выпуске (alpha.84) — строгое, как у
+            // ревью сдачи: другого ревью у такой работы нет.
             const merged = mergePasses(
               { approved: first.data.approved, findings: first.data.findings, reopened },
               parsed2.data,
               choice2.mode,
+              release?.pair?.strict ? { strict: true } : {},
             );
             response = {
               ...response,

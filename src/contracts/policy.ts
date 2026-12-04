@@ -33,6 +33,7 @@ import {
   uiGateSchema,
   writeGuardSchema,
   type HarnessMode,
+  type ThinFlow,
 } from './light.ts';
 import {
   reviewPassesPolicySchema,
@@ -801,7 +802,8 @@ export const executionDigest = (policy: ExecutionPolicy) =>
  * вне solo и при умолчании — undefined.
  */
 function soloSensitiveDigest(policy: ExecutionPolicy): string[] | undefined {
-  if (!soloFlowOn(policy)) return undefined;
+  // В pair (alpha.84) метки ревью сдачи не включают: согласований не касаются.
+  if (!soloFlowOn(policy) || pairFlowOn(policy)) return undefined;
   const passes = policy.review.passes;
   const labels = [
     ...new Set(
@@ -857,8 +859,41 @@ export const derivedApplicabilityOn = (policy: {
  */
 export const soloFlowOn = (policy: {
   harnessMode?: HarnessMode | undefined;
-  thinFlow?: 'works' | 'solo' | undefined;
-}): boolean => policy.harnessMode === 'thin' && policy.thinFlow === 'solo';
+  thinFlow?: ThinFlow | undefined;
+}): boolean =>
+  // Поток pair (alpha.84) — нить solo без координации вокруг неё: всё, что
+  // держит одну сессию исполнителя на репозиторий, у него то же.
+  policy.harnessMode === 'thin' && (policy.thinFlow === 'solo' || policy.thinFlow === 'pair');
+
+/**
+ * Поток pair тонкого режима (alpha.84): `harnessMode: thin` и `thinFlow:
+ * pair`. Нить solo (`soloFlowOn` в нём истинно) без координации вокруг
+ * исполнителя: без ревью плана, без ревью и gates сдачи при любых метках,
+ * находки выпуска — продолжением той же сессии; проверка — раунд выпуска.
+ */
+export const pairFlowOn = (policy: {
+  harnessMode?: HarnessMode | undefined;
+  thinFlow?: ThinFlow | undefined;
+}): boolean => policy.harnessMode === 'thin' && policy.thinFlow === 'pair';
+
+/** Предел раундов ревью выпуска потока pair по умолчанию (alpha.84, `release.maxRounds`). */
+export const PAIR_RELEASE_ROUNDS = 4;
+
+/** Действующий предел раундов ревью выпуска потока pair (alpha.84). */
+export const pairReleaseRounds = (policy: {
+  release?: { maxRounds?: number | undefined } | undefined;
+}): number => policy.release?.maxRounds ?? PAIR_RELEASE_ROUNDS;
+
+/**
+ * Gates на сдаче (alpha.84). Вне потока pair — всегда; в pair — нет при
+ * любых метках: исполнитель гоняет их сам, controller коммитит, а полный
+ * прогон gates и ревью — у раунда выпуска. Одно правило для сдачи
+ * (`thinFlow.verify`), приёмки движка и проверки у получателя.
+ */
+export const handoverGatesOn = (policy: {
+  harnessMode?: HarnessMode | undefined;
+  thinFlow?: ThinFlow | undefined;
+}): boolean => !pairFlowOn(policy);
 
 /**
  * Независимое ревью сдачи (alpha.81). Вне потока solo — всегда; в solo —
@@ -873,18 +908,46 @@ export const soloFlowOn = (policy: {
 export const handoverReviewOn = (
   policy: {
     harnessMode?: HarnessMode | undefined;
-    thinFlow?: 'works' | 'solo' | undefined;
+    thinFlow?: ThinFlow | undefined;
     review?: { passes?: ReviewPassesPolicy | undefined } | undefined;
   },
   labels: readonly string[] | undefined,
   releaseFix = false,
 ): boolean =>
   !soloFlowOn(policy) ||
-  (!releaseFix && sensitiveLabelOf(policy.review?.passes, labels) !== undefined);
+  // Поток pair (alpha.84, решение владельца): ревью сдачи нет при любых
+  // метках — чувствительность делает строже только опровержение выпуска.
+  (!pairFlowOn(policy) &&
+    !releaseFix &&
+    sensitiveLabelOf(policy.review?.passes, labels) !== undefined);
 
 /** Отказ `thinFlow: solo` вне тонкого режима (validate и doctor). */
 export const SOLO_OUTSIDE_THIN =
   'thinFlow: solo действует только в тонком режиме: задайте harnessMode: thin или уберите поле thinFlow';
+/** Отказ `thinFlow: pair` вне тонкого режима (validate и doctor, alpha.84). */
+export const PAIR_OUTSIDE_THIN =
+  'thinFlow: pair действует только в тонком режиме: задайте harnessMode: thin или уберите поле thinFlow';
+/** Отказ потока вне тонкого режима — по названию потока; поток works и нет поля — undefined. */
+export const flowOutsideThin = (policy: {
+  harnessMode?: HarnessMode | undefined;
+  thinFlow?: ThinFlow | undefined;
+}): string | undefined =>
+  policy.harnessMode === 'thin'
+    ? undefined
+    : policy.thinFlow === 'solo'
+      ? SOLO_OUTSIDE_THIN
+      : policy.thinFlow === 'pair'
+        ? PAIR_OUTSIDE_THIN
+        : undefined;
+/** Ревью выпуска не может быть советом в solo и pair (validate и doctor). */
+export const advisoryReleaseIssue = (policy: {
+  harnessMode?: HarnessMode | undefined;
+  thinFlow?: ThinFlow | undefined;
+  release?: { review?: 'required' | 'advisory' | undefined } | undefined;
+}): string | undefined =>
+  soloFlowOn(policy) && policy.release?.review === 'advisory'
+    ? `thinFlow: ${policy.thinFlow} требует обязательного ревью выпуска: ревью сдач в нём нет, и release.review: advisory оставил бы код без независимого ревью — уберите поле или задайте required`
+    : undefined;
 
 /** Действующий режим политики: нет поля — `light` (alpha.69). */
 export const harnessModeOf = (policy: { harnessMode?: HarnessMode | undefined }): HarnessMode =>
@@ -1331,15 +1394,11 @@ export function policyIssues(policy: ExecutionPolicy): Issue[] {
   const add = (code: ErrorCode, path: (string | number)[], message: string) =>
     issues.push({ code, path, message });
   const repos = new Map<string, Repo>();
-  if (policy.thinFlow === 'solo' && policy.harnessMode !== 'thin')
-    add('INVALID_INPUT', ['thinFlow'], SOLO_OUTSIDE_THIN);
-  // Ревью выпуска в solo — единственное независимое ревью кода (alpha.79).
-  if (soloFlowOn(policy) && policy.release?.review === 'advisory')
-    add(
-      'INVALID_INPUT',
-      ['release', 'review'],
-      'thinFlow: solo требует обязательного ревью выпуска: ревью сдач в нём нет, и release.review: advisory оставил бы код без независимого ревью — уберите поле или задайте required',
-    );
+  ((outside) => outside && add('INVALID_INPUT', ['thinFlow'], outside))(flowOutsideThin(policy));
+  // Ревью выпуска в solo и pair — единственное независимое ревью кода (alpha.79, alpha.84).
+  ((advisory) => advisory && add('INVALID_INPUT', ['release', 'review'], advisory))(
+    advisoryReleaseIssue(policy),
+  );
   // Нижняя граница предела gate не длиннее предела вызова: иначе одна
   // проверка законно переживала бы весь срок вызова, который её запустил.
   if (policy.gateTimeoutFloorMs !== undefined && policy.gateTimeoutFloorMs > policy.runTimeoutMs)

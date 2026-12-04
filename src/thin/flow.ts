@@ -18,6 +18,10 @@
 // (`handoverReviewOn`, alpha.81): её сдача проходит ревью, как в works; у
 // исправления выпуска (alpha.83) — нет при любых метках. Принятие дерево и сессии не
 // убирает — их продолжает следующая работа репозитория в выпуске (`thread.ts`).
+//
+// Поток pair (alpha.84, `thinFlow: pair`): нить solo, но на шаге 5 нет ни
+// gates, ни ревью сдачи при любых метках (`handoverGatesOn`,
+// `handoverReviewOn`): коммит, слияние на чистом checkout, требования и CAS.
 
 import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
@@ -34,7 +38,9 @@ import {
   type AttemptState,
   type RuntimeRequest,
   regressionAfterReview,
+  handoverGatesOn,
   handoverReviewOn,
+  pairFlowOn,
   sensitiveLabelOf,
   soloFlowOn,
 } from '../contracts/index.ts';
@@ -58,6 +64,7 @@ import {
   orderDiffText,
   setupText,
   regressionGatesText,
+  pairWriterText,
   resumePrompt,
   soloWriterText,
   THIN_WRITER_TEXT,
@@ -220,6 +227,17 @@ async function writer(
       kit.engine.read((v) => releaseFixMark(v, work.id)) ?? fix,
     );
   };
+  // Поток pair (alpha.84): gates и ревью сдачи нет — о дешёвых gates
+  // исправления и gates изменённой конфигурации текст молчит.
+  const pairText = () =>
+    pairWriterText(
+      t.thread,
+      repo.gates
+        .filter((g) => !gates.some((x) => x.id === g.id))
+        .map((g) => ({ id: g.id, command: g.command.map((a) => execution.redact(a)) })),
+      kit.engine.read((v) => releaseFixMark(v, work.id)) ??
+        kit.engine.read((v) => releaseFixHandover(v)),
+    );
   const full = prompt({
     work,
     attempt,
@@ -239,7 +257,7 @@ async function writer(
       ...(repo.generators?.length ? [generatorNote(repo.generators)!] : []),
       ...((names) => (names.length ? [attemptSecretsNote(names)] : []))(kit.secretNames(attempt)),
       ...kit.proposalNotes(work),
-      soloFlowOn(kit.policy) ? soloText() : THIN_WRITER_TEXT,
+      pairFlowOn(kit.policy) ? pairText() : soloFlowOn(kit.policy) ? soloText() : THIN_WRITER_TEXT,
       ...(regression.length ? [regressionGatesText(regression)] : []),
       ...(merged ? [mergeText(merged)] : []),
       ...(setupError ? [setupText(setupError)] : []),
@@ -501,6 +519,36 @@ async function verify(
   h.rearm();
   const execution = kit.environment(at, 'integration', cwd);
   const from = await mergeBase(cwd, target, candidate);
+  // Поток pair (alpha.84, `handoverGatesOn`): gates на сдаче нет при любых
+  // метках — исполнитель гоняет их сам, controller коммитит и сливает;
+  // полный прогон gates и ревью — у раунда выпуска. Остаются требования и
+  // проверки потребителей (gates другого репозитория, окружение — только ради них).
+  if (!handoverGatesOn(kit.policy)) {
+    if (at.consumers?.length)
+      await thinEnvironment(
+        kit,
+        {
+          attempt: at,
+          repo,
+          cwd,
+          dir: join(artifacts, 'integration'),
+          stage: 'integration',
+          execution,
+          signal,
+          base: target,
+        },
+        () => kit.consumers(at, cwd, sha, artifacts, signal),
+      );
+    kit.requirements(at, work, repoPath, cwd, sha, 'integration');
+    if (
+      (await git(cwd, 'rev-parse', 'HEAD')) !== sha ||
+      (await git(cwd, 'status', '--porcelain', '--untracked-files=no'))
+    )
+      throw new Error('Очистка окружения изменила проверенный код');
+    signal.throwIfAborted();
+    await kit.promote(at, work, repo, sha, target);
+    return sha;
+  }
   await thinEnvironment(
     kit,
     {

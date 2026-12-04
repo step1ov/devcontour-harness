@@ -26,6 +26,8 @@ import {
   INPUT_SOURCE_KIND,
   digestOf,
   harnessModeOf,
+  pairFlowOn,
+  sensitiveLabelOf,
 } from '../contracts/index.ts';
 import { requestsOf } from '../engine/input-requests.ts';
 import { releaseBaseSha } from '../engine/runner.ts';
@@ -343,8 +345,34 @@ export async function reviewRelease(
         const c = await releaseContract(ctx, repo.id, path, sha);
         return { prompt: c.prompt, digest: c.digest };
       },
+      // Поток pair (alpha.84): ревью сдачи не было — чувствительная работа
+      // выпуска делает строгим второй проход ревью выпуска.
+      ...(pairFlowOn(ctx.policy)
+        ? { pair: { strict: ctx.engine.read((v) => sensitiveRelease(v, ctx.policy, repo.id)) } }
+        : {}),
     },
   );
+}
+
+/**
+ * Есть ли в нынешнем выпуске репозитория (попытки после прежнего `release
+ * done`) работа с чувствительной меткой (`review.passes.sensitiveLabels`).
+ */
+export function sensitiveRelease(
+  view: ExecutionView,
+  policy: ExecutionPolicy,
+  repositoryId: string,
+): boolean {
+  const done = view.local('lead', WORKSPACE_OWNER, 'log')?.release?.doneAt;
+  return view
+    .works()
+    .filter(
+      (w) =>
+        w.order.repositoryId === repositoryId &&
+        w.status !== 'cancelled' &&
+        (!done || view.attempts(w.id).some((a) => a.startedAt > done)),
+    )
+    .some((w) => sensitiveLabelOf(policy.review.passes, w.order.labels) !== undefined);
 }
 
 const RELEASE_DOCS_CHECK_BASE =

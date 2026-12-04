@@ -6,8 +6,10 @@ import {
   codeReview,
   HarnessError,
   harnessModeOf,
-  policyIssues,
-  SOLO_OUTSIDE_THIN,
+  advisoryReleaseIssue,
+  flowOutsideThin,
+  pairFlowOn,
+  pairReleaseRounds,
   soloFlowOn,
   hostEnvironment,
   STATE_VERSION,
@@ -412,16 +414,16 @@ export async function doctor(
   if (contractBudget) notes.push(contractBudget);
   if (noBudget) warnings.push(noBudget);
   if (policy) warnings.push(...thinModeWarnings(policy, capsOf));
-  // Поток solo вне тонкого режима (alpha.79) — отказ, как у validate.
-  if (policy?.thinFlow === 'solo' && harnessModeOf(policy) !== 'thin')
-    problems.push(SOLO_OUTSIDE_THIN);
-  // В solo ревью выпуска — единственное независимое ревью (те же отказы, что у validate).
-  if (policy && soloFlowOn(policy))
-    problems.push(
-      ...policyIssues(policy)
-        .filter((i) => i.path.join('.') === 'release.review')
-        .map((i) => i.message),
-    );
+  // Поток solo или pair вне тонкого режима (alpha.79, alpha.84) — отказ, как у validate.
+  if (policy && harnessModeOf(policy) !== 'thin') {
+    const outside = flowOutsideThin(policy);
+    if (outside) problems.push(outside);
+  }
+  // В solo и pair ревью выпуска — единственное независимое ревью (те же отказы, что у validate).
+  if (policy) {
+    const advisory = advisoryReleaseIssue(policy);
+    if (advisory) problems.push(advisory);
+  }
   if (policy && harnessModeOf(policy) !== 'thin') {
     const r = recoveryPolicyOf(policy);
     if (r.enabled && r.diagnoseAfter >= policy.maxAttempts)
@@ -750,9 +752,11 @@ export function modeReport(policy: ExecutionPolicy) {
     : 'There is no write boundary (isolation.mode: none or writeGuard.off): the writer and gates can write anywhere';
   const line =
     mode === 'thin'
-      ? (soloFlowOn(policy)
-          ? 'режим: тонкий, поток solo (harnessMode: thin, thinFlow: solo, alpha.79) — окружение облегчённого, одна работа и одна сессия исполнителя на репозиторий за выпуск, сдача — свои быстрые gates на чистом checkout цели без ревью сдачи (кроме чувствительных работ, review.passes.sensitiveLabels); полный прогон gates и ревью — у выпуска; поток works — убрать поле thinFlow. '
-          : 'режим: тонкий (harnessMode: thin, alpha.73, поток works) — окружение облегчённого, одна сессия исполнителя на работу, сдача на чистом checkout цели и одно ревью; поток solo — thinFlow: solo; облегчённый — убрать поле harnessMode. ') +
+      ? (pairFlowOn(policy)
+          ? `режим: тонкий, поток pair (harnessMode: thin, thinFlow: pair, alpha.84) — нить solo без координации: настроенный репозиторий — исполнитель сразу по постановке выпуска (lead drive --brief) без сессии ведущего и ревью плана; сдача — коммит и слияние без gates и ревью сдачи при любых метках (исполнитель гоняет gates сам); полный прогон gates и ревью — у выпуска, находки — в ту же сессию исполнителя; не больше ${pairReleaseRounds(policy)} раундов выпуска (release.maxRounds). `
+          : soloFlowOn(policy)
+            ? 'режим: тонкий, поток solo (harnessMode: thin, thinFlow: solo, alpha.79) — окружение облегчённого, одна работа и одна сессия исполнителя на репозиторий за выпуск, сдача — свои быстрые gates на чистом checkout цели без ревью сдачи (кроме чувствительных работ, review.passes.sensitiveLabels); полный прогон gates и ревью — у выпуска; поток works — убрать поле thinFlow. '
+            : 'режим: тонкий (harnessMode: thin, alpha.73, поток works) — окружение облегчённого, одна сессия исполнителя на работу, сдача на чистом checkout цели и одно ревью; поток solo — thinFlow: solo; облегчённый — убрать поле harnessMode. ') +
         guardLine
       : mode === 'light'
         ? `режим: облегчённый${byDefault ? ' (по умолчанию)' : ''}; строгий — \`harnessMode: strict\` (решение владельца: чужой код или секреты production). ` +
@@ -760,9 +764,11 @@ export function modeReport(policy: ExecutionPolicy) {
         : 'режим: строгий (harnessMode: strict, заморожен — может быть убран после следующих пилотов); облегчённый — убрать поле harnessMode';
   const lineEn =
     mode === 'thin'
-      ? (soloFlowOn(policy)
-          ? 'mode: thin, solo flow (harnessMode: thin, thinFlow: solo, alpha.79) — light environment, one work and one writer session per repository for the release, a handover runs its fast gates on a clean checkout of the target with no handover review (except sensitive works, review.passes.sensitiveLabels); the full gates and the review run at release; works flow — remove the thinFlow field. '
-          : 'mode: thin (harnessMode: thin, alpha.73, works flow) — light environment, one writer session per work, handover verified on a clean checkout of the target and one review; solo flow — thinFlow: solo; light — remove the harnessMode field. ') +
+      ? (pairFlowOn(policy)
+          ? `mode: thin, pair flow (harnessMode: thin, thinFlow: pair, alpha.84) — the solo thread without coordination: a set-up repository starts the writer straight from the release brief (lead drive --brief) with no lead session and no plan review; a handover is committed and merged with no gates and no handover review whatever the labels (the writer runs the gates itself); the full gates and the review run at release, findings go back to the same writer session; at most ${pairReleaseRounds(policy)} release rounds (release.maxRounds). `
+          : soloFlowOn(policy)
+            ? 'mode: thin, solo flow (harnessMode: thin, thinFlow: solo, alpha.79) — light environment, one work and one writer session per repository for the release, a handover runs its fast gates on a clean checkout of the target with no handover review (except sensitive works, review.passes.sensitiveLabels); the full gates and the review run at release; works flow — remove the thinFlow field. '
+            : 'mode: thin (harnessMode: thin, alpha.73, works flow) — light environment, one writer session per work, handover verified on a clean checkout of the target and one review; solo flow — thinFlow: solo; light — remove the harnessMode field. ') +
         guardLineEn
       : mode === 'light'
         ? `mode: light${byDefault ? ' (default)' : ''}; strict — \`harnessMode: strict\` (owner's decision: untrusted code or production secrets). ` +

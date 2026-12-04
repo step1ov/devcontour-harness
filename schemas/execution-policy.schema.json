@@ -3032,7 +3032,8 @@
       "type": "string",
       "enum": [
         "works",
-        "solo"
+        "solo",
+        "pair"
       ]
     },
     "writeGuard": {
@@ -3134,6 +3135,11 @@
             "advisory",
             "off"
           ]
+        },
+        "maxRounds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
         }
       },
       "additionalProperties": false

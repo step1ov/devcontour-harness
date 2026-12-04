@@ -175,7 +175,7 @@ export interface InitOptions {
   /** Режим harness новой политики (`--harness-mode`, alpha.69); нет — облегчённый. */
   harnessMode?: 'light' | 'strict' | 'thin';
   /** Поток тонкого режима (`init --thin-flow`, alpha.79): только с `harnessMode: thin`. */
-  thinFlow?: 'works' | 'solo';
+  thinFlow?: 'works' | 'solo' | 'pair';
   env?: NodeJS.ProcessEnv;
   probe?: ToolProbe;
 }

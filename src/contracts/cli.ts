@@ -861,7 +861,7 @@ export const cliCommands = {
         value: 'text',
         required: false,
         description:
-          'Поток тонкого режима новой политики (alpha.79), только с --harness-mode thin: works — по умолчанию (3–5 работ, ревью на каждой сдаче); solo — одна работа и одна сессия исполнителя на репозиторий за выпуск, сдача без ревью, полный прогон и ревью у выпуска (thinFlow: solo)',
+          'Поток тонкого режима новой политики (alpha.79), только с --harness-mode thin: works — по умолчанию (3–5 работ, ревью на каждой сдаче); solo — одна работа и одна сессия исполнителя на репозиторий за выпуск, сдача без ревью, полный прогон и ревью у выпуска (thinFlow: solo); pair (alpha.84) — нить solo без сессии ведущего на старте настроенного репозитория, без ревью плана, без ревью и gates сдачи, находки выпуска — в ту же сессию исполнителя (thinFlow: pair)',
       },
       {
         name: '--recovery',
@@ -2087,6 +2087,20 @@ export const cliCommands = {
         required: false,
         description:
           'Каталог журналов: session-N.prompt.md, session-N.out (stdout), session-N.err (stderr)',
+      },
+      {
+        name: '--brief',
+        value: 'path',
+        required: false,
+        description:
+          'Только thinFlow: pair (alpha.84): постановка выпуска. Работ в состоянии нет, репозиторий один и настроен (test gate, doctor без problems) — драйвер сам регистрирует поручение по постановке (критерии — из её раздела Acceptance или пунктов списков) в .harness/work рядом с политикой и запускает run --detach без сессии ведущего и ревью плана; smoke --writer-probe идёт параллельно, его провал снимает run и будит ведущего. Иначе (первая настройка) — ведущий, как обычно',
+      },
+      {
+        name: '--owner-answers',
+        value: 'path',
+        required: false,
+        description:
+          'Только с --brief: ответы владельца на вопросы о постановке — в цель поручения и в постановку выпуска',
       },
     ],
     refusals: ['NOT_FOUND', 'INVALID_INPUT'],

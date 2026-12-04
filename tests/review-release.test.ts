@@ -1497,3 +1497,79 @@ test('alpha.83: refute — статическая пропущенная нах�
   assert.doesNotMatch(rejected.summary, /No blocking findings/, 'не сводка одобрения');
   assert.match(rejected.summary, /web\/id\.ts:3: crypto\.randomUUID по HTTP/);
 });
+
+// alpha.84: поток pair — у работ не было gates и ревью сдачи. Запрос ревью
+// выпуска это говорит и называет классы дефектов ревью сдачи; чувствительная
+// работа выпуска делает второй проход строгим (статическая пропущенная
+// находка против одобрения — блокирующая, как у ревью сдачи).
+test('alpha.84: pair — запрос ревью выпуска без «работы прошли ревью», с классами ревью сдачи; чувствительная работа — строгий второй проход', async () => {
+  const missed = {
+    message: 'upload accepted without checking the file type',
+    path: 'src/media.js',
+    line: 1,
+    rule: 'untrusted-input',
+    evidence: 'no type check',
+    command: null,
+  };
+  const run = async (labels?: string[], flow: 'pair' | 'solo' = 'pair') => {
+    const f = fixture((p) => {
+      p.harnessMode = 'thin';
+      p.thinFlow = flow;
+    });
+    const g = graphOf({ w: [] });
+    if (labels) (g.orders[0] as { labels?: string[] }).labels = labels;
+    ready(f.engine, g);
+    const a = f.engine.claim('c1')!;
+    f.engine.phase(a.id, a.token, 'running', { baseSha: f.base });
+    f.engine.phase(a.id, a.token, 'verifying', { candidateSha: f.head });
+    f.engine.phase(a.id, a.token, 'integrating', { integrationSha: f.head });
+    if (flow === 'solo')
+      for (const kind of ['test', 'review'] as const)
+        f.engine.evidence(a.id, a.token, {
+          kind,
+          phase: 'integration',
+          sha: f.head,
+          gate: kind === 'test' ? 'unit' : 'independent-review',
+          passed: true,
+          command: ['x'],
+          exitCode: 0,
+          log: '',
+          digest: digestOf(kind),
+          summary: 'ok',
+          ...(kind === 'review' ? { findings: [] } : {}),
+        });
+    f.engine.finish(a.id, a.token, f.head);
+    f.scenario({
+      reviewer: [
+        { ...verdict(true, { summary: 'No blocking findings established' }), recordPrompt: true },
+        verdict(true, { summary: 'No blocking findings established' }),
+      ],
+      refuter: { result: { summary: 'пропущено', verdicts: [], missed: [missed] } },
+    });
+    const record = await f.review();
+    return { record, prompt: recordedPrompt(f.scenarioPath, 'reviewer', 0) };
+  };
+  const plain = await run();
+  assert.match(plain.prompt, /Pair flow: the works of this release had no gates and no review/);
+  assert.match(plain.prompt, /tests weakened by skips/);
+  assert.match(plain.prompt, /silently fall back to a standard port/);
+  assert.match(plain.prompt, /without decoding and validating it/);
+  assert.doesNotMatch(plain.prompt, /Every work already passed its own gates/);
+  assert.equal(plain.record.approved, true, 'обычная работа pair: статическая находка — заметка');
+  assert.equal(plain.record.passes?.advisory, 1);
+  const sensitive = await run(['auth']);
+  assert.equal(
+    sensitive.record.approved,
+    false,
+    'чувствительная работа pair: строгий второй проход',
+  );
+  assert.equal(sensitive.record.passes?.missed, 1);
+  // solo: запрос прежний, второй проход ревью выпуска не строгий и с меткой.
+  const solo = await run(['auth'], 'solo');
+  assert.match(
+    solo.prompt,
+    /Every work already passed its own gates and per-attempt review; your job is/,
+  );
+  assert.doesNotMatch(solo.prompt, /Pair flow/);
+  assert.equal(solo.record.approved, true);
+});
