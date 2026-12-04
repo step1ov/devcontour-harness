@@ -441,17 +441,22 @@ async function agentTeardown(
   const env = input.env ?? process.env;
   if (!input.docker && stackTeardownDisabled(env))
     return { projects: [], note: 'уборка стеков docker выключена (HARNESS_STACK_TEARDOWN=off)' };
-  const report = await teardownStateStacks(agentStackScope(input.stateDir, loopId), {
-    env,
-    ...(input.docker ? { docker: input.docker } : {}),
-    busy: !!activeReleaseReview(input.stateDir),
-    log,
-  }).catch((error: unknown) => ({
-    ok: false,
-    removed: [],
-    kept: [],
-    errors: [error instanceof Error ? error.message : String(error)],
-  }));
+  // Сбой уборки (и разбора области) выход драйвера не меняет: заметка в записи цикла.
+  const report = await Promise.resolve()
+    .then(() =>
+      teardownStateStacks(agentStackScope(input.stateDir, loopId), {
+        env,
+        ...(input.docker ? { docker: input.docker } : {}),
+        busy: !!activeReleaseReview(input.stateDir),
+        log,
+      }),
+    )
+    .catch((error: unknown) => ({
+      ok: false,
+      removed: [],
+      kept: [],
+      errors: [error instanceof Error ? error.message : String(error)],
+    }));
   if (!report)
     return {
       projects: [],
