@@ -54,6 +54,9 @@ export function scopeTestTemp({ parent = tmpdir(), env = process.env, warn = con
   env.TMPDIR = dir;
   env.TMP = dir;
   env.TEMP = dir;
+  // Roots of the controller (`hx-<hash>-<uid>`) go to /tmp in production;
+  // the scope gets them too (src/environment/controller-temp.ts).
+  env.HARNESS_CONTROLLER_TEMP_BASE = dir;
   globalThis[scoped] = dir;
   process.once('exit', () => {
     if (keepTestTemp(env)) warn(`HARNESS_KEEP_TEST_TMP=1: test temporary files kept in ${dir}`);

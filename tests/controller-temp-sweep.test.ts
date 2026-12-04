@@ -21,6 +21,8 @@ import { join } from 'node:path';
 import {
   CONTROLLER_TEMP_MARKER,
   controllerTemp,
+  controllerTempBase,
+  controllerTempRoot,
   sweepControllerTemp,
 } from '../src/environment/controller-temp.ts';
 import { approve, implement, setup } from './runner-fixture.ts';
@@ -328,4 +330,25 @@ test('ревью alpha.83: метки умерших процессов убир
     'своя метка убрана при выходе',
   );
   assert.ok(existsSync(join(path, CONTROLLER_TEMP_MARKER)));
+});
+
+test('alpha.84: корни controller тестового процесса — в его временном каталоге, а не в системном /tmp; без явного каталога — /tmp', () => {
+  const state = join(tmpdir(), 'state-a84');
+  const root = controllerTempRoot(state);
+  // Путь проверяется до создания: без исправления корень появился бы в /tmp.
+  assert.ok(root.startsWith(tmpdir() + '/'), root);
+  controllerTemp.use(state);
+  try {
+    assert.equal(controllerTemp.dir(), root);
+    assert.ok(existsSync(join(root, CONTROLLER_TEMP_MARKER)));
+    assert.ok(!existsSync(join('/tmp', root.split('/').pop()!)), 'в /tmp ничего нет');
+  } finally {
+    controllerTemp.useDir(undefined);
+  }
+  // Боевой процесс (переменной нет) и относительный путь — прежний `/tmp`.
+  if (process.platform !== 'win32') {
+    assert.equal(controllerTempBase({}), '/tmp');
+    assert.equal(controllerTempBase({ HARNESS_CONTROLLER_TEMP_BASE: 'relative' }), '/tmp');
+    assert.equal(controllerTempBase({ HARNESS_CONTROLLER_TEMP_BASE: '/x/y' }), '/x/y');
+  }
 });

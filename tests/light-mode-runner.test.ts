@@ -333,9 +333,13 @@ test('каталог controller короткий (сокеты unix) и закр
   const { controllerTempRoot, controllerTemp } =
     await import('../src/environment/controller-temp.ts');
   const deep = join(tmpdir(), 'a'.repeat(120), 'state');
-  const root = controllerTempRoot(deep);
-  const sock = join(root, 'dc-gate-AbCdEf', 'srt-XXXXXX', 's12345678.sock');
+  // Длина — у корня под системным `/tmp` (без каталога тестов, alpha.84);
+  // создаётся корень под временным каталогом этого тестового процесса.
+  const production = controllerTempRoot(deep, {});
+  const sock = join(production, 'dc-gate-AbCdEf', 'srt-XXXXXX', 's12345678.sock');
   assert.ok(sock.length < 90, `${sock.length}: ${sock}`);
+  const root = controllerTempRoot(deep);
+  assert.ok(root.startsWith(tmpdir() + '/'), root);
   controllerTemp.useDir(root);
   try {
     assert.equal(controllerTemp.dir(), root);
