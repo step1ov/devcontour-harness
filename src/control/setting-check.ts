@@ -93,9 +93,11 @@ const notPlace = (path: string) =>
 /** Файл окружения (`.env`, `.env.local`, `prod.env`): не код продукта. */
 const isEnvFile = (path: string) =>
   /^(?:\.env(?:\..+)?|.+\.env)$/i.test(path.split('/').at(-1) ?? '');
-/** Документация: не код продукта. */
-const isDoc = (path: string) =>
-  /\.(?:md|mdx|markdown|rst|txt|adoc)$/i.test(path) || /(?:^|\/)docs?\//i.test(path);
+/**
+ * Документация: не код продукта — каталог `docs/` корня и файлы
+ * `*.md`/`*.mdx`/`*.rst` (каталог `docs` внутри кода — код: ревью B-S8).
+ */
+const isDoc = (path: string) => /\.(?:md|mdx|rst)$/i.test(path) || /^docs\//i.test(path);
 /** Dockerfile: настройка образа, не код продукта. */
 const isDockerfile = (path: string) =>
   /(?:^|\/)(?:[^/]*\.)?Dockerfile(?:\.[^/]*)?$|\.dockerfile$/i.test(path);
@@ -168,37 +170,39 @@ async function grepKeys(
   rev: string,
   keys: readonly string[],
   paths: readonly string[] = [],
+  ignoreCase = false,
 ): Promise<Map<string, Set<string>>> {
   const out = new Map<string, Set<string>>();
   if (!keys.length) return out;
   let text: string;
   try {
     text = // Разбор вывода — `<rev>:<путь>:<ПЕРЕМЕННАЯ>`: номера строк, колонки и
-    // цвет из настроек git пользователя его ломали бы.
-    (
-      await rawGit(repo, [
-        '-c',
-        'grep.lineNumber=false',
-        '-c',
-        'grep.column=false',
-        '-c',
-        'color.grep=never',
-        '-c',
-        'core.quotePath=false',
-        'grep',
-        '--no-line-number',
-        '--no-column',
-        '--no-color',
-        '-I',
-        '-o',
-        '-w',
-        '-F',
-        ...keys.flatMap((k) => ['-e', k]),
-        rev,
-        '--',
-        ...(paths.length ? paths.map((p) => `:(literal)${p}`) : ['.']),
-      ])
-    ).toString('utf8');
+      // цвет из настроек git пользователя его ломали бы.
+      (
+        await rawGit(repo, [
+          '-c',
+          'grep.lineNumber=false',
+          '-c',
+          'grep.column=false',
+          '-c',
+          'color.grep=never',
+          '-c',
+          'core.quotePath=false',
+          'grep',
+          '--no-line-number',
+          '--no-column',
+          '--no-color',
+          '-I',
+          '-o',
+          '-w',
+          '-F',
+          ...(ignoreCase ? ['-i'] : []),
+          ...keys.flatMap((k) => ['-e', k]),
+          rev,
+          '--',
+          ...(paths.length ? paths.map((p) => `:(literal)${p}`) : ['.']),
+        ])
+      ).toString('utf8');
   } catch {
     // Код 1 — совпадений нет; иной отказ — сверка пропускается тем же путём.
     return out;
@@ -215,6 +219,42 @@ async function grepKeys(
     set.add(key);
   }
   return out;
+}
+
+/**
+ * Варианты имени переменной в коде продукта (ревью B-S8): само имя (поиск —
+ * без учёта регистра: поле `database_url` настроек читает `DATABASE_URL`) и
+ * имя без одного первого сегмента (`APP_DATABASE_URL` → `database_url`:
+ * префикс настроек).
+ */
+export const settingKeyVariants = (key: string): string[] => {
+  // Остаток — сам из двух сегментов и не короче 4: `RABBITMQ_USER` не
+  // сводится к общему слову `user`.
+  const rest = key.includes('_') ? key.slice(key.indexOf('_') + 1) : '';
+  return [key, ...(rest.length >= 4 && rest.includes('_') ? [rest] : [])];
+};
+
+/**
+ * Переменные `keys`, которые читает код продукта на `rev`: имя целым словом,
+ * без учёта регистра или без одного префикса (`settingKeyVariants`).
+ */
+async function productReadKeys(
+  repo: string,
+  rev: string,
+  keys: readonly string[],
+): Promise<Set<string>> {
+  const variants = new Map<string, string[]>();
+  for (const k of keys)
+    for (const v of settingKeyVariants(k)) {
+      const lower = v.toLowerCase();
+      variants.set(lower, [...(variants.get(lower) ?? []), k]);
+    }
+  const found = await grepKeys(repo, rev, [...variants.keys()], [], true);
+  const read = new Set<string>();
+  for (const [path, set] of found)
+    if (productCodeFile(path))
+      for (const m of set) for (const k of variants.get(m.toLowerCase()) ?? []) read.add(k);
+  return read;
 }
 
 /**
@@ -242,12 +282,8 @@ export async function settingMisses(
   const productReads = async (keys: string[]) => {
     const unknown = keys.filter((k) => !readCache.has(k));
     if (unknown.length) {
-      const found = await grepKeys(repo, head, unknown);
-      for (const k of unknown)
-        readCache.set(
-          k,
-          [...found].some(([path, set]) => set.has(k) && productCodeFile(path)),
-        );
+      const read = await productReadKeys(repo, head, unknown);
+      for (const k of unknown) readCache.set(k, read.has(k));
     }
     return keys.filter((k) => readCache.get(k));
   };
@@ -328,9 +364,9 @@ export async function settingMissOpen(
     const keys = src === undefined ? undefined : settingKeys(source, src);
     if (!keys?.has(key)) return { open: false, basis: `${key} is no longer set in ${source}` };
   }
-  // Код продукта её не читает (alpha.85) — закрыта: такая переменная не находка.
-  const found = await grepKeys(repo, head, [key]);
-  if (![...found].some(([path, set]) => set.has(key) && productCodeFile(path)))
+  // Код продукта её не читает (alpha.85) — закрыта: такая переменная не
+  // находка. Чтение без учёта регистра или без префикса — тоже чтение.
+  if (!(await productReadKeys(repo, head, [key])).has(key))
     return { open: false, basis: `${key} is not read by product code at head` };
   return { open: true };
 }

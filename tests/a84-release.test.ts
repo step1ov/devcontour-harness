@@ -25,6 +25,7 @@ import {
   settingMissMessage,
   settingMissOpen,
   settingMissSource,
+  settingKeyVariants,
   settingMisses,
 } from '../src/control/setting-check.ts';
 
@@ -571,6 +572,27 @@ test('alpha.85 R4: настройка нужна везде, только есл
       ),
       /not read by product code at head/,
     );
+    // Ревью B-S8: чтение через отображение имён — без учёта регистра и без
+    // одного префикса (`APP_` настроек) — тоже чтение: находка, и пересверка
+    // её не закрывает как «не читается».
+    const mapped = r.commit({
+      'compose.yml': compose(
+        '  search:\n    environment:\n      - APP_SEARCH_INDEX_URL=${APP_SEARCH_INDEX_URL}\n',
+      ),
+      'src/features/docs/settings.py': 'search_index_url: str\n',
+    });
+    assert.deepEqual(
+      (await settingMisses(r.root, from, mapped)).map((m) => m.key),
+      ['APP_SEARCH_INDEX_URL', 'APP_SEARCH_INDEX_URL', 'APP_SEARCH_INDEX_URL'],
+      'каталог docs внутри кода — код продукта',
+    );
+    assert.deepEqual(
+      await settingMissOpen(r.root, mapped, 'APP_SEARCH_INDEX_URL', '.env.example', 'compose.yml'),
+      { open: true },
+    );
+    assert.equal(productCodeFile('src/features/docs/handler.ts'), true);
+    assert.equal(productCodeFile('docs/api/handler.ts'), false);
+    assert.deepEqual(settingKeyVariants('RABBITMQ_USER'), ['RABBITMQ_USER']);
   } finally {
     r.done();
   }
