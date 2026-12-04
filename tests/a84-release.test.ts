@@ -40,19 +40,19 @@ test('alpha.84 B3: тот же путь и строки в пределах 3 �
   // Первый проход — абзац, второй — заголовок в одну фразу: похожесть слов
   // низкая, место то же.
   const paragraph =
-    'The shared HTML test helper now requires the acceptance environment unconditionally: plain HTTP site tests fail on a machine without the compose project, which breaks the fast suite contract described in the README.';
-  const title = 'Site HTTP tests now always need acceptance env.';
+    'The shared page helper now always starts the full service stack, so the quick unit suite cannot run on a machine without containers, which contradicts the setup guide.';
+  const title = 'Quick suite needs containers now.';
   const { all, added } = mergeFirstPassFindings(
     's',
     [
       f({
-        path: 'apps/web/test/support/html.mjs',
+        path: 'web/test/helpers/page.mjs',
         line: 17,
         rule: 'test-rigor',
         message: paragraph,
       }),
     ],
-    [f({ path: './apps/web/test/support/html.mjs', line: 19, rule: 'fast-suite', message: title })],
+    [f({ path: './web/test/helpers/page.mjs', line: 19, rule: 'fast-suite', message: title })],
   );
   assert.equal(all.length, 1);
   assert.equal(added, 0);
@@ -149,7 +149,7 @@ test('alpha.84 B4: имена источников и переменные ис�
   for (const p of [
     '.env.example',
     'apps/a/env.example',
-    'admin.env.example',
+    'console.env.example',
     '.env.production.example',
   ])
     assert.ok(isEnvExample(p), p);
@@ -182,25 +182,25 @@ test('alpha.84 B4: добавленная переменная — пропус�
   const r = repo();
   try {
     const from = r.commit({
-      'apps/admin/.env.example': env(KEYS),
-      'apps/admin/env.example': env(KEYS),
+      'apps/console/.env.example': env(KEYS),
+      'apps/console/env.example': env(KEYS),
       // Генератор окружения: все 5 — место.
-      'scripts/worktrees/environment.mjs': `export const admin = { ${KEYS.map((k) => `${k}: 1`).join(', ')} };\n`,
+      'scripts/worktrees/environment.mjs': `export const consoleApp = { ${KEYS.map((k) => `${k}: 1`).join(', ')} };\n`,
       // 4 из 5 = 80 % — место.
       'docs/setup.md': KEYS.slice(0, 4).join(', ') + '\n',
       // 3 из 5 — не место.
       'README.md': KEYS.slice(0, 3).join(', ') + '\n',
       // Тест со всеми переменными — не место.
-      'apps/admin/test/env.test.ts': KEYS.join('\n') + '\n',
-      'apps/admin/src/env.spec.ts': KEYS.join('\n') + '\n',
+      'apps/console/test/env.test.ts': KEYS.join('\n') + '\n',
+      'apps/console/src/env.spec.ts': KEYS.join('\n') + '\n',
       // Семейство меньше 4 переменных — не выводится.
       'apps/tiny/.env.example': env(['ONE_KEY', 'TWO_KEY', 'SIX_KEY']),
       'apps/tiny/env.example': env(['ONE_KEY', 'TWO_KEY', 'SIX_KEY']),
     });
     const head = r.commit({
-      'apps/admin/.env.example': env([...KEYS, 'CLIENT_API_INTERNAL_URL']),
-      'apps/admin/env.example': env([...KEYS, 'CLIENT_API_INTERNAL_URL']),
-      'docs/setup.md': KEYS.slice(0, 4).join(', ') + ', CLIENT_API_INTERNAL_URL\n',
+      'apps/console/.env.example': env([...KEYS, 'INTERNAL_API_URL']),
+      'apps/console/env.example': env([...KEYS, 'INTERNAL_API_URL']),
+      'docs/setup.md': KEYS.slice(0, 4).join(', ') + ', INTERNAL_API_URL\n',
       'apps/tiny/.env.example': env(['ONE_KEY', 'TWO_KEY', 'SIX_KEY', 'THREE_KEY']),
     });
     const misses = await settingMisses(r.root, from, head);
@@ -208,36 +208,32 @@ test('alpha.84 B4: добавленная переменная — пропус�
       misses.map((m) => [m.key, m.source, m.place, m.matched, m.family]),
       [
         [
-          'CLIENT_API_INTERNAL_URL',
-          'apps/admin/.env.example',
+          'INTERNAL_API_URL',
+          'apps/console/.env.example',
           'scripts/worktrees/environment.mjs',
           5,
           5,
         ],
-        [
-          'CLIENT_API_INTERNAL_URL',
-          'apps/admin/env.example',
-          'scripts/worktrees/environment.mjs',
-          5,
-          5,
-        ],
+        ['INTERNAL_API_URL', 'apps/console/env.example', 'scripts/worktrees/environment.mjs', 5, 5],
       ],
     );
     const message = settingMissMessage(misses[0]!);
-    assert.equal(settingMissSource(message), 'apps/admin/.env.example');
+    assert.equal(settingMissSource(message), 'apps/console/.env.example');
     assert.match(message, /scripts\/worktrees\/environment\.mjs does not mention it/);
     // Пересверка: нет в месте — держится; добавили — закрыта; убрали из
     // источника — закрыта; место удалено — закрыта.
-    const key = 'CLIENT_API_INTERNAL_URL';
+    const key = 'INTERNAL_API_URL';
     const place = 'scripts/worktrees/environment.mjs';
-    const source = 'apps/admin/.env.example';
+    const source = 'apps/console/.env.example';
     assert.deepEqual(await settingMissOpen(r.root, head, key, place, source), { open: true });
-    const added = r.commit({ [place]: `export const admin = { ${[...KEYS, key].join(', ')} };\n` });
+    const added = r.commit({
+      [place]: `export const consoleApp = { ${[...KEYS, key].join(', ')} };\n`,
+    });
     assert.equal((await settingMissOpen(r.root, added, key, place, source)).open, false);
-    const dropped = r.commit({ [place]: 'export const admin = {};\n', [source]: env(KEYS) });
+    const dropped = r.commit({ [place]: 'export const consoleApp = {};\n', [source]: env(KEYS) });
     assert.match(
       JSON.stringify(await settingMissOpen(r.root, dropped, key, place, source)),
-      /no longer set in apps\/admin\/\.env\.example/,
+      /no longer set in apps\/console\/\.env\.example/,
     );
     const removed = r.commit({ [place]: null, [source]: env([...KEYS, key]) });
     assert.match(
