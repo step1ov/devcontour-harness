@@ -1531,10 +1531,10 @@ test('alpha.83: refute — статическая пропущенная нах�
 });
 
 // alpha.84: поток pair — у работ не было gates и ревью сдачи. Запрос ревью
-// выпуска это говорит и называет классы дефектов ревью сдачи; чувствительная
-// работа выпуска делает второй проход строгим (статическая пропущенная
-// находка против одобрения — блокирующая, как у ревью сдачи).
-test('alpha.84: pair — запрос ревью выпуска без «работы прошли ревью», с классами ревью сдачи; чувствительная работа — строгий второй проход', async () => {
+// выпуска это говорит и называет классы дефектов ревью сдачи; второй проход
+// строгий всегда (статическая пропущенная находка против одобрения —
+// блокирующая, как у ревью сдачи).
+test('alpha.84: pair — запрос ревью выпуска без «работы прошли ревью», с классами ревью сдачи; второй проход строгий всегда (без меток)', async () => {
   const missed = {
     message: 'upload accepted without checking the file type',
     path: 'src/media.js',
@@ -1587,15 +1587,10 @@ test('alpha.84: pair — запрос ревью выпуска без «раб�
   assert.match(plain.prompt, /fall back to standard ports, default hosts or default services/);
   assert.match(plain.prompt, /untrusted input accepted without decoding or validating/);
   assert.doesNotMatch(plain.prompt, /Every work already passed its own gates/);
-  assert.equal(plain.record.approved, true, 'обычная работа pair: статическая находка — заметка');
-  assert.equal(plain.record.passes?.advisory, 1);
-  const sensitive = await run(['auth']);
-  assert.equal(
-    sensitive.record.approved,
-    false,
-    'чувствительная работа pair: строгий второй проход',
-  );
-  assert.equal(sensitive.record.passes?.missed, 1);
+  // Решение владельца: у поручений драйвера pair меток нет — строгий второй
+  // проход без меток, статическая пропущенная находка блокирует.
+  assert.equal(plain.record.approved, false, 'работа pair без меток: строгий второй проход');
+  assert.equal(plain.record.passes?.missed, 1);
   // solo: запрос прежний, второй проход ревью выпуска не строгий и с меткой.
   const solo = await run(['auth'], 'solo');
   assert.match(
@@ -1805,4 +1800,26 @@ test('alpha.84: классы дефектов ревью сдачи — в за�
     assert.match(prompt, /fall back to standard ports, default hosts or default services/);
     assert.match(prompt, /untrusted input accepted without decoding or validating/);
   }
+});
+
+test('alpha.84: pair — release.maxRounds выше maxAttempts * 2 достижим: раунды ревью выпуска не обрываются ATTEMPTS_EXHAUSTED', async () => {
+  const f = fixture((p) => {
+    p.harnessMode = 'thin';
+    p.thinFlow = 'pair';
+    p.maxAttempts = 1;
+    p.release = { review: 'required', maxRounds: 3 };
+    p.review.passes = { release: 'off' };
+  });
+  ready(f.engine, graphOf({ w: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({ reviewer: verdict(false, { findings: [finding('Медиа не через Caddy')] }) });
+  const rounds: number[] = [];
+  for (let i = 0; i < 3; i++) rounds.push((await f.review()).round);
+  assert.deepEqual(rounds, [1, 2, 3], 'раунд 3 из release.maxRounds 3 при maxAttempts 1');
+  // Сверх предела без продолжения владельца — прежний отказ.
+  await assert.rejects(f.review(), (e: unknown) => {
+    assert.ok(e instanceof HarnessError, String(e));
+    assert.equal(e.code, 'ATTEMPTS_EXHAUSTED');
+    return true;
+  });
 });

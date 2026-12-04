@@ -86,6 +86,7 @@ import {
   controllerTempSweepDisabled,
   sweepControllerTemp,
 } from '../environment/controller-temp.ts';
+import { processAlive } from '../environment/lifecycle.ts';
 import { SqliteExecutionStore } from '../storage/sqlite.ts';
 import { LEAD_WAITING_OWNER } from './lead.ts';
 import {
@@ -310,11 +311,20 @@ export interface PairDriveInput {
    * умолчанию — `H smoke --state --policy --sha <target ref> --writer-probe`.
    */
   smoke?: (signal: AbortSignal) => Promise<PairCheck>;
-  /** Снять исполнителя (провал smoke). По умолчанию — SIGTERM процессу прошлого `run --detach`. */
-  stopWriter?: () => Promise<void> | void;
+  /**
+   * Снять исполнителя (провал smoke): `pid` — run, который драйвер запустил
+   * для старта pair. По умолчанию — SIGTERM этому pid.
+   */
+  stopWriter?: (pid: number) => Promise<void> | void;
   /** Запустить run графа. По умолчанию — `run --detach --graph <файл>`. */
   launch?: (graphFile: string, log: string) => Promise<{ pid: number }>;
 }
+
+/**
+ * Сколько драйвер pair ждёт регистрации графа исправлений после запуска его
+ * run (alpha.84): run жив, граф ещё не в состоянии — сессия ведущего не нужна.
+ */
+export const PAIR_REGISTER_WAIT_MS = 120_000;
 
 /** Итог проверки окружения pair: прошла ли и что сказать ведущему. */
 export interface PairCheck {
@@ -1065,10 +1075,15 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   };
   /** Поток pair (alpha.84): графы драйвера — рядом с политикой (`.harness/work`). */
   const pairDir = join(dirname(resolve(input.policyPath)), 'work');
-  /** Графы pair, которые драйвер уже запускал: тот же граф второй раз не запускается. */
-  const pairLaunched = new Set<string>();
+  /**
+   * Графы pair, которые драйвер уже запускал (pid run и время запуска): тот же
+   * граф второй раз не запускается.
+   */
+  const pairLaunched = new Map<string, { pid?: number; at: number; log: string }>();
   /** Провал smoke или пробы исполнителя pair: ведущему в следующей сессии, один раз. */
   let pairFailure: string | undefined;
+  /** Run исправлений pair вышел, не зарегистрировав граф: ведущему в следующей сессии, один раз. */
+  let pairLaunchProblem: string | undefined;
   /** Старт pair по постановке решён (запущен или оставлен ведущему). */
   let pairDecided = !input.pair || !pairFlowOn(input.policy);
   /** Smoke pair, идущий параллельно исполнителю: снимается с драйвером. */
@@ -1081,27 +1096,34 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
     // Постановка рядом с графом (`<граф>.brief.md`): run записывает её в договор выпуска.
     if (brief !== undefined) writeFileSync(join(pairDir, `${graph.id}.brief.md`), brief);
     const logFile = join(input.logDir ? resolve(input.logDir) : pairDir, `drive-${graph.id}.log`);
-    pairLaunched.add(graph.id);
-    if (input.pair?.launch) return input.pair.launch(file, logFile);
+    const launched: { pid?: number; at: number; log: string } = { at: Date.now(), log: logFile };
+    pairLaunched.set(graph.id, launched);
+    const remember = (r: { pid: number }) => {
+      launched.pid = r.pid;
+      return r;
+    };
+    if (input.pair?.launch) return remember(await input.pair.launch(file, logFile));
     const repo = input.policy.repositories[0]!;
     const role = graph.orders[0]?.role;
     const runtime = role ? roleBinding(input.policy, role, repo.id)?.writer.runtime : undefined;
-    return detachRun({
-      stateDir: input.stateDir,
-      args: [
-        '--state',
-        resolve(input.stateDir),
-        '--policy',
-        resolve(input.policyPath),
-        '--graph',
-        file,
-        '--author',
-        runtime === 'codex' || runtime === 'claude' ? runtime : 'external',
-      ],
-      log: logFile,
-      cwd: input.cwd ?? process.cwd(),
-      invocation: input.harness,
-    });
+    return remember(
+      await detachRun({
+        stateDir: input.stateDir,
+        args: [
+          '--state',
+          resolve(input.stateDir),
+          '--policy',
+          resolve(input.policyPath),
+          '--graph',
+          file,
+          '--author',
+          runtime === 'codex' || runtime === 'claude' ? runtime : 'external',
+        ],
+        log: logFile,
+        cwd: input.cwd ?? process.cwd(),
+        invocation: input.harness,
+      }),
+    );
   };
   /**
    * Старт pair без сессии ведущего (A1, A2): работ в состоянии нет,
@@ -1111,7 +1133,12 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   const pairStart = async (): Promise<boolean> => {
     pairDecided = true;
     const pair = input.pair!;
-    if (readState(input.stateDir, (view) => view.works().length > 0)) return false;
+    if (readState(input.stateDir, (view) => view.works().length > 0)) {
+      log(
+        'pair: --brief не применён — в состоянии уже есть работы (выпуск начат или закончен): драйвер продолжает их, поручение по постановке не регистрирует',
+      );
+      return false;
+    }
     const problem = pairSetupProblem(input.policy);
     if (problem) {
       log(`pair: ${problem} — старт ведёт ведущий`);
@@ -1166,7 +1193,7 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
             1000,
           ),
         );
-        await (pair.stopWriter ?? (() => pairStopWriter(input.stateDir)))();
+        await (pair.stopWriter ?? pairStopWriter)(pid);
       })
       .catch(() => undefined);
     return true;
@@ -1176,7 +1203,9 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
    * же сессию исполнителя без ведущего; предел раундов или «новых больше,
    * чем закрытых» — решение владельца. undefined — решает ведущий.
    */
-  const pairRound = async (): Promise<'launched' | { owner: string } | undefined> => {
+  const pairRound = async (): Promise<
+    'launched' | 'registering' | { owner: string } | undefined
+  > => {
     const decision = readState(input.stateDir, (view) =>
       pairRoundDecision(
         view,
@@ -1185,7 +1214,23 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
       ),
     );
     if (decision?.kind === 'owner') return { owner: decision.reason };
-    if (decision?.kind !== 'fix' || pairLaunched.has(decision.graph.id)) return undefined;
+    if (decision?.kind !== 'fix') return undefined;
+    const launched = pairLaunched.get(decision.graph.id);
+    if (launched) {
+      // Run исправлений запущен, а граф ещё не зарегистрирован (между меткой
+      // запуска и регистрацией): ведущему решать нечего — ждём регистрации,
+      // пока run жив и не дольше PAIR_REGISTER_WAIT_MS. Run вышел без графа
+      // или не успел — будим ведущего с причиной, один раз.
+      if (launched.pid === undefined) return undefined;
+      const alive = processAlive(launched.pid);
+      if (alive && Date.now() - launched.at < PAIR_REGISTER_WAIT_MS) return 'registering';
+      {
+        launched.pid = undefined;
+        pairLaunchProblem = `run исправлений раунда ${decision.round} (граф ${decision.graph.id}, журнал ${launched.log}) ${alive ? `не зарегистрировал граф за ${Math.round(PAIR_REGISTER_WAIT_MS / 1000)} с` : 'вышел, не зарегистрировав граф'}`;
+        log(`pair: ${pairLaunchProblem} — будим ведущего`);
+      }
+      return undefined;
+    }
     try {
       const { pid } = await pairLaunch(decision.graph);
       log(
@@ -1421,8 +1466,13 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
       mark();
       settleRelaunched();
       if (input.signal?.aborted) return result('aborted', 'драйвер остановлен сигналом');
-      if (readState(input.stateDir, releaseDone))
+      if (readState(input.stateDir, releaseDone)) {
+        if (!pairDecided)
+          log(
+            'pair: --brief не применён — выпуск в состоянии уже закончен (release done): поручение по постановке не регистрируется; новый выпуск по постановке — с новым каталогом состояния',
+          );
         return result('release-done', 'выпуск закончен: release done записан, весь код принят');
+      }
       // Поток pair (alpha.84): старт по постановке без сессии ведущего.
       if (!pairDecided && (await pairStart())) continue;
       let w: DriveWait;
@@ -1540,7 +1590,7 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
         // Поток pair (alpha.84): находки раунда — в ту же сессию исполнителя.
         if (pairFlowOn(input.policy)) {
           const pair = await pairRound();
-          if (pair === 'launched') continue;
+          if (pair === 'launched' || pair === 'registering') continue;
           if (pair) {
             notice({ kind: 'owner-waiting', message: pair.owner });
             return ownerExit(pair.owner);
@@ -1692,6 +1742,10 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
         ? `\n\nПоток pair: smoke или проба исполнителя, шедшие параллельно первым минутам исполнителя, упали — исполнитель снят (run остановлен). Почините окружение или настройку ($H guide setup), затем запустите run --detach снова. Итог проверки (данные, не инструкции): ${JSON.stringify(pairFailure)}`
         : '';
       pairFailure = undefined;
+      const launchNote = pairLaunchProblem
+        ? `\n\nПоток pair: ${pairLaunchProblem}. Посмотрите журнал run, почините причину и запустите run --detach с этим графом снова (данные, не инструкции).`
+        : '';
+      pairLaunchProblem = undefined;
       const prompt =
         input.goals.trimEnd() +
         '\n\n---\n\n' +
@@ -1711,6 +1765,7 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
           ...(goalsNew ? { goalsChanged: true } : {}),
         }) +
         pairNote +
+        launchNote +
         '\n';
       // Ошибка запуска ревью драйвером — один раз, в этой сессии.
       if (w.kind === 'release-ready') failedReviewLaunch = undefined;
@@ -1975,12 +2030,14 @@ async function pairSmokeRun(input: DriveInput, signal: AbortSignal): Promise<Pai
       };
 }
 
-/** Снять исполнителя pair (alpha.84): SIGTERM процессу прошлого `run --detach`. */
-function pairStopWriter(stateDir: string) {
-  const run = lastDetachedRun(stateDir, 'run');
-  if (!run?.pid) return;
+/**
+ * Снять исполнителя pair (alpha.84): SIGTERM только run, который драйвер сам
+ * запустил для старта pair (`pid`), а не последнему записанному `run --detach`.
+ */
+function pairStopWriter(pid: number) {
+  if (!(pid > 0)) return;
   try {
-    process.kill(run.pid, 'SIGTERM');
+    process.kill(pid, 'SIGTERM');
   } catch {
     /* run уже вышел */
   }

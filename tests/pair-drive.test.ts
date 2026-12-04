@@ -28,8 +28,11 @@ import {
   type WorkGraph,
 } from '../src/contracts/index.ts';
 import { driveLead, rememberDriveGoals, type PairCheck } from '../src/control/drive.ts';
+import { pairContinuedRecords, recordPairContinue } from '../src/control/lead.ts';
+import { doctor } from '../src/control/doctor.ts';
 import {
   briefCriteria,
+  lastReleaseRecord,
   pairFixGraph,
   pairReleaseGraph,
   pairRoundDecision,
@@ -213,6 +216,7 @@ test('pair: провал smoke параллельно исполнителю —
   const policy = pairPolicy();
   const calls: { file: string; at: number }[] = [];
   let stopped = 0;
+  let stoppedPid: number | undefined;
   const { promise, agentDir } = drivePair(stateDir, policy, {
     pair: {
       brief: BRIEF,
@@ -222,8 +226,9 @@ test('pair: провал smoke параллельно исполнителю —
         return { ok: false, detail: 'compose up: port 5432 is already allocated' };
       },
       launch: fakeLaunch(stateDir, policy, calls),
-      stopWriter: () => {
+      stopWriter: (pid) => {
         stopped++;
+        stoppedPid = pid;
         // Run снят: метки идущего run больше нет.
         const env = engineOf(policy, stateDir);
         env.clock.now = Date.now();
@@ -238,6 +243,7 @@ test('pair: провал smoke параллельно исполнителю —
   const data = await promise;
   assert.equal(calls.length, 1);
   assert.equal(stopped, 1, 'исполнитель снят один раз');
+  assert.equal(stoppedPid, process.pid, 'снят run, который запустил сам драйвер');
   assert.ok(data.sessions.length >= 1, JSON.stringify(data));
   assert.equal(data.sessions[0]!.kind, 'stopped');
   const rec = JSON.parse(readFileSync(join(agentDir, 'session-1.json'), 'utf8')) as {
@@ -295,7 +301,7 @@ test('pair: работы уже есть (перезапуск драйвера)
   env.store.close();
   const calls: { file: string; at: number }[] = [];
   const abort = new AbortController();
-  const { promise } = drivePair(env.dir, policy, {
+  const { promise, lines } = drivePair(env.dir, policy, {
     signal: abort.signal,
     pair: {
       brief: BRIEF,
@@ -307,6 +313,10 @@ test('pair: работы уже есть (перезапуск драйвера)
   abort.abort();
   await promise;
   assert.equal(calls.length, 0);
+  assert.ok(
+    lines.some((l) => /pair: --brief не применён — в состоянии уже есть работы/.test(l)),
+    lines.join('\n'),
+  );
 });
 
 /** Принять работу в тонком режиме без gates (pair): фазы и CAS. */
@@ -447,10 +457,20 @@ function round(
   };
 }
 
-/** Вид состояния для решений pair: записи раундов и зарегистрированные графы. */
-const viewOf = (records: CodeReviewRecord[], graphs: string[] = []) =>
+/** Вид состояния для решений pair: записи раундов, зарегистрированные графы, журнал ведущего. */
+const viewOf = (records: CodeReviewRecord[], graphs: string[] = [], continued: string[] = []) =>
   ({
-    local: () => undefined,
+    local: (kind: string) =>
+      kind === 'lead' && continued.length
+        ? {
+            entries: continued.map((id) => ({
+              at: '2026-01-01T01:00:00.000Z',
+              kind: 'command',
+              action: 'lead.continue-round',
+              plain: `владелец продолжил выпуск pair после раунда 1: ещё одно поручение исправлений (запись ${id})`,
+            })),
+          }
+        : undefined,
     locals: (kind: string) =>
       kind === 'code-reviews' ? records.map((value) => ({ key: value.id, value })) : [],
     graph: (id: string) => (graphs.includes(id) ? { id } : undefined),
@@ -473,13 +493,20 @@ test('pair: решение после раунда — исправление, �
   assert.equal(pairRoundDecision(viewOf([round(1, head, [])]), policy, head).kind, 'none');
   // Раунд 2: закрыл 2 прежних, поднял 1 новую — сходится, исправление.
   const closed = { status: 'closed' as const, openedIn: 1, changedIn: 2 };
+  // Прежний раунд: открытые находки с ID находок раунда 2 под номерами `idx`.
+  const prev = (...idx: number[]) =>
+    round(
+      1,
+      head,
+      idx.map((i) => ({ id: digestOf(`f-2-${i}`) })),
+    );
   const r2ok = round(2, head, [closed, closed, {}]);
   assert.deepEqual(roundBalance(r2ok), { added: 1, closed: 2 });
-  assert.equal(pairRoundDecision(viewOf([r1, r2ok]), policy, head).kind, 'fix');
+  assert.equal(pairRoundDecision(viewOf([prev(0, 1), r2ok]), policy, head).kind, 'fix');
   // Раунд 2: закрыл 1, поднял 2 — владельцу.
   const r2bad = round(2, head, [closed, {}, {}]);
   assert.deepEqual(roundBalance(r2bad), { added: 2, closed: 1 });
-  const stop = pairRoundDecision(viewOf([r1, r2bad]), policy, head);
+  const stop = pairRoundDecision(viewOf([prev(0), r2bad]), policy, head);
   assert.equal(stop.kind, 'owner');
   assert.match(
     stop.kind === 'owner' ? stop.reason : '',
@@ -487,7 +514,7 @@ test('pair: решение после раунда — исправление, �
   );
   // Ровно столько же новых, сколько закрытых, — продолжение.
   assert.equal(
-    pairRoundDecision(viewOf([r1, round(2, head, [closed, {}])]), policy, head).kind,
+    pairRoundDecision(viewOf([prev(0), round(2, head, [closed, {}])]), policy, head).kind,
     'fix',
   );
   // Предел раундов: раунд 4 из 4 (умолчание) — владельцу; раунд 3 — исправление.
@@ -599,4 +626,225 @@ test('pair: lead drive --brief вне потока pair и --owner-answers бе�
   const answers = runCli(pairPolicy(), ['--owner-answers', brief]);
   assert.notEqual(answers.status, 0);
   assert.match(answers.stdout + answers.stderr, /--owner-answers требует --brief/);
+});
+
+test('pair: run исправлений регистрирует граф не сразу — драйвер ждёт регистрации без сессии ведущего', async () => {
+  const policy = pairPolicy();
+  const env = releaseReadyPair(policy);
+  const calls: { file: string; at: number }[] = [];
+  const register = fakeLaunch(env.dir, policy, calls);
+  let launched = 0;
+  const abort = new AbortController();
+  const { promise, lines } = drivePair(env.dir, policy, {
+    signal: abort.signal,
+    pair: {
+      brief: BRIEF,
+      launch: (file) => {
+        launched++;
+        // Метка запуска — сразу, регистрация графа — позже (как у run --detach).
+        const e = engineOf(policy, env.dir);
+        try {
+          e.clock.now = Date.now();
+          e.engine.recordRunStart(process.pid, 60_000);
+        } finally {
+          e.store.close();
+        }
+        setTimeout(() => void register(file), 1500);
+        return Promise.resolve({ pid: process.pid });
+      },
+    },
+  });
+  await waitFor(() => calls.length > 0, 15_000);
+  await new Promise((r) => setTimeout(r, 500));
+  abort.abort();
+  const data = await promise;
+  assert.deepEqual(data.sessions, [], 'ведущий не разбужен, пока граф регистрируется');
+  assert.equal(launched, 1, 'исправление запущено один раз');
+  assert.ok(lines.some((l) => /pair: раунд 1 — 1 блокирующих находок ушли/.test(l)));
+});
+
+test('pair: run исправлений вышел, не зарегистрировав граф — ведущий разбужен с причиной', async () => {
+  const policy = pairPolicy();
+  const env = releaseReadyPair(policy);
+  const dead = spawnSync(process.execPath, ['-e', '']).pid;
+  let launched = 0;
+  const { promise, agentDir } = drivePair(env.dir, policy, {
+    pair: {
+      brief: BRIEF,
+      launch: () => {
+        launched++;
+        return Promise.resolve({ pid: dead });
+      },
+    },
+  });
+  const data = await promise;
+  assert.equal(launched, 1);
+  assert.ok(data.sessions.length >= 1, JSON.stringify(data));
+  const rec = JSON.parse(readFileSync(join(agentDir, 'session-1.json'), 'utf8')) as {
+    stdin: string;
+  };
+  assert.match(rec.stdin, /Поток pair: run исправлений раунда 1 .* вышел, не зарегистрировав граф/);
+});
+
+test('pair: --continue-round — после выхода owner ещё одно поручение исправлений, только для этого раунда', async () => {
+  const policy = pairPolicy((p) => (p.release = { maxRounds: 1 }));
+  const env = releaseReadyPair(policy);
+  const calls: { file: string; at: number }[] = [];
+  const pair = { brief: BRIEF, launch: fakeLaunch(env.dir, policy, calls) };
+  const stop = await drivePair(env.dir, policy, { pair }).promise;
+  assert.equal(stop.outcome, 'owner');
+  assert.match(stop.message, /harness lead drive с флагом --continue-round/);
+  // Перезапуск без решения владельца — снова выход owner.
+  assert.equal((await drivePair(env.dir, policy, { pair }).promise).outcome, 'owner');
+  assert.equal(calls.length, 0);
+  const e = engineOf(policy, env.dir);
+  try {
+    const record = e.engine.read((v) => lastReleaseRecord(v, 'app'))!;
+    assert.deepEqual(recordPairContinue(e.engine, record), { recorded: true });
+    assert.deepEqual(recordPairContinue(e.engine, record), { recorded: false }, 'повтор');
+    assert.deepEqual(
+      [...pairContinuedRecords(e.engine.read((v) => v.local('lead', WORKSPACE_OWNER, 'log')))],
+      [record.id],
+    );
+  } finally {
+    e.store.close();
+  }
+  const abort = new AbortController();
+  const run = drivePair(env.dir, policy, { signal: abort.signal, pair });
+  await waitFor(() => calls.length > 0, 15_000);
+  await new Promise((r) => setTimeout(r, 300));
+  abort.abort();
+  const data = await run.promise;
+  assert.deepEqual(data.sessions, []);
+  assert.equal(calls.length, 1, 'одно поручение исправлений');
+});
+
+test('pair: продолжение владельца снимает остановку только своего раунда; reopened — новая, withdrawn — закрытая', () => {
+  const policy = pairPolicy();
+  const head = sha('h');
+  const id = (x: string) => digestOf('finding-' + x);
+  // Раунд 1: A, B открыты, C закрыта; раунд 2: A закрыта, B снята, C переоткрыта, D новая.
+  const r1 = round(1, head, [{ id: id('A') }, { id: id('B') }, { id: id('C'), status: 'closed' }]);
+  const r2 = round(2, head, [
+    { id: id('A'), status: 'closed', openedIn: 1, changedIn: 2 },
+    { id: id('B'), status: 'withdrawn', openedIn: 1, changedIn: 2 },
+    { id: id('C'), status: 'open', openedIn: 1, changedIn: 2 },
+    { id: id('D') },
+  ]);
+  assert.deepEqual(roundBalance(r2, r1), { added: 2, closed: 2 });
+  // Переоткрытая — новая: 3 новых против 2 закрытых — владельцу.
+  const r2bad = round(2, head, [...r2.findings.map((f) => ({ ...f })), { id: id('E') }]);
+  assert.deepEqual(roundBalance(r2bad, r1), { added: 3, closed: 2 });
+  assert.equal(pairRoundDecision(viewOf([r1, r2bad]), policy, head).kind, 'owner');
+  // Решение владельца для этого раунда — исправление; для другого — нет.
+  assert.equal(pairRoundDecision(viewOf([r1, r2bad], [], [r2bad.id]), policy, head).kind, 'fix');
+  assert.equal(pairRoundDecision(viewOf([r1, r2bad], [], [r1.id]), policy, head).kind, 'owner');
+  // Предел: раунд 4 из 4 с решением владельца — исправление.
+  const r4 = round(4, head, [{ openedIn: 1 }]);
+  assert.equal(pairRoundDecision(viewOf([r4]), policy, head).kind, 'owner');
+  assert.equal(pairRoundDecision(viewOf([r4], [], [r4.id]), policy, head).kind, 'fix');
+});
+
+test('pair: много длинных находок — правила поручения исправлений входят в цель всегда', () => {
+  const policy = pairPolicy();
+  const fix = pairFixGraph(
+    policy,
+    round(
+      1,
+      sha('h'),
+      Array.from({ length: 150 }, () => ({ message: 'm'.repeat(2000) })),
+    ),
+  );
+  const goal = fix.orders[0]!.goal;
+  assert.ok(goal.length <= 12_000, String(goal.length));
+  assert.ok(goal.includes(RELEASE_FIX_SETTING_TEXT), '«настройку — во все места»');
+  assert.ok(goal.includes(PAIR_SAME_CLASS_TEXT), '«тот же класс — везде»');
+  assert.match(goal, /150\. \[/, 'последняя находка — в списке');
+});
+
+test('pair: lead drive --continue-round вне pair — INVALID_INPUT; без раунда с находками — NOT_READY', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-pair-cli-'));
+  const write = (name: string, value: unknown) => {
+    const file = join(dir, name);
+    writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
+    return file;
+  };
+  const goals = write('goals.md', GOALS);
+  const runCli = (policy: ExecutionPolicy, state: string) =>
+    spawnSync(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        cli,
+        'lead-drive',
+        '--state',
+        state,
+        '--policy',
+        write('policy.json', policy),
+        '--agent',
+        'true',
+        '--prompt-file',
+        goals,
+        '--continue-round',
+      ],
+      { encoding: 'utf8' },
+    );
+  const outside = runCli(policyOf(), join(dir, 'state'));
+  assert.notEqual(outside.status, 0);
+  assert.match(outside.stdout + outside.stderr, /--continue-round действует только в потоке pair/);
+  const policy = pairPolicy();
+  const env = engineOf(policy);
+  ready(env.engine, graphOf({ a: [] }));
+  env.store.close();
+  const none = runCli(policy, env.dir);
+  assert.notEqual(none.status, 0);
+  assert.match(none.stdout + none.stderr, /NOT_READY/);
+  assert.match(none.stdout + none.stderr, /--continue-round: в нынешнем выпуске нет раунда/);
+});
+
+test('pair: doctor — одобренные работы другого потока в состоянии (PAIR_FLOW_SWITCH); без состояния — без заметки', async () => {
+  const policy = pairPolicy();
+  const env = engineOf(policy);
+  ready(env.engine, graphOf({ a: [] }));
+  env.store.close();
+  const switchNote = (notes: string[] | undefined) =>
+    (notes ?? []).find((n) => n.startsWith('PAIR_FLOW_SWITCH'));
+  const report = await doctor(policy, {}, env.dir);
+  assert.match(
+    switchNote(report.notes) ?? '',
+    /в состоянии 1 одобренных и не принятых работ другого потока \(a\).*без gates и без ревью сдачи/,
+    JSON.stringify(report.notes),
+  );
+  assert.equal(switchNote((await doctor(policy, {})).notes), undefined, 'без --state');
+  const works = policyOf((p: Record<string, any>) => (p.harnessMode = 'thin'));
+  assert.equal(switchNote((await doctor(works, {}, env.dir)).notes), undefined, 'поток works');
+});
+
+test('pair: --brief при уже законченном выпуске — строка журнала, а не молчание', async () => {
+  const policy = pairPolicy();
+  const env = releaseReadyPair(policy);
+  const e = engineOf(policy, env.dir);
+  try {
+    e.engine.recordLead((log) => ({
+      log: {
+        ...log,
+        release: { doneAt: '2026-01-01T00:10:00.000Z', summary: 'выпуск закрыт', works: 1 },
+      },
+      result: undefined,
+    }));
+  } finally {
+    e.store.close();
+  }
+  const calls: { file: string; at: number }[] = [];
+  const { promise, lines } = drivePair(env.dir, policy, {
+    pair: { brief: BRIEF, launch: fakeLaunch(env.dir, policy, calls) },
+  });
+  const data = await promise;
+  assert.equal(data.outcome, 'release-done');
+  assert.equal(calls.length, 0);
+  assert.ok(
+    lines.some((l) => /pair: --brief не применён — выпуск в состоянии уже закончен/.test(l)),
+    lines.join('\n'),
+  );
 });

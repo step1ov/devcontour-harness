@@ -9,6 +9,7 @@ import {
   advisoryReleaseIssue,
   flowOutsideThin,
   pairFlowOn,
+  type ExecutionView,
   pairReleaseRounds,
   soloFlowOn,
   hostEnvironment,
@@ -44,6 +45,7 @@ import { SqliteExecutionStore } from '../storage/sqlite.ts';
 import type { ToolchainReport } from '../toolchains/inspect.ts';
 import { resourceWarnings } from './resource-advice.ts';
 import { RELEASE_DOCS_UNMARKED, releaseDocsUnmarked } from './release-docs.ts';
+import { PAIR_CONNECTOR } from './pair.ts';
 import { BROWSER_ADVICE, isBrowserRunner } from './browser-checks.ts';
 import { decisionSettingsView, recoveryPolicyOf } from '../projections/decisions.ts';
 import { timeBudgetWarnings } from '../verification/time-budget.ts';
@@ -215,6 +217,8 @@ export async function doctor(
       }
     | undefined;
   let docsUnmarked = false;
+  /** Поток pair, а в состоянии — одобренные работы другого потока (alpha.84). */
+  let pairForeign: string[] = [];
   if (stateDir && existsSync(join(stateDir, 'state.sqlite'))) {
     try {
       const store = new SqliteExecutionStore(
@@ -227,6 +231,8 @@ export async function doctor(
       try {
         // Шаг документации (alpha.72, P9-6): источник задач не пометил docs.
         docsUnmarked = !!policy && store.read((view) => releaseDocsUnmarked(view, policy));
+        if (policy && pairFlowOn(policy))
+          pairForeign = store.read((view) => pairForeignWorks(view));
         engineVersions = store.read((view) => {
           const controller = view.controller()?.engineVersion;
           return {
@@ -406,6 +412,10 @@ export async function doctor(
           );
   }
   if (policy) notes.push(...alwaysRunsNotes(policy), ...controllerCheckNotes(policy));
+  if (pairForeign.length)
+    notes.push(
+      `PAIR_FLOW_SWITCH: политика — поток pair, а в состоянии ${pairForeign.length} одобренных и не принятых работ другого потока (${pairForeign.slice(0, 5).join(', ')}${pairForeign.length > 5 ? ', …' : ''}): в pair их сдачи пройдут без gates и без ревью сдачи — проверит только ревью выпуска; нужны прежние проверки — закончите их в прежнем потоке`,
+    );
   // Gates, покрытые другим gate профиля (alpha.83): нужен checkout репозитория.
   if (policy && (toolchain ?? checkouts))
     notes.push(...(await coveredGateNotes(policy, (toolchain ?? checkouts)!.baseDir)));
@@ -909,6 +919,22 @@ export async function coveredGateNotes(
     }
   }
   return out;
+}
+
+/**
+ * Одобренные и ещё не принятые работы не из драйвера pair (alpha.84,
+ * `PAIR_FLOW_SWITCH`): их согласовали в другом потоке — с gates и ревью сдачи,
+ * которых pair не делает.
+ */
+export function pairForeignWorks(view: Pick<ExecutionView, 'works'>): string[] {
+  return view
+    .works()
+    .filter(
+      (w) =>
+        !['draft', 'done', 'cancelled'].includes(w.status) &&
+        w.order.source?.connector !== PAIR_CONNECTOR,
+    )
+    .map((w) => w.id);
 }
 
 /**

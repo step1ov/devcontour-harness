@@ -11,7 +11,8 @@
 //     следующий раунд выпуска (A5);
 //   - предел раундов выпуска (`release.maxRounds`, по умолчанию 4) и раунд,
 //     который принёс больше новых блокирующих находок, чем закрыл, —
-//     остановка и вопрос владельцу (A6).
+//     остановка и вопрос владельцу (A6); решение владельца продолжить
+//     (`lead drive --continue-round`) — ещё одно поручение этого раунда.
 // Здесь — чистые функции над политикой и состоянием; запуск — в drive.ts.
 
 import { createHash } from 'node:crypto';
@@ -27,6 +28,7 @@ import {
   type WorkGraph,
 } from '../contracts/index.ts';
 import { PAIR_SAME_CLASS_TEXT, RELEASE_FIX_SETTING_TEXT } from '../thin/prompt.ts';
+import { pairContinuedRecords } from './lead.ts';
 import { environmentGateFinding } from './review-code.ts';
 
 /** Источник поручений потока pair (`source.connector` графов драйвера). */
@@ -174,17 +176,40 @@ export const openBlocking = (record: CodeReviewRecord) =>
   record.findings.filter((f) => f.severity === 'blocking' && f.status === 'open');
 
 /**
- * Баланс раунда (A6): новые блокирующие находки (подняты этим раундом и
- * открыты) и закрытые им блокирующие находки прежних раундов.
+ * Баланс раунда (A6): новые блокирующие находки — открытые в этом раунде, но
+ * не открытые в прежнем (поднятые этим раундом и переоткрытые: у
+ * переоткрытой прежний `openedIn`), и закрытые им — блокирующие, открытые в
+ * прежнем раунде и закрытые или снятые (`withdrawn`) этим. Без прежнего
+ * раунда — по `openedIn` и `changedIn` записи.
  */
-export function roundBalance(record: CodeReviewRecord): { added: number; closed: number } {
+export function roundBalance(
+  record: CodeReviewRecord,
+  previous?: CodeReviewRecord,
+): { added: number; closed: number } {
   const blocking = record.findings.filter((f) => f.severity === 'blocking');
+  const before = previous && new Set(openBlocking(previous).map((f) => f.id));
   return {
-    added: blocking.filter((f) => f.status === 'open' && f.openedIn === record.round).length,
+    added: blocking.filter(
+      (f) => f.status === 'open' && (before ? !before.has(f.id) : f.openedIn === record.round),
+    ).length,
     closed: blocking.filter(
-      (f) => f.status === 'closed' && f.changedIn === record.round && f.openedIn < record.round,
+      (f) =>
+        f.status !== 'open' &&
+        f.changedIn === record.round &&
+        (before ? before.has(f.id) : f.openedIn < record.round),
     ).length,
   };
+}
+
+/** Прежний раунд ревью выпуска того же предмета (`round - 1`). */
+function previousRecord(
+  view: Pick<ExecutionView, 'locals'>,
+  record: CodeReviewRecord,
+): CodeReviewRecord | undefined {
+  return view
+    .locals('code-reviews', WORKSPACE_OWNER)
+    .map((r) => r.value)
+    .find((r) => r.subject === record.subject && r.round === record.round - 1);
 }
 
 const findingLine = (f: CodeReviewRecord['findings'][number], i: number) =>
@@ -202,16 +227,17 @@ export function pairFixGraph(policy: ExecutionPolicy, record: CodeReviewRecord):
   const key = short(record.id, 8);
   const head = `Release review round ${record.round} (on ${record.head.slice(0, 12)}) found ${findings.length} blocking defect${findings.length === 1 ? '' : 's'} in this release. Fix each of them in this repository; the next release review round checks every one of them again.`;
   const notes = [RELEASE_FIX_SETTING_TEXT, PAIR_SAME_CLASS_TEXT].join('\n\n');
-  // Находки обрезаются по одной, чтобы правила и заголовок вошли всегда.
-  const room = GOAL_LIMIT - head.length - notes.length - 200;
-  const per = Math.max(200, Math.floor(room / Math.max(1, findings.length)));
+  // Правила — до списка, находки обрезаются по одной без нижнего предела:
+  // заголовок и правила входят в цель всегда, обрезка — только у списка.
+  const room = GOAL_LIMIT - head.length - notes.length - 100;
+  const per = Math.max(1, Math.floor(room / Math.max(1, findings.length)) - 1);
   const list = findings
     .map((f, i) => {
       const line = findingLine(f, i);
-      return line.length > per ? line.slice(0, per - 3) + '...' : line;
+      return line.length > per ? line.slice(0, Math.max(0, per - 3)) + '...' : line;
     })
     .join('\n');
-  const goal = clip([head, 'Findings:\n' + list, notes].join('\n\n'), GOAL_LIMIT, 'list cut');
+  const goal = clip([head, notes, 'Findings:\n' + list].join('\n\n'), GOAL_LIMIT, 'list cut');
   const criterion = (f: CodeReviewRecord['findings'][number]) => {
     const where = f.path ? ` at ${f.path}${f.line ? `:${f.line}` : ''}` : '';
     const text = `Finding ${f.id.slice(0, 8)}${where} is fixed, and so is every other instance of the same class in the release: ${f.message.trim()}`;
@@ -283,17 +309,35 @@ export function pairRoundDecision(
   if (findings.some(environmentGateFinding)) return { kind: 'none' };
   const graph = pairFixGraph(policy, record);
   if (view.graph(graph.id)) return { kind: 'none' };
+  // Владелец продолжил выпуск после остановки на этом раунде (`lead drive
+  // --continue-round`): ещё одно поручение исправлений — только для него.
+  const continued = pairContinuedRecords(view.local('lead', WORKSPACE_OWNER, 'log')).has(record.id);
+  if (continued) return { kind: 'fix', graph, round: record.round, findings: findings.length };
   const cap = pairReleaseRounds(policy);
   if (record.round >= cap)
     return {
       kind: 'owner',
-      reason: `предел раундов ревью выпуска потока pair исчерпан: раунд ${record.round} из ${cap} (release.maxRounds) оставил ${findings.length} блокирующих находок — решите, продолжать ли (поднять release.maxRounds), принять ограничения или изменить постановку`,
+      reason: `предел раундов ревью выпуска потока pair исчерпан: раунд ${record.round} из ${cap} (release.maxRounds) оставил ${findings.length} блокирующих находок — решите: ещё одно поручение исправлений этого раунда — тот же harness lead drive с флагом --continue-round; больше раундов — поднять release.maxRounds; или принять ограничения, или изменить постановку`,
     };
-  const balance = roundBalance(record);
+  const balance = roundBalance(record, previousRecord(view, record));
   if (record.round > 1 && balance.added > balance.closed)
     return {
       kind: 'owner',
-      reason: `раунд ревью выпуска ${record.round} принёс больше новых блокирующих находок (${balance.added}), чем закрыл (${balance.closed}): исправления не сходятся — решите, продолжать ли, принять ограничения или изменить постановку`,
+      reason: `раунд ревью выпуска ${record.round} принёс больше новых блокирующих находок (${balance.added}), чем закрыл (${balance.closed}): исправления не сходятся — решите: продолжить — тот же harness lead drive с флагом --continue-round (одно поручение исправлений этого раунда); или принять ограничения, или изменить постановку`,
     };
   return { kind: 'fix', graph, round: record.round, findings: findings.length };
+}
+
+/**
+ * Предел раундов ревью выпуска потока pair в ревью кода (alpha.84): не меньше
+ * общего предела (`maxAttempts * 2`) и не меньше `release.maxRounds` плюс
+ * продолжения владельца в нынешнем выпуске — остановка у предела раундов
+ * всегда приходит владельцу из драйвера, а не отказом `ATTEMPTS_EXHAUSTED`.
+ */
+export function pairReleaseReviewCap(
+  view: Pick<ExecutionView, 'local'>,
+  policy: ExecutionPolicy,
+): number {
+  const continued = pairContinuedRecords(view.local('lead', WORKSPACE_OWNER, 'log')).size;
+  return Math.max(policy.maxAttempts * 2, pairReleaseRounds(policy) + continued);
 }
