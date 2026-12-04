@@ -99,7 +99,8 @@ export type LeadAnswerRequest = Pick<InputRequest, 'kind' | 'blocking' | 'effect
  *
  * - вопрос об определении gate или самопроверки (`gate`): gate, который не
  *   проходит в дереве исполнителя, противоречие gates и поручения — дело
- *   ведущего, какие бы области (`acceptance`) ни назвал исполнитель;
+ *   ведущего, если каждая названная область — приёмка (`acceptance`) или
+ *   из областей ведущего, но не продукт, договор или API;
  * - вопрос, рекомендованный вариант которого оставляет поведение продукта
  *   прежним (`keepsBehaviour`), — ведущий может выбрать только его
  *   (`leadAnswerLimit`), иной выбор — человеку.
@@ -108,7 +109,26 @@ export type LeadAnswerRequest = Pick<InputRequest, 'kind' | 'blocking' | 'effect
  */
 function technicalBeyondAreas(r: LeadAnswerRequest, areas: readonly LeadTechnicalArea[]) {
   if (!r.floors || r.floors.includes('critical-path')) return false;
-  return r.gate !== undefined || keepsBehaviour(r, areas);
+  return gateDefinitionOnly(r, areas) || keepsBehaviour(r, areas);
+}
+
+/** Критические области, вопрос о которых всегда у человека, даже если он о gate. */
+const OWNER_AREAS: readonly string[] = ['product', 'contract', 'api'];
+
+/**
+ * Вопрос только об определении gate или самопроверки (alpha.84): controller
+ * узнал gate (`gate`), исполнитель назвал области, и каждая — приёмка
+ * (`acceptance`) или из областей ведущего; продукт, договор и API — всегда
+ * человеку, даже из областей ведущего (вопрос о gate, который их задевает,
+ * уже не только о gate). Самооценка 10 без названной области — человеку.
+ */
+function gateDefinitionOnly(r: LeadAnswerRequest, areas: readonly LeadTechnicalArea[]) {
+  const affects = r.question?.affects;
+  if (r.gate === undefined || !affects?.length) return false;
+  return affects.every(
+    (a) =>
+      !OWNER_AREAS.includes(a) && (a === 'acceptance' || (areas as readonly string[]).includes(a)),
+  );
 }
 
 /** Строка `forUser`, которой исполнитель говорит, что для пользователя ничего не меняется. */
@@ -148,7 +168,7 @@ export function leadAnswerLimit(
   if (leadAnswerBasis(r, policy) !== 'technical') return undefined;
   const lead = policy.leadAnswers!;
   if (technicalFloorsAllowed(r.floors!, r.question!.affects, lead.technicalAreas)) return undefined;
-  return r.gate !== undefined ? undefined : 'recommended';
+  return gateDefinitionOnly(r, lead.technicalAreas ?? []) ? undefined : 'recommended';
 }
 
 /** Минимумы технического вопроса, при которых он остаётся у ведущего. */
