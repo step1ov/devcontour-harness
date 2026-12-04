@@ -1336,7 +1336,9 @@ test('alpha.82: два первых прохода и второй проход 
   f.scenario({
     reviewer: [
       verdict(false, { findings: [finding('Медиа не через Caddy')] }),
-      verdict(false, { findings: [finding('prod.env без MEDIA_URL')] }),
+      verdict(false, {
+        findings: [{ ...finding('prod.env без MEDIA_URL'), path: 'deploy/prod.env' }],
+      }),
     ],
     refuter: {
       recordPrompt: true,
@@ -1419,8 +1421,9 @@ test('alpha.83: второй первый проход — другой запр
   assert.equal(second.replace(SECOND_FIRST_PASS_TEXT + '\n\n', ''), first, 'остальное — то же');
 });
 
-// Ревью alpha.83 S2: то же правило в соседних строках, разный текст — два дефекта.
-test('ревью alpha.83 S2: security в строках 10 и 12 с разным текстом — две находки', async () => {
+// alpha.84 (B3): тот же путь, строки рядом, разный текст — один дефект (было:
+// ревью alpha.83 S2 — два); оба текста и оба правила остаются.
+test('alpha.84: security в строках 10 и 12 с разным текстом — одна находка с обоими текстами', async () => {
   const f = fixture((p) => (p.review.passes = { release: 'off' }));
   ready(f.engine, graphOf({ w: [] }));
   accept(f.engine, f.base, f.head);
@@ -1430,13 +1433,17 @@ test('ревью alpha.83 S2: security в строках 10 и 12 с разны�
         findings: [{ ...finding('токен пишется в журнал'), rule: 'security', line: 10 }],
       }),
       verdict(false, {
-        findings: [{ ...finding('форма без проверки CSRF'), rule: 'security', line: 12 }],
+        findings: [{ ...finding('форма без проверки CSRF'), rule: 'csrf', line: 12 }],
       }),
     ],
   });
   const r = await f.review();
-  assert.equal(r.findings.length, 2, 'два дефекта — две находки');
-  assert.equal(r.independent?.added, 1);
+  assert.equal(r.findings.length, 1, 'одно место — одна находка');
+  assert.equal(r.independent?.added, 0);
+  // Какой ответ первый — порядок запуска проходов: проверка без порядка.
+  assert.deepEqual(r.findings[0]?.rule?.split(' + ').sort(), ['csrf', 'security'], 'оба правила');
+  const [one, two] = (r.findings[0]?.message ?? '').split('\nAlso reported by the other pass: ');
+  assert.deepEqual([one, two].sort(), ['токен пишется в журнал', 'форма без проверки CSRF'].sort());
 });
 
 // Ревью a83: общее правило одного файла далеко друг от друга — два дефекта.

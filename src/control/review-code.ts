@@ -967,10 +967,8 @@ const words = (message: string) =>
   new Set(message.toLowerCase().match(/[\p{L}\p{N}_]{3,}/gu) ?? []);
 const norm = (x: string | null | undefined) =>
   x?.trim().replace(/^\.\//, '').toLowerCase() || undefined;
-/** Порог похожести сообщений (Жаккар по словам) при близких строках. */
+/** Порог похожести сообщений (Жаккар по словам) у находок без строки. */
 export const SAME_DEFECT_SIMILARITY = 0.5;
-/** Порог похожести при близких строках и том же правиле (ревью alpha.83 S2). */
-export const SAME_DEFECT_RULE_SIMILARITY = 0.3;
 /** Близкие строки одного файла: разница не больше. */
 export const SAME_DEFECT_LINES = 3;
 /** Похожесть, ниже которой текст поглощённой находки дописывается к оставленной. */
@@ -986,11 +984,12 @@ function similarity(a: string, b: string): number {
 }
 
 /**
- * Один дефект в двух первых проходах (alpha.83): тот же ID находки; или тот
- * же путь, строки не дальше `SAME_DEFECT_LINES` и похожий текст (при том же
- * правиле — от `SAME_DEFECT_RULE_SIMILARITY`, иначе — от
- * `SAME_DEFECT_SIMILARITY`); без строки у одной из находок — тот же путь,
- * правило и похожий текст.
+ * Один дефект в двух первых проходах: тот же ID находки; или тот же путь и
+ * строки не дальше `SAME_DEFECT_LINES` — при любом тексте (alpha.84: второй
+ * проход пишет заголовок в одну фразу, первый — абзац, и похожесть текста
+ * одну и ту же строку не находила); без строки у одной из находок — тот же
+ * путь, правило и похожий текст (`SAME_DEFECT_SIMILARITY`). Другой путь и
+ * далёкие строки — разные дефекты.
  */
 export function sameDefect(
   subject: string,
@@ -1000,31 +999,39 @@ export function sameDefect(
   if (findingId(subject, a) === findingId(subject, b)) return true;
   const path = norm(a.path);
   if (!path || path !== norm(b.path)) return false;
+  if (a.line != null && b.line != null) return Math.abs(a.line - b.line) <= SAME_DEFECT_LINES;
+  // Находка без строки с находкой со строкой (или обе без строки) сливается
+  // только по правилу и тексту: правило «строки рядом» к ней неприменимо.
   const rule = norm(a.rule);
-  const sameRule = rule !== undefined && rule === norm(b.rule);
-  const score = similarity(a.message, b.message);
-  // Общее правило одного файла само не сливает (ревью a83): и рядом, и с
-  // тем же правилом нужен похожий текст (ревью alpha.83 S2: две разные
-  // находки `security` в строках 10 и 12 — два дефекта).
-  if (a.line != null && b.line != null)
-    return (
-      Math.abs(a.line - b.line) <= SAME_DEFECT_LINES &&
-      score >= (sameRule ? SAME_DEFECT_RULE_SIMILARITY : SAME_DEFECT_SIMILARITY)
-    );
-  return sameRule && score >= SAME_DEFECT_SIMILARITY;
+  return (
+    rule !== undefined &&
+    rule === norm(b.rule) &&
+    similarity(a.message, b.message) >= SAME_DEFECT_SIMILARITY
+  );
 }
 
-/** Оставленная находка с текстом поглощённой, если тот заметно другой. */
+/**
+ * Оставленная находка с текстом поглощённой, если тот заметно другой, и с
+ * правилами обеих (alpha.84): исправляющий видит оба описания и оба правила.
+ */
 function absorb(
   kept: ReviewResult['findings'][number],
   other: ReviewResult['findings'][number],
 ): ReviewResult['findings'][number] {
+  const rules = [kept.rule, other.rule].flatMap((r) => (r?.trim() ? [r.trim()] : []));
+  const rule = rules
+    .filter((r, i) => rules.findIndex((x) => norm(x) === norm(r)) === i)
+    .join(' + ');
+  const withRule = rule ? { ...kept, rule } : kept;
   if (
     kept.message.includes(other.message.trim()) ||
     similarity(kept.message, other.message) >= SAME_TEXT
   )
-    return kept;
-  return { ...kept, message: `${kept.message}\nAlso reported by the other pass: ${other.message}` };
+    return withRule;
+  return {
+    ...withRule,
+    message: `${kept.message}\nAlso reported by the other pass: ${other.message}`,
+  };
 }
 
 /**

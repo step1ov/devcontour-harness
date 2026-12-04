@@ -147,22 +147,24 @@ test('alpha.83: один дефект двух первых проходов —
     ),
     true,
   );
-  // Ревью alpha.83 S2: то же правило рядом, но другой текст — два дефекта.
+  // alpha.84 (B3): тот же путь и строки рядом — один дефект при любом тексте
+  // (было: ревью alpha.83 S2 — два дефекта); оба текста и оба правила остаются.
   assert.equal(
     sameDefect(
       s,
       f({ path: 'src/a.ts', rule: 'security', line: 10, message: 'token logged to console' }),
       f({ path: 'src/a.ts', rule: 'security', line: 12, message: 'CSRF check missing on form' }),
     ),
-    false,
+    true,
   );
   const security = mergeFirstPassFindings(
     s,
     [f({ path: 'src/a.ts', rule: 'security', line: 10, message: 'token logged to console' })],
     [f({ path: 'src/a.ts', rule: 'security', line: 12, message: 'CSRF check missing on form' })],
   );
-  assert.equal(security.all.length, 2, 'security в строках 10 и 12 — две находки');
-  assert.equal(security.added, 1);
+  assert.equal(security.all.length, 1, 'security в строках 10 и 12 — одна находка');
+  assert.equal(security.added, 0);
+  assert.match(security.all[0]!.message, /token logged.*\nAlso reported by the other pass: CSRF/s);
   // Общее правило одного файла само не сливает: строки далеко — разные
   // дефекты; без строки — нужен и похожий текст (ревью a83).
   assert.equal(
@@ -204,7 +206,7 @@ test('alpha.83: один дефект двух первых проходов —
     ),
     true,
   );
-  // Строки далеко или текст другой — разные.
+  // Строки далеко — разные при похожем тексте.
   assert.equal(
     sameDefect(
       s,
@@ -219,7 +221,8 @@ test('alpha.83: один дефект двух первых проходов —
       f({ path: 'src/a.ts', line: 10, message: 'session cleanup races' }),
       f({ path: 'src/a.ts', line: 11, message: 'missing env variable in compose' }),
     ),
-    false,
+    true,
+    'alpha.84 (B3): строки рядом — один дефект при любом тексте',
   );
   assert.equal(
     sameDefect(
