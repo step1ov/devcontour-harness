@@ -112,7 +112,6 @@ function fakeLaunch(
   calls: { file: string; at: number }[],
 ) {
   return (file: string) => {
-    calls.push({ file, at: Date.now() });
     const env = engineOf(policy, stateDir);
     try {
       const graph = workGraphSchema.parse(JSON.parse(readFileSync(file, 'utf8')));
@@ -124,6 +123,8 @@ function fakeLaunch(
     } finally {
       env.store.close();
     }
+    // Время — конца запуска: smoke, начатый до него, был бы раньше.
+    calls.push({ file, at: Date.now() });
     return Promise.resolve({ pid: process.pid });
   };
 }
