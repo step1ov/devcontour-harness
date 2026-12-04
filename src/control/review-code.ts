@@ -420,6 +420,7 @@ export async function reviewBranch(
       release ? FAILURE_PATHS_RELEASE_TEXT : '',
       release ? RELEASE_REVIEW_COMPLETENESS_TEXT : '',
       release ? PLAIN_CHECKOUT_RELEASE_TEXT : '',
+      release ? RELEASE_DEFECT_CLASSES_TEXT : '',
       angle ?? '',
       'Report execution.commands or an empty list with execution.noCommandsReason. Findings need a message; use null where a field does not apply.',
       names.length
@@ -949,6 +950,13 @@ export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): st
     'Diff since the previous round:\n' + diff,
   ].join('\n\n');
 }
+
+/**
+ * Классы дефектов, которые ловило ревью сдачи работы (alpha.84): без него
+ * (поток pair, исправления выпуска) их ищет каждый проход ревью выпуска.
+ */
+export const RELEASE_DEFECT_CLASSES_TEXT =
+  'Defect classes to search in every release round, everywhere they apply: tests weakened so that they pass without proving the behaviour — skipped, made conditional, or silently passing when the environment, a service or a setting is missing (a missing test environment must fail the run, not skip it); environment or config lookups that fall back to standard ports, default hosts or default services instead of failing when the setting is missing; untrusted input accepted without decoding or validating its content (for example an upload accepted by its container type or extension without a decodable image, a payload stored without validation). Each instance is a blocking finding with path, line and evidence.';
 
 /**
  * Угол второго независимого первого прохода раунда 1 ревью выпуска

@@ -1504,3 +1504,17 @@ test('alpha.83: refute — статическая пропущенная нах�
   assert.doesNotMatch(rejected.summary, /No blocking findings/, 'не сводка одобрения');
   assert.match(rejected.summary, /web\/id\.ts:3: crypto\.randomUUID по HTTP/);
 });
+
+test('alpha.84: классы дефектов ревью сдачи — в запросе каждого прохода ревью выпуска', async () => {
+  const f = fixture((p) => (p.review.passes = { release: 'off' }));
+  ready(f.engine, graphOf({ a: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({ reviewer: { ...verdict(true), recordPrompt: true } });
+  await f.review();
+  for (const n of [0, 1]) {
+    const prompt = recordedPrompt(f.scenarioPath, 'reviewer', n);
+    assert.match(prompt, /tests weakened so that they pass without proving the behaviour/);
+    assert.match(prompt, /fall back to standard ports, default hosts or default services/);
+    assert.match(prompt, /untrusted input accepted without decoding or validating/);
+  }
+});
