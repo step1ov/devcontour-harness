@@ -1225,7 +1225,7 @@ test('ревью A1 M2, L2: большая постановка обрезает
   assert.notEqual(two.digest, one.digest);
 });
 
-test('ревью final M3 (alpha.84): провал gate в review-release по виду — находка раунда: код (исправить код), инструмент (среда); отмена — отказ (повторить, без записи)', async () => {
+test('ревью final M3 (alpha.84): провал gate в review-release по виду — код: находка раунда (исправить код); только инструмент: отказ без раунда (D8); код и инструмент: находки; отмена — отказ (повторить, без записи)', async () => {
   const refusal = async (
     patch: (p: Record<string, any>) => void,
     input: (f: ReturnType<typeof fixture>) => ReleaseReviewInput = () => ({}),
@@ -1256,16 +1256,33 @@ test('ревью final M3 (alpha.84): провал gate в review-release по �
   );
   assert.match(code.gate?.message ?? '', /Fix the code so that the gate passes/);
   assert.doesNotMatch(code.gate?.message ?? '', /environment or tool failure/);
+  // Решение D8: каждый провал — окружение или инструмент — отказ, раунда нет.
   const tool = await refusal(
     (p) => (p.repositories[0].gates[0].command = ['sh', '-c', 'harness-no-such-tool-xyz --run']),
   );
+  assert.equal(tool.record, undefined, 'раунд не записан');
   assert.match(
-    tool.gate?.message ?? '',
-    /environment or tool failure \([a-z-]+\)/,
-    tool.gate?.message,
+    tool.message,
+    /не прошёл только по окружению или инструменту \(unit: [a-z-]+\).*раунд ревью не записан/,
+    tool.message,
   );
-  assert.match(tool.gate?.message ?? '', /fix the environment or the gate definition/);
-  assert.doesNotMatch(tool.gate?.message ?? '', /Fix the code/);
+  // Провал кода рядом с провалом инструмента — находки раунда, как прежде.
+  const mixed = await refusal((p) => {
+    const gates = p.repositories[0].gates as Record<string, unknown>[];
+    const unit = gates[0]!;
+    gates.push({
+      ...structuredClone(unit),
+      id: 'lint',
+      command: ['sh', '-c', 'harness-no-such-tool-xyz --run'],
+    });
+    unit.command = [process.execPath, '-e', 'process.exit(1)'];
+  });
+  assert.equal(mixed.record?.approved, false, mixed.message);
+  const lint = mixed.record?.findings.find((x) => x.rule === 'controller-gate:lint');
+  assert.match(lint?.message ?? '', /environment or tool failure \([a-z-]+\)/, lint?.message);
+  assert.match(lint?.message ?? '', /fix the environment or the gate definition/);
+  assert.doesNotMatch(lint?.message ?? '', /Fix the code/);
+  assert.match(mixed.gate?.message ?? '', /Fix the code so that the gate passes/);
   const abort = new AbortController();
   setTimeout(() => abort.abort(new Error('отменено')), 400);
   const cancelled = await refusal(
@@ -1448,17 +1465,17 @@ test('alpha.83: второй первый проход — другой запр
 
 // alpha.84 (B3): тот же путь, строки рядом, разный текст — один дефект (было:
 // ревью alpha.83 S2 — два); оба текста и оба правила остаются.
-test('alpha.84: security в строках 10 и 12 с разным текстом — одна находка с обоими текстами', async () => {
+test('alpha.84: находки в строках 10 и 12 об одном дефекте (общие слова) — одна находка с обоими текстами', async () => {
   const f = fixture((p) => (p.review.passes = { release: 'off' }));
   ready(f.engine, graphOf({ w: [] }));
   accept(f.engine, f.base, f.head);
   f.scenario({
     reviewer: [
       verdict(false, {
-        findings: [{ ...finding('токен пишется в журнал'), rule: 'security', line: 10 }],
+        findings: [{ ...finding('форма входа пишет токен в журнал'), rule: 'security', line: 10 }],
       }),
       verdict(false, {
-        findings: [{ ...finding('форма без проверки CSRF'), rule: 'csrf', line: 12 }],
+        findings: [{ ...finding('токен формы входа виден в журнале'), rule: 'logging', line: 12 }],
       }),
     ],
   });
@@ -1466,9 +1483,16 @@ test('alpha.84: security в строках 10 и 12 с разным тексто
   assert.equal(r.findings.length, 1, 'одно место — одна находка');
   assert.equal(r.independent?.added, 0);
   // Какой ответ первый — порядок запуска проходов: проверка без порядка.
-  assert.deepEqual(r.findings[0]?.rule?.split(' + ').sort(), ['csrf', 'security'], 'оба правила');
+  assert.deepEqual(
+    r.findings[0]?.rule?.split(' + ').sort(),
+    ['logging', 'security'],
+    'оба правила',
+  );
   const [one, two] = (r.findings[0]?.message ?? '').split('\nAlso reported by the other pass: ');
-  assert.deepEqual([one, two].sort(), ['токен пишется в журнал', 'форма без проверки CSRF'].sort());
+  assert.deepEqual(
+    [one, two].sort(),
+    ['форма входа пишет токен в журнал', 'токен формы входа виден в журнале'].sort(),
+  );
 });
 
 // Ревью a83: общее правило одного файла далеко друг от друга — два дефекта.
@@ -1734,6 +1758,32 @@ test('alpha.84: прерванный прогон gates останавливае
     .split('\n')
     .filter((l) => l.startsWith('worktree '));
   assert.equal(trees.length, 1, trees.join('\n'));
+});
+
+// Решение D8: прогон, где каждый провал — окружение или инструмент, сразу
+// останавливает проходы reviewer: раунд не тратится и не ждёт reviewer.
+test('alpha.84 review (D8): провал gates только по окружению останавливает проходы; раунда нет', async () => {
+  const f = fixture((p) => {
+    p.review.passes = { release: 'off' };
+    p.repositories[0].gates[0].command = ['sh', '-c', 'harness-no-such-tool-xyz --run'];
+  });
+  ready(f.engine, graphOf({ a: [] }));
+  accept(f.engine, f.base, f.head);
+  f.scenario({ reviewer: { ...verdict(true), holdUntil: f.scenarioPath + '.never' } });
+  const started = Date.now();
+  await assert.rejects(
+    f.review(),
+    (e: unknown) =>
+      e instanceof HarnessError &&
+      e.code === 'NOT_READY' &&
+      /только по окружению или инструменту/.test(e.message),
+  );
+  assert.ok(Date.now() - started < 60_000, 'проходы не дождались reviewer');
+  assert.equal(
+    f.engine.read((v) => v.locals('code-reviews', WORKSPACE_OWNER).length),
+    0,
+    'раунд не записан',
+  );
 });
 
 // alpha.84 (B4): переменная, добавленная изменениями раунда в пример
