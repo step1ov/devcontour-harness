@@ -66,6 +66,8 @@ run and wakes you with the result (fix the environment, then
 included. Release review findings go back to the same writer session as a
 fixes order the driver builds itself; the next round checks them. You are
 woken for writer questions, failures, budget, the approved release
-(`release done`) and the round-cap stop (`release.maxRounds`, default 4, or
+(`release done`), a round where a gate failed for environment or tool
+reasons (`controller-gate:*` saying so: your repair, not the writer's) and
+the round-cap stop (`release.maxRounds`, default 4, or
 a round with more new blocking findings than it closed: the driver exits
 `owner`). First-time setup is yours as in solo.

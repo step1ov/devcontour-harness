@@ -116,6 +116,6 @@ export function controllerChecksWriterText(
     `Controller checks (runs after the controller commit): ${named}. ` +
     'They compare the tree with the last commit or need a clean committed tree, and you must not commit, so they cannot pass in your worktree: at self-check do not run them as written, do not report them as failing and do not ask about them. ' +
     'Instead check what they protect against the working tree: for a diff check, save the output of the same git diff without --exit-code/--quiet, run the gates it depends on (generators), and compare again — no new difference beyond your own edits is a pass; for a clean-tree check, make sure the gates you ran left no files outside your change. ' +
-    'The harness runs these gates as written after it commits your change; a failure there comes back to you.'
+    'The harness runs these gates as written after it commits your change (at handover, or in the full gates run of the release review when the flow has no handover gates); a failure there comes back to you.'
   );
 }
