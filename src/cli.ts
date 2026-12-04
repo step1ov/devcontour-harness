@@ -139,7 +139,8 @@ import {
   type WaitKind,
 } from './control/wait.ts';
 import { DRIVE_EXIT_CODES, driveLead, parseAgentTemplate } from './control/drive.ts';
-import { detachRun, harnessInvocation } from './control/detach.ts';
+import { activeReleaseReview, detachRun, harnessInvocation } from './control/detach.ts';
+import { stateStackScope, teardownStateStacks } from './control/stack-teardown.ts';
 import { guideSection } from './guide/guide.ts';
 import { recordGatesRun } from './control/release-gates.ts';
 
@@ -2079,6 +2080,17 @@ async function run(
         // Итог выпуска закрывает нити solo (alpha.79): их деревья и сессии
         // убраны; сбой уборки итог не меняет (её доделает cleanup --run).
         if (command === 'release-done') await h.runner.closeSoloThreads().catch(() => undefined);
+        // Стеки docker попыток выпуска (alpha.85): сняты; сбой уборки итог не меняет.
+        if (command === 'release-done') {
+          const state = resolve(need('state'));
+          await teardownStateStacks(
+            h.engine.read((view) => stateStackScope(view, state)),
+            {
+              busy: !!activeReleaseReview(state),
+              log: (line) => process.stderr.write(`harness: ${line}\n`),
+            },
+          ).catch(() => undefined);
+        }
         // Рекомендательное ревью выпуска не пройдено (alpha.69): выпуск закрыт, предупреждение.
         if (data.warning) process.stderr.write(`harness: RELEASE_REVIEW: ${data.warning}\n`);
         return { command, data };

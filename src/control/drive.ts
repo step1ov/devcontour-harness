@@ -65,6 +65,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import {
   HarnessError,
   WORKSPACE_OWNER,
+  harnessModeOf,
   inputPolicyOf,
   leadAnswerBasis,
   pairFlowOn,
@@ -99,6 +100,7 @@ import {
 } from './detach.ts';
 import { releaseReviewRequired, releaseReviewState } from './release-review-state.ts';
 import { pairReleaseGraph, pairRoundDecision, pairSetupProblem } from './pair.ts';
+import { stateStackScope, teardownStateStacks } from './stack-teardown.ts';
 import { pendingKind, releaseReady, waitForEvents, waitStatusLine, type WaitData } from './wait.ts';
 
 /** Исходы драйвера и их коды выхода (коды `wait` 10–16 не пересекаются, кроме aborted). */
@@ -1952,6 +1954,18 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   } finally {
     pairSmoke.abort();
     unmark?.();
+    // Выход драйвера тонкого режима (alpha.85): стеки docker попыток этого
+    // состояния сняты, если ничего не идёт; сбой уборки выход не меняет.
+    if (harnessModeOf(input.policy) === 'thin') {
+      const scope = readState(input.stateDir, (view) =>
+        stateStackScope(view, resolve(input.stateDir)),
+      );
+      if (scope)
+        await teardownStateStacks(scope, {
+          busy: !!activeReleaseReview(input.stateDir),
+          log,
+        }).catch(() => undefined);
+    }
     if (!input.logDir) rmSync(promptDir, { recursive: true, force: true });
     if (wrapperDir !== promptDir) rmSync(wrapperDir, { recursive: true, force: true });
   }
