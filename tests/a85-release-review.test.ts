@@ -39,6 +39,7 @@ import {
   RELEASE_SCOPE_TEXT,
   addedTokens,
   findingPaths,
+  lockOrGeneratedFile,
   outsideReleaseFinding,
 } from '../src/control/review-code.ts';
 import { RELEASE_FRAME_FIX_TEXT } from '../src/thin/prompt.ts';
@@ -299,6 +300,31 @@ test('alpha.85 R1: страховка — блокирующая находка 
   assert.equal(outsideWith('PHOTO_MAX_BYTES is not validated here'), false);
   assert.equal(outsideWith('contextLine is unused'), true, 'строка контекста diff — не добавлена');
   assert.equal(outsideWith('Checkout total ignores discounts'), true);
+  // Ревью R2-N4: строки lock-файлов и сгенерированных файлов — не имена выпуска.
+  const bump = addedTokens(
+    [
+      'diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml',
+      '--- a/pnpm-lock.yaml',
+      '+++ b/pnpm-lock.yaml',
+      '+  left-pad-utils: 1.0.0',
+      'diff --git a/web/dist/app.min.js b/web/dist/app.min.js',
+      '--- a/web/dist/app.min.js',
+      '+++ b/web/dist/app.min.js',
+      '+var renderGallery=function(){}',
+      'diff --git a/src/gallery.js b/src/gallery.js',
+      '--- /dev/null',
+      '+++ b/src/gallery.js',
+      '+export function showGallery() {}',
+      '++++ counter_value',
+    ].join('\n'),
+  );
+  assert.ok(bump.has('showGallery'));
+  assert.ok(!bump.has('left-pad-utils'), 'lock-файл');
+  assert.ok(!bump.has('renderGallery'), 'сгенерированный файл');
+  assert.ok(bump.has('counter_value'), 'строка «+++» в коде — не заголовок файла');
+  assert.equal(lockOrGeneratedFile('packages/api/yarn.lock'), true);
+  assert.equal(lockOrGeneratedFile('src/__generated__/schema.ts'), true);
+  assert.equal(lockOrGeneratedFile('src/locker.ts'), false);
   // Ревью B-N7: `a/`/`b/` снимается только у пути в стиле diff.
   assert.deepEqual(
     findingPaths('a/b.js', () => false),

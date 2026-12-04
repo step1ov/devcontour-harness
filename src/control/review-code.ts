@@ -1462,14 +1462,40 @@ const PREEXISTING_MARKER =
   /\bpre-?existing\b|\bexisting before\b|\balready present (?:at|in|on) (?:the )?(?:base|merge[- ]base)\b|уже было|существовал[аио]? до|вне выпуска/iu;
 
 /**
+ * Lock-файл или сгенерированный файл (ревью R2-N4): имена пакетов и
+ * сгенерированные символы — не то, что выпуск ввёл своим кодом.
+ */
+export const lockOrGeneratedFile = (path: string) =>
+  /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|[^/]*\.lock|go\.sum|[^/]*\.(?:min\.(?:js|css)|map|snap|pb\.go)|[^/]*_pb2\.py|[^/]*\.generated\.[^/]+)$/i.test(
+    path,
+  ) || /(?:^|\/)(?:__generated__|__snapshots__|generated|dist|build)\//.test(path);
+
+/**
  * Имена из добавленных строк diff выпуска (ревью B-S6): идентификаторы от 4
  * символов вида camelCase/snake_case/kebab-case, ключи UPPER_CASE и пути
- * `/…`. Находка, называющая такое имя, — о том, что выпуск ввёл.
+ * `/…`. Находка, называющая такое имя, — о том, что выпуск ввёл. Строки
+ * lock-файлов и сгенерированных файлов не берутся (`lockOrGeneratedFile`):
+ * большое обновление зависимостей иначе заполняло бы набор именами пакетов.
  */
 export function addedTokens(diff: string): Set<string> {
   const out = new Set<string>();
+  let skip = false;
+  let prev = '';
   for (const line of diff.split('\n')) {
-    if (!line.startsWith('+') || line.startsWith('+++')) continue;
+    const header = prev.startsWith('--- ') && line.startsWith('+++ ');
+    prev = line;
+    if (line.startsWith('diff --git ')) {
+      // `diff --git a/<путь> b/<путь>`: файл до его заголовка `+++`.
+      const m = / b\/(.+)$/.exec(line);
+      skip = !!m && lockOrGeneratedFile(m[1]!);
+      continue;
+    }
+    if (header) {
+      const path = line.slice(4).replace(/^b\//, '');
+      if (path !== '/dev/null') skip = lockOrGeneratedFile(path);
+      continue;
+    }
+    if (skip || !line.startsWith('+')) continue;
     for (const t of tokensOf(line.slice(1))) {
       out.add(t);
       if (out.size >= 20000) return out;
