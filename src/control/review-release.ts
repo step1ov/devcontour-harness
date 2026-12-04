@@ -34,7 +34,7 @@ import { recordDocsWorks } from './lead.ts';
 import { pairReleaseReviewCap } from './pair.ts';
 import { failureSummaryLine } from '../verification/failure-summary.ts';
 import { checkGates, commitOf } from './gates-check.ts';
-import { fullGatesProblem, recordGatesRun } from './release-gates.ts';
+import { foldHeldBack, fullGatesProblem, recordGatesRun } from './release-gates.ts';
 import {
   GATE_ENVIRONMENT_TEXT,
   gatesEvidenceFor,
@@ -415,13 +415,18 @@ async function releaseGates(
         run.gates.some((x) => x.gate === g.coveredBy)
       ),
   );
+  // Каскад `not-run` (alpha.85): gate, не исполненный из-за провала своей
+  // предпосылки, — не находка; находка — у провалившегося корня, и она
+  // называет удержанные им gates.
+  const { roots, held } = foldHeldBack(repo, failed);
+  const rootGates = failed.filter((g) => roots.includes(g.gate));
   // Каждый провал — окружение или инструмент (alpha.84, решение D8): код
   // ни при чём, исправлять в раунде нечего — отказ `NOT_READY` с причиной
   // окружения, раунд не записывается, проходы останавливаются. Провал кода
   // рядом с провалом окружения — находки раунда, как прежде.
-  if (failed.length && failed.every((g) => g.environment))
+  if (rootGates.length && rootGates.every((g) => g.environment))
     throw refuse(
-      `review-release: полный прогон gates ${repo.id} на ${sha.slice(0, 12)} не прошёл только по окружению или инструменту (${failed.map((g) => `${g.gate}: ${g.environment}`).join('; ')}) — это не провал кода, раунд ревью не записан: исправьте окружение или определение gate и повторите review-release`,
+      `review-release: полный прогон gates ${repo.id} на ${sha.slice(0, 12)} не прошёл только по окружению или инструменту (${rootGates.map((g) => `${g.gate}: ${g.environment}`).join('; ')}) — это не провал кода, раунд ревью не записан: исправьте окружение или определение gate и повторите review-release`,
     );
   // Прогон прошёл, а запись состояния его не принимает (итог не записан,
   // основание другое) — не провал кода: прежний отказ до приёмки.
@@ -435,7 +440,11 @@ async function releaseGates(
   const evidence = await gatesEvidenceFor(ctx.stateDir, repo.id, sha);
   return {
     ...(evidence ? { evidence } : {}),
-    findings: failed.map((g) => ({ gate: g.gate, message: gateFindingText(repo, run, g) })),
+    findings: rootGates.map((g) => ({
+      gate: g.gate,
+      message: gateFindingText(repo, run, g, held.get(g.gate) ?? []),
+    })),
+    heldBack: [...held.values()].flat(),
     run: { id: run.id, passed: run.passed, durationMs: run.durationMs },
     startedAt,
   };
@@ -446,6 +455,7 @@ function gateFindingText(
   repo: ExecutionPolicy['repositories'][number],
   run: Awaited<ReturnType<typeof checkGates>>,
   g: Awaited<ReturnType<typeof checkGates>>['gates'][number],
+  held: readonly string[] = [],
 ): string {
   const command = repo.gates.find((x) => x.id === g.gate)?.command;
   const detail = (
@@ -457,6 +467,9 @@ function gateFindingText(
   return [
     `Gate ${g.gate} ${g.status === 'failed' ? 'failed' : `did not pass (${g.status})`} in the full gates run ${run.id} on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
     command ? `Command: ${command.join(' ')}.` : '',
+    held.length
+      ? `It held back ${held.length} gate${held.length === 1 ? '' : 's'} that depend${held.length === 1 ? 's' : ''} on it and did not run: ${held.join(', ')} (not separate findings; they run again in the next release round).`
+      : '',
     g.environment
       ? `${GATE_ENVIRONMENT_TEXT} (${g.environment}), not a code defect: fix the environment or the gate definition, then rerun the release review.`
       : 'Fix the code so that the gate passes; the next release round reruns the full gates.',

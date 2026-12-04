@@ -227,6 +227,11 @@ export interface ReleaseGatesOutcome {
   evidence?: CodeReviewGates;
   /** Блокирующие находки провалившихся gates (`GATE_RULE_PREFIX`). */
   findings: { gate: string; message: string }[];
+  /**
+   * Gates, не исполненные из-за провала своей предпосылки (alpha.85): не
+   * находки; их прежняя находка остаётся как была — прогон её не проверил.
+   */
+  heldBack?: string[];
   run: { id: string; passed: boolean; durationMs: number };
   /** Начало прогона (мс эпохи): от него считается стена раунда. */
   startedAt: number;
@@ -940,6 +945,13 @@ export async function reviewBranch(
         const now = controllerNow.get(f.id);
         if (now) return { ...f, ...clipped(now), status: 'open' as const, changedIn: round };
         if (f.status !== 'open') return f;
+        // Gate удержан провалом предпосылки (alpha.85): исхода нет — прежняя
+        // находка остаётся как была, не закрыта и не новая.
+        if (
+          f.rule!.startsWith(GATE_RULE_PREFIX) &&
+          gatesRun?.heldBack?.includes(f.rule!.slice(GATE_RULE_PREFIX.length))
+        )
+          return f;
         const basis = f.rule!.startsWith(GATE_RULE_PREFIX)
           ? `controller: gate passed in the full gates run on ${head.slice(0, 12)}`
           : settingsClosed.get(f.id);
