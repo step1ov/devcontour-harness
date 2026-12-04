@@ -76,6 +76,7 @@ import {
   inputSourceId,
   latestAnswer,
   leadAnswerBasis,
+  leadAnswerLimit,
   type LeadAnswersRule,
   impactOf,
   pinnedInputPolicy,
@@ -3677,6 +3678,7 @@ export class Engine {
         question: structuredClone(question.question),
         effectiveSeverity: question.effectiveSeverity,
         floors: [...question.floors],
+        ...(question.gate ? { gate: question.gate } : {}),
         ...(input.normalized?.length
           ? { normalized: input.normalized.slice(0, 10).map((n) => n.slice(0, 300)) }
           : {}),
@@ -3842,6 +3844,17 @@ export class Engine {
           [{ path: ['--reason'], message: 'reason-required' }],
         );
       const leadBasis = basis === 'technical' || basis === 'severity' ? basis : undefined;
+      // Технический вопрос о критической области вне `technicalAreas` (alpha.84):
+      // ведущий только подтверждает рекомендованный исполнителем вариант.
+      if (
+        answer.actor.kind === 'lead' &&
+        leadAnswerLimit(request, inputPolicy) === 'recommended' &&
+        (answer.optionId ?? null) !== request.question.recommended
+      )
+        throw new HarnessError(
+          'OPERATOR_ANSWER_REQUIRED',
+          `Запрос ${id}: технический вопрос о критической области (${request.question.affects.join(', ')}) ведущий решает только рекомендованным вариантом ${request.question.recommended} (input-answer --actor lead --option ${request.question.recommended} --reason …); иной выбор — человеку: передайте ему вопрос, варианты и рекомендацию дословно и запишите его ответ: input-answer --actor operator.`,
+        );
       const text = answer.text.trim();
       const content = {
         text,

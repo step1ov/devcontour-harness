@@ -12,6 +12,7 @@ import {
   cliDataSchemas,
   inputPolicyOf,
   leadAnswerBasis,
+  leadAnswerLimit,
   leadAnswersRule,
   leadAnswersSourceOf,
   type InputFloor,
@@ -72,6 +73,10 @@ const basis = (
     inputPolicyOf(policy),
   );
 
+/** Предел ответа ведущего (alpha.84): `recommended` — только рекомендованный вариант. */
+const limit = (q: InputQuestion, policy: Parameters<typeof inputPolicyOf>[0]) =>
+  leadAnswerLimit({ kind: 'question', blocking: true, ...rated(q) }, inputPolicyOf(policy));
+
 const light = (inputPolicy?: Record<string, unknown>) =>
   policyOf((p) => {
     p.harnessMode = 'light';
@@ -122,18 +127,34 @@ test('alpha.72: облегчённый режим — умолчание отв�
 
 test('alpha.72: вопросы пилота 9 — договор и API у владельца, внутренняя развилка у ведущего', () => {
   // Секреты до env-up в пилоте: severity 10, contract → минимум declared, владелец (ревью H1).
+  // С alpha.84 технический вопрос с рекомендацией — ведущему, но только
+  // рекомендованным вариантом; без рекомендации — владельцу.
   assert.deepEqual(rated(secretsQuestion()).floors, ['declared']);
-  assert.equal(basis(secretsQuestion(), light()), null);
-  // Сериализация File[] в SDK: contract и api — тоже владелец.
-  assert.equal(basis(secretsQuestion({ affects: ['contract', 'api'] }), light()), null);
+  assert.equal(basis(secretsQuestion({ recommended: null }), light()), null);
+  assert.equal(basis(secretsQuestion(), light()), 'technical');
+  assert.equal(limit(secretsQuestion(), light()), 'recommended');
+  // Сериализация File[] в SDK: contract и api — так же.
+  assert.equal(
+    basis(secretsQuestion({ affects: ['contract', 'api'], recommended: null }), light()),
+    null,
+  );
+  assert.equal(limit(secretsQuestion({ affects: ['contract', 'api'] }), light()), 'recommended');
   // Та же развилка, названная внутренней, — ведущему.
   const internal = secretsQuestion({ affects: ['internal'] });
   assert.deepEqual(rated(internal).floors, ['declared']);
   assert.equal(basis(internal, light()), 'technical');
+  assert.equal(limit(internal, light()), undefined, 'область ведущего — любой вариант');
   // `internal` сама минимума не ставит: severity 8 — без минимумов.
   assert.deepEqual(rated(secretsQuestion({ severity: 8, affects: ['internal'] })).floors, []);
-  // internal вместе с критической областью — владелец.
-  assert.equal(basis(secretsQuestion({ affects: ['internal', 'contract'] }), light()), null);
+  // internal вместе с критической областью — владелец (с рекомендацией — ведущий, только она).
+  assert.equal(
+    basis(secretsQuestion({ affects: ['internal', 'contract'], recommended: null }), light()),
+    null,
+  );
+  assert.equal(
+    limit(secretsQuestion({ affects: ['internal', 'contract'] }), light()),
+    'recommended',
+  );
   // Самооценка 10 без области — владелец (ревью M3).
   assert.equal(basis(secretsQuestion({ affects: [] }), light()), null);
   // Владелец назвал договор и API явно — ведущему.
@@ -141,6 +162,7 @@ test('alpha.72: вопросы пилота 9 — договор и API у вл�
     leadAnswers: { technical: true, technicalAreas: ['internal', 'contract', 'api'] },
   });
   assert.equal(basis(secretsQuestion(), listed), 'technical');
+  assert.equal(limit(secretsQuestion(), listed), undefined);
   assert.equal(basis(secretsQuestion({ affects: ['contract', 'api'] }), listed), 'technical');
   // Строгий режим — прежнее правило, даже с явным согласием.
   assert.equal(basis(internal, strict()), null);
@@ -161,10 +183,9 @@ test('alpha.72: вопросы пилота 9 — договор и API у вл�
   // Миграция (alpha.74, P10-5) — у ведущего по умолчанию; явный список без неё — владелец.
   const migration = secretsQuestion({ affects: ['migration'] });
   assert.equal(basis(migration, light()), 'technical');
-  assert.equal(
-    basis(migration, light({ leadAnswers: { technical: true, technicalAreas: ['internal'] } })),
-    null,
-  );
+  const internalOnly = light({ leadAnswers: { technical: true, technicalAreas: ['internal'] } });
+  assert.equal(basis({ ...migration, recommended: null }, internalOnly), null);
+  assert.equal(limit(migration, internalOnly), 'recommended');
   // Запрос writer объясняет область internal рядом с критическими.
   const text = inputPolicyText({ threshold: 7, criticalPaths: [] });
   assert.match(text, /name it `internal` in `affects`/);
@@ -172,8 +193,12 @@ test('alpha.72: вопросы пилота 9 — договор и API у вл�
 });
 
 test('alpha.72: продукт, приёмка, видимое пользователю и критический путь — человеку и в облегчённом режиме', () => {
-  for (const area of ['product', 'acceptance'] as const)
-    assert.equal(basis(secretsQuestion({ affects: ['contract', area] }), light()), null, area);
+  for (const area of ['product', 'acceptance'] as const) {
+    const q = secretsQuestion({ affects: ['contract', area] });
+    assert.equal(basis({ ...q, recommended: null }, light()), null, area);
+    // alpha.84: с рекомендацией — ведущему, только рекомендованным вариантом.
+    assert.equal(limit(q, light()), 'recommended', area);
+  }
   assert.equal(basis(secretsQuestion({ impact: 'user-visible' }), light()), null);
   const noImpact = secretsQuestion();
   delete noImpact.impact;
@@ -265,8 +290,8 @@ test('alpha.72: input-answer --actor lead — принят в облегчённ
   );
   assert.equal(e.code, 'OPERATOR_ANSWER_REQUIRED');
   old.store.close();
-  // Облегчённый режим, вопрос о продукте — отказ называет области ведущего.
-  const product = stopped(secretsQuestion({ affects: ['product'] }), light());
+  // Облегчённый режим, вопрос о продукте без рекомендации — отказ называет области ведущего.
+  const product = stopped(secretsQuestion({ affects: ['product'], recommended: null }), light());
   const p = refusal(() =>
     product.engine.answerInput(
       product.request.id,
@@ -276,17 +301,29 @@ test('alpha.72: input-answer --actor lead — принят в облегчённ
   );
   assert.equal(p.code, 'OPERATOR_ANSWER_REQUIRED');
   assert.match(p.message, /кроме internal/);
-  // Вопрос пилота о договоре — тоже владельцу.
+  // Вопрос пилота о договоре (alpha.84): ведущий — только рекомендованным вариантом.
   const contract = stopped(secretsQuestion(), light());
+  const other = refusal(() =>
+    contract.engine.answerInput(
+      contract.request.id,
+      { text: 'x', optionId: 'support_initializer', actor: { kind: 'lead' }, reason: 'r' },
+      1,
+    ),
+  );
+  assert.equal(other.code, 'OPERATOR_ANSWER_REQUIRED');
+  assert.match(other.message, /только рекомендованным вариантом controller_secrets/);
   assert.equal(
-    refusal(() =>
-      contract.engine.answerInput(
-        contract.request.id,
-        { text: 'x', actor: { kind: 'lead' }, reason: 'r' },
-        1,
-      ),
-    ).code,
-    'OPERATOR_ANSWER_REQUIRED',
+    contract.engine.answerInput(
+      contract.request.id,
+      {
+        text: 'Секреты генерирует harness',
+        optionId: 'controller_secrets',
+        actor: { kind: 'lead' },
+        reason: 'r',
+      },
+      1,
+    ).request.answers[0]!.basis,
+    'technical',
   );
   contract.store.close();
   product.store.close();
@@ -332,8 +369,11 @@ test('alpha.74, P10-5: технический вопрос о миграции �
     ['migration', 'api'],
     ['migration', 'product'],
     ['acceptance'],
-  ] as const)
-    assert.equal(basis(secretsQuestion({ affects: [...affects] }), thin()), null, affects.join());
+  ] as const) {
+    const q = secretsQuestion({ affects: [...affects] });
+    assert.equal(basis({ ...q, recommended: null }, thin()), null, affects.join());
+    assert.equal(limit(q, thin()), 'recommended', affects.join());
+  }
   assert.equal(
     basis(secretsQuestion({ affects: ['migration'], impact: 'user-visible' }), thin()),
     null,

@@ -40,7 +40,7 @@ export interface WorkInputView {
  */
 export function workInputOf(
   requests: readonly (RequestLike &
-    Partial<Pick<InputRequest, 'answers' | 'blocking' | 'floors' | 'question'>>)[],
+    Partial<Pick<InputRequest, 'answers' | 'blocking' | 'floors' | 'question' | 'gate'>>)[],
   /** Действующая политика вопросов: по ней `leadMay`; нет — поле не вычисляется. */
   policy?: Pick<InputPolicy, 'leadAnswers'>,
 ): {
@@ -66,6 +66,7 @@ export function workInputOf(
             effectiveSeverity: question.effectiveSeverity,
             floors: question.floors,
             question: question.question,
+            ...(question.gate ? { gate: question.gate } : {}),
           },
           policy,
         )

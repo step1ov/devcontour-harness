@@ -446,7 +446,7 @@ async function candidateOf(
   kit.decideInput(
     attempt,
     decided,
-    evaluateInput(decided, policy, changed),
+    evaluateInput(decided, policy, changed, repo.gates),
     response.callId,
     normalized?.issues,
   );

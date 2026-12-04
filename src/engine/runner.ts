@@ -2734,6 +2734,7 @@ export class Runner {
                       decided,
                       attempt.inputPolicy ?? inputPolicyOf(this.policy),
                       changed,
+                      repo.gates,
                     );
                     // Генераторы — только для готовой работы: черновик с
                     // вопросом или незавершённостью не перегенерируется (его

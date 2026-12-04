@@ -64,11 +64,7 @@ export interface LeadAnswersRule {
  * критический путь политики) — всегда человеку.
  */
 export function leadAnswerBasis(
-  r: Pick<InputRequest, 'kind' | 'blocking' | 'effectiveSeverity'> &
-    Partial<Pick<InputRequest, 'floors'>> & {
-      /** Нет `question` или `floors` (вызов alpha.54) — технический путь закрыт. */
-      question?: Pick<InputQuestion, 'impact'> & Partial<Pick<InputQuestion, 'affects'>>;
-    },
+  r: LeadAnswerRequest,
   policy: { leadAnswers?: LeadAnswersRule | undefined },
 ): 'non-blocking' | LeadAnswerBasis | null {
   if (!blockingQuestion(r)) return 'non-blocking';
@@ -79,11 +75,59 @@ export function leadAnswerBasis(
     return r.question !== undefined &&
       r.floors !== undefined &&
       impactOf(r.question) === 'technical' &&
-      technicalFloorsAllowed(r.floors, r.question.affects, lead.technicalAreas) &&
+      (technicalFloorsAllowed(r.floors, r.question.affects, lead.technicalAreas) ||
+        (!!lead.technicalAreas?.length && technicalBeyondAreas(r))) &&
       withinMax
       ? 'technical'
       : null;
   return lead.maxSeverity !== undefined && withinMax ? 'severity' : null;
+}
+
+/** Запрос в объёме, который читает правило ответов ведущего. */
+export type LeadAnswerRequest = Pick<InputRequest, 'kind' | 'blocking' | 'effectiveSeverity'> &
+  Partial<Pick<InputRequest, 'floors' | 'gate'>> & {
+    /** Нет `question` или `floors` (вызов alpha.54) — технический путь закрыт. */
+    question?: Pick<InputQuestion, 'impact'> &
+      Partial<Pick<InputQuestion, 'affects' | 'recommended'>>;
+  };
+
+/**
+ * Технический вопрос с минимумом `declared` вне `technicalAreas`, который всё
+ * же у ведущего (alpha.84), — только там, где у ведущего есть области
+ * (умолчание облегчённого и тонкого режимов или явный список; строгий режим
+ * и пустой список — прежнее правило), и без изменённого критического пути:
+ *
+ * - вопрос об определении gate или самопроверки (`gate`): gate, который не
+ *   проходит в дереве исполнителя, противоречие gates и поручения — дело
+ *   ведущего, какие бы области (`acceptance`) ни назвал исполнитель;
+ * - вопрос с рекомендованным вариантом о названной критической области:
+ *   исполнитель сказал, что ни один вариант не меняет результата для
+ *   пользователя, — ведущий может выбрать только рекомендованный
+ *   (`leadAnswerLimit`), иной выбор — человеку.
+ */
+function technicalBeyondAreas(r: LeadAnswerRequest) {
+  if (!r.floors || r.floors.includes('critical-path')) return false;
+  // Самооценка 10 без названной области (ревью M3) — по-прежнему человеку.
+  return (
+    r.gate !== undefined ||
+    ((r.question?.recommended ?? null) !== null && !!r.question?.affects?.length)
+  );
+}
+
+/**
+ * Предел ответа ведущего на блокирующий вопрос (alpha.84): `recommended` —
+ * ведущий отвечает только рекомендованным вариантом (технический вопрос о
+ * критической области вне `technicalAreas`, не о gate); `undefined` — без
+ * предела (или ведущий не отвечает вовсе — это решает `leadAnswerBasis`).
+ */
+export function leadAnswerLimit(
+  r: LeadAnswerRequest,
+  policy: { leadAnswers?: LeadAnswersRule | undefined },
+): 'recommended' | undefined {
+  if (leadAnswerBasis(r, policy) !== 'technical') return undefined;
+  const lead = policy.leadAnswers!;
+  if (technicalFloorsAllowed(r.floors!, r.question!.affects, lead.technicalAreas)) return undefined;
+  return r.gate !== undefined ? undefined : 'recommended';
 }
 
 /** Минимумы технического вопроса, при которых он остаётся у ведущего. */
@@ -140,14 +184,14 @@ export function leadAnswersRule(policy: { leadAnswers?: LeadAnswersRule | undefi
         'Технические вопросы (результат для пользователя не меняется) ведущий решает сам и записывает причину' +
         (max !== undefined ? `, если их серьёзность не выше ${max} из 10` : '') +
         (areas.length ? `, в том числе о ${areas.map((a) => areaRu[a]).join(' и ')}` : '') +
-        '. Вопросы, которые меняют результат для пользователя, и вопросы о других критических областях — человеку.',
+        '. Технический вопрос об определении gate или самопроверки — тоже ведущему; технический вопрос о другой критической области ведущий решает только рекомендованным исполнителем вариантом. Вопросы, которые меняют результат для пользователя, и иной выбор по критическим областям — человеку.',
       en:
         'The lead decides technical questions (the result for the user stays the same) and records why' +
         (max !== undefined ? `, when their severity is at most ${max} of 10` : '') +
         (areas.length
           ? `, including ones about ${areas.map((a) => areaEn[a]).join(' and ')}`
           : '') +
-        '. Questions that change the result for the user, and questions about other critical areas, go to a person.',
+        '. A technical question about a gate or self-check definition goes to the lead too; on a technical question about another critical area the lead may only take the option the executor recommended. Questions that change the result for the user, and any other choice on critical areas, go to a person.',
     };
   return {
     ru: `Ведущий может ответить на любой вопрос серьёзности до ${max} из 10. Остальные — человеку.`,
