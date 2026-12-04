@@ -985,9 +985,12 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   // своего run, и уборка старта Runner в нём не шла. Те же условия, что у
   // старта Runner: только корни с меткой, без живого процесса-владельца.
   if (input.tempBase !== undefined || !controllerTempSweepDisabled()) {
-    const swept = await sweepControllerTemp(
-      input.tempBase !== undefined ? { base: input.tempBase } : {},
-    ).catch(() => undefined);
+    // Корень этого же состояния (alpha.85, R7) — и моложе суток: в нём
+    // остатки сессии настройки; корень живого процесса не трогается.
+    const swept = await sweepControllerTemp({
+      ...(input.tempBase !== undefined ? { base: input.tempBase } : {}),
+      stateDir: resolve(input.stateDir),
+    }).catch(() => undefined);
     if (swept?.removed) log(`убраны брошенные корни controller в ${swept.base}: ${swept.removed}`);
   }
   const sessions: DriveSession[] = [];
@@ -1954,6 +1957,13 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
   } finally {
     pairSmoke.abort();
     unmark?.();
+    // Корень controller этого состояния на выходе (alpha.85, R7): процессов
+    // с его меткой больше нет — он убран, как при старте.
+    if (input.tempBase !== undefined || !controllerTempSweepDisabled())
+      await sweepControllerTemp({
+        ...(input.tempBase !== undefined ? { base: input.tempBase } : {}),
+        stateDir: resolve(input.stateDir),
+      }).catch(() => undefined);
     // Выход драйвера тонкого режима (alpha.85): стеки docker попыток этого
     // состояния сняты, если ничего не идёт; сбой уборки выход не меняет.
     if (harnessModeOf(input.policy) === 'thin') {
