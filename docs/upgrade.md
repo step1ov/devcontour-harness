@@ -1967,6 +1967,63 @@ view`) в пределе длины сохраняет хвост — остат
 - **`doctor.notes`.** Новое необязательное поле: ожидаемые состояния словами
   (`browser-checks …`); прежние потребители его не читают.
 
+### 0.1.0-alpha.85
+
+Номера форматов прежние (`stateVersion`, `policyVersion`, `handoffVersion`,
+`reportVersion`, `viewVersion`); `viewRevision` — **12** (раздел `agent`
+представления оператора). Все изменения схем аддитивные.
+
+- **`harness agent drive --brief <файл> [--owner-answers <файл>]
+[--base <ref>] [--agent '<команда>'] [--continue-round] [--answer
+'<текст>']`.** Новая команда потока agent: выпуск по одной постановке без
+  ведущего, работ и попыток. Готовность — как у pair: один репозиторий,
+  test gate, writer роли с runtime `codex` или `claude`, состояние создано,
+  doctor без problems (иначе `NOT_READY`). Запись цикла —
+  `<state>/agent/<id>/loop.json`, ветка `harness/agent-<id>`, дерево
+  `<state>/agent/<id>/worktree`, журналы ходов — `turns/N`. Коды выхода:
+  0 выпуск готов, 20 владелец, 21 нет продвижения, 23 ошибка агента, 16
+  прерван. Данные — `agentDriveDataSchema` (`outcome`, `loop`, `question`,
+  `findings`, `done`, `timings`, `teardown`). Библиотека: `agentDrive`,
+  `harnessReviewPort`, `agentStackScope`, `AGENT_DRIVE_EXIT_CODES`,
+  `agentReleaseRounds` (`release.maxRounds`, в этом потоке по умолчанию 3).
+- **`review-release --brief <файл> [--owner-answers <файл>]`** (только с
+  `--base`): договор выпуска из файлов вместо работ состояния; второй
+  проход строгий. Запись раунда несёт `inputs` (вид, путь, sha256, размер).
+- **Запись ревью выпуска.** Новые необязательные поля: `outsideRelease`
+  (число и ID блокирующих находок reviewer, записанных заметками «existing,
+  outside the release») и `gatesRun.cleanEnv` (gates прохода в чистом
+  окружении, итог, длительность, `error`). Новое правило находок
+  `controller-clean-env:<id>` (путь `clean-env:<id>`); у запасных gates
+  прохода ID — `clean-env:check`, `clean-env:test`. Находка gate, не
+  исполненного из-за провала явной предпосылки, больше не создаётся: её
+  держит находка корня. Потребитель, который разбирал `rule`, должен
+  принять эти значения.
+- **Политика.** Новое необязательное поле `release.cleanEnvGates` (ID gates
+  репозитория; `[]` — прохода нет), в `executionDigest` не входит. JSON
+  Schema `execution-policy`. Без поля проход берёт gates `check`/`test` и
+  сценарии `check`/`test` менеджера пакетов, а если таких нет — сценарии
+  `check`/`test` корневого `package.json`: проект с красной собственной
+  проверкой в чистом окружении получит блокирующую находку там, где прежде
+  прохода не было. Выключить — `release.cleanEnvGates: []`.
+- **Статус и представление.** `status` — поле и строка `agent` (последний
+  цикл); представление оператора, ревизия 12, — раздел `agent`
+  (`docs/operator-view.md`). JSON Schema `operator-view`.
+- **Уборка стеков docker.** `release done`, выход `lead drive` тонкого
+  режима и выход `agent drive` снимают проекты compose этого каталога
+  состояния (контейнеры, сети, тома, образы); идущая попытка или ревью
+  выпуска откладывают уборку. `HARNESS_STACK_TEARDOWN=off` выключает её
+  (так делают тесты пакета).
+- **Корни controller.** `lead drive` убирает корень controller своего
+  состояния при старте и на выходе независимо от возраста, если в нём нет
+  метки живого процесса.
+- **`harness guide agent`** — новая тема справки агента.
+- **Откат на alpha.84.** alpha.84 читает политику и записи строгой схемой:
+  политика с `release.cleanEnvGates`, записи ревью с `inputs`,
+  `outsideRelease` или `gatesRun.cleanEnv` ею не читаются. Каталог
+  `<state>/agent/` alpha.84 не знает: ветки `harness/agent-*` остаются в
+  репозитории. Откат — на копии состояния до обновления и без нового поля
+  политики.
+
 ### 0.1.0-alpha.84
 
 Номера форматов прежние (`stateVersion`, `policyVersion`, `handoffVersion`,
