@@ -95,34 +95,41 @@ export function assumptionQuestion(a: Assumption): InputQuestion {
   };
 }
 
-/** Слова, которыми вопрос называет gate или самопроверку. */
-const GATE_WORDS = /\bgates?\b|self-?check|самопровер|гейт/i;
+/** Слово, которым вопрос называет gate или самопроверку (отдельное слово). */
+const GATE_WORD = /^(gates?|self-?checks?|самопровер\p{L}*|гейт\p{L}*)$/iu;
+/** Сколько слов может стоять между словом gate и ID gate. */
+const GATE_ID_DISTANCE = 3;
 
 /**
  * Вопрос об определении gate или самопроверки (alpha.84): gate репозитория,
- * чью команду вопрос (текст, основание, варианты) приводит дословно, или чей
- * ID он называет отдельным словом рядом со словом gate или «самопроверка».
- * Такой вопрос технический: его решает ведущий (`InputRequest.gate`), какие
- * бы области исполнитель ни назвал. Разбор только текстовый и осторожный:
- * короткая команда (меньше 6 знаков) дословно не сравнивается.
+ * чью команду текст самого вопроса приводит дословно, или чей ID он
+ * называет отдельным словом не дальше трёх слов от слова gate или
+ * «самопроверка». Основание и варианты не читаются: gate, названный только
+ * там, не делает вопрос вопросом о gate. Такой вопрос технический: его
+ * решает ведущий (`InputRequest.gate`), если названные области — приёмка
+ * или области ведущего. Разбор только текстовый и осторожный: короткая
+ * команда (меньше 6 знаков) дословно не сравнивается.
  */
 export function gateQuestionOf(
-  q: Pick<InputQuestion, 'question' | 'rationale' | 'options'>,
+  q: Pick<InputQuestion, 'question'>,
   gates: readonly { id: string; command: readonly string[] }[],
 ): string | undefined {
-  const text = [
-    q.question,
-    q.rationale,
-    ...q.options.flatMap((o) => [o.label, o.consequence ?? '']),
-  ].join('\n');
+  const text = q.question;
   for (const g of gates) {
     const command = g.command.join(' ');
     if (command.length >= 6 && text.includes(command)) return g.id;
   }
-  if (!GATE_WORDS.test(text)) return undefined;
-  const word = (id: string) =>
-    new RegExp(`(^|[^\\w-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^\\w-]|$)`);
-  return gates.find((g) => word(g.id).test(text))?.id;
+  const words = text
+    .split(/\s+/)
+    .map((w) => w.replace(/^[^\p{L}\p{N}_-]+|[^\p{L}\p{N}_-]+$/gu, ''))
+    .filter(Boolean);
+  const marks = words.flatMap((w, i) => (GATE_WORD.test(w) ? [i] : []));
+  if (!marks.length) return undefined;
+  return gates.find((g) =>
+    words.some(
+      (w, i) => w === g.id && marks.some((m) => m !== i && Math.abs(m - i) <= GATE_ID_DISTANCE + 1),
+    ),
+  )?.id;
 }
 
 export function evaluateInput(

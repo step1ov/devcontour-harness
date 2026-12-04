@@ -183,19 +183,43 @@ export const GATE_RULE_PREFIX = 'controller-gate:';
  */
 export const GATE_ENVIRONMENT_TEXT = 'This is an environment or tool failure';
 
-/** Находка controller о gate, упавшем по окружению (`GATE_ENVIRONMENT_TEXT`). */
-export const environmentGateFinding = (f: { rule?: string | null; message: string }) =>
-  !!f.rule && f.rule.startsWith(GATE_RULE_PREFIX) && f.message.includes(GATE_ENVIRONMENT_TEXT);
-
 /** ID находок controller: по gate и по переменной с местом, не по тексту. */
 const gateFindingId = (subject: string, gate: string) =>
   digestOf({ subject, controller: 'gate', gate });
 const settingFindingId = (subject: string, key: string, path: string) =>
   digestOf({ subject, controller: 'setting', key, path });
 
-/** Находка controller без вызова модели (провал gate, пропуск настройки). */
-export const controllerRule = (rule: string | null | undefined) =>
-  !!rule && (rule.startsWith(GATE_RULE_PREFIX) || rule.startsWith(SETTING_RULE_PREFIX));
+/**
+ * Находка controller без вызова модели (провал gate, пропуск настройки):
+ * правило с префиксом controller и ID, который controller сам вычислил для
+ * этого gate или этой переменной с местом (у gate — и путь `gate:<id>`).
+ * Находка reviewer с таким текстом правила — обычная находка: её ID — по
+ * тексту, и controller её не закрывает и не держит.
+ */
+export function controllerFinding(
+  subject: string,
+  f: { id: string; rule?: string | null | undefined; path?: string | null | undefined },
+): boolean {
+  const rule = f.rule ?? '';
+  if (rule.startsWith(GATE_RULE_PREFIX)) {
+    const gate = rule.slice(GATE_RULE_PREFIX.length);
+    return f.path === 'gate:' + gate && f.id === gateFindingId(subject, gate);
+  }
+  if (rule.startsWith(SETTING_RULE_PREFIX))
+    return (
+      !!f.path && f.id === settingFindingId(subject, rule.slice(SETTING_RULE_PREFIX.length), f.path)
+    );
+  return false;
+}
+
+/** Находка controller о gate, упавшем по окружению (`GATE_ENVIRONMENT_TEXT`). */
+export const environmentGateFinding = (
+  subject: string,
+  f: { id: string; rule?: string | null; path?: string | null; message: string },
+) =>
+  !!f.rule?.startsWith(GATE_RULE_PREFIX) &&
+  controllerFinding(subject, f) &&
+  f.message.includes(GATE_ENVIRONMENT_TEXT);
 
 /** Итог полного прогона gates, исполненного параллельно с проходами ревью выпуска. */
 export interface ReleaseGatesOutcome {
@@ -424,7 +448,7 @@ export async function reviewBranch(
   const lastFindings = last?.findings ?? [];
   // Находки controller (alpha.84: провал gate, пропуск настройки) закрывает и
   // держит сам controller — reviewer их переходов не называет.
-  const open = lastFindings.filter((f) => f.status === 'open' && !controllerRule(f.rule));
+  const open = lastFindings.filter((f) => f.status === 'open' && !controllerFinding(subject, f));
   if (new Set(open.map((f) => f.id)).size > REVIEW_ITEMS_LIMIT)
     throw new HarnessError(
       'REVIEW_PROTOCOL_INVALID',
@@ -451,7 +475,12 @@ export async function reviewBranch(
   const settingsClosed = new Map<string, string>();
   if (release)
     for (const f of lastFindings)
-      if (f.status === 'open' && f.rule?.startsWith(SETTING_RULE_PREFIX) && f.path) {
+      if (
+        f.status === 'open' &&
+        f.rule?.startsWith(SETTING_RULE_PREFIX) &&
+        f.path &&
+        controllerFinding(subject, f)
+      ) {
         const key = f.rule.slice(SETTING_RULE_PREFIX.length);
         if (settings.has(settingFindingId(subject, key, f.path))) continue;
         const state = await settingMissOpen(path, head, key, f.path, settingMissSource(f.message));
@@ -907,7 +936,7 @@ export async function reviewBranch(
       // Находки controller (alpha.84) — по его же проверке этого раунда, при
       // любом ответе reviewer: снова найдена — открыта с новым текстом; провал
       // gate без находки — gate прошёл; пропуск настройки — по пересверке.
-      if (release && controllerRule(f.rule)) {
+      if (release && controllerFinding(subject, f)) {
         const now = controllerNow.get(f.id);
         if (now) return { ...f, ...clipped(now), status: 'open' as const, changedIn: round };
         if (f.status !== 'open') return f;
@@ -1160,13 +1189,43 @@ function similarity(a: string, b: string): number {
   return union > 0 ? common / union : a.trim() === b.trim() ? 1 : 0;
 }
 
+/** Порог похожести сообщений находок в близких строках (Жаккар по словам). */
+export const SAME_PLACE_SIMILARITY = 0.05;
+/** Порог похожести правил находок в близких строках (Жаккар по словам правила). */
+export const SAME_PLACE_RULE_SIMILARITY = 0.5;
+
+/** Похожесть правил двух находок: Жаккар по словам правила; нет правила — 0. */
+function ruleSimilarity(a: string | null | undefined, b: string | null | undefined): number {
+  const x = new Set(a?.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+  const y = new Set(b?.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+  const common = [...x].filter((w) => y.has(w)).length;
+  const union = x.size + y.size - common;
+  return union > 0 ? common / union : 0;
+}
+
 /**
- * Один дефект в двух первых проходах: тот же ID находки; или тот же путь и
- * строки не дальше `SAME_DEFECT_LINES` — при любом тексте (alpha.84: второй
- * проход пишет заголовок в одну фразу, первый — абзац, и похожесть текста
- * одну и ту же строку не находила); без строки у одной из находок — тот же
- * путь, правило и похожий текст (`SAME_DEFECT_SIMILARITY`). Другой путь и
- * далёкие строки — разные дефекты.
+ * Две находки в близких строках одного файла — один дефект (alpha.84): у
+ * сообщений есть общие слова, и либо похожесть слов не ниже
+ * `SAME_PLACE_SIMILARITY` (второй проход пишет заголовок в одну фразу,
+ * первый — абзац о том же), либо правила совпадают или похожи
+ * (`SAME_PLACE_RULE_SIMILARITY`). Сообщения без единого общего слова — разные
+ * дефекты и при одном правиле: общее правило вроде `security` называет
+ * класс, а не дефект (ревью alpha.83 S2).
+ */
+function samePlaceDefect(a: ReviewResult['findings'][number], b: ReviewResult['findings'][number]) {
+  const text = similarity(a.message, b.message);
+  if (text <= 0) return false;
+  return (
+    text >= SAME_PLACE_SIMILARITY || ruleSimilarity(a.rule, b.rule) >= SAME_PLACE_RULE_SIMILARITY
+  );
+}
+
+/**
+ * Один дефект в двух первых проходах: тот же ID находки; или тот же путь,
+ * строки не дальше `SAME_DEFECT_LINES` и похожий текст или правило
+ * (`samePlaceDefect`); без строки у одной из находок — тот же путь, правило
+ * и похожий текст (`SAME_DEFECT_SIMILARITY`). Другой путь и далёкие строки —
+ * разные дефекты.
  */
 export function sameDefect(
   subject: string,
@@ -1176,7 +1235,8 @@ export function sameDefect(
   if (findingId(subject, a) === findingId(subject, b)) return true;
   const path = norm(a.path);
   if (!path || path !== norm(b.path)) return false;
-  if (a.line != null && b.line != null) return Math.abs(a.line - b.line) <= SAME_DEFECT_LINES;
+  if (a.line != null && b.line != null)
+    return Math.abs(a.line - b.line) <= SAME_DEFECT_LINES && samePlaceDefect(a, b);
   // Находка без строки с находкой со строкой (или обе без строки) сливается
   // только по правилу и тексту: правило «строки рядом» к ней неприменимо.
   const rule = norm(a.rule);

@@ -306,7 +306,7 @@ export function pairRoundDecision(
   if (!findings.length) return { kind: 'none' };
   // Gate упал по окружению или инструменту: исполнитель его не исправит —
   // раунд решает ведущий (технический ремонт), а не поручение исправлений.
-  if (findings.some(environmentGateFinding)) return { kind: 'none' };
+  if (findings.some((f) => environmentGateFinding(record.subject, f))) return { kind: 'none' };
   const graph = pairFixGraph(policy, record);
   if (view.graph(graph.id)) return { kind: 'none' };
   // Владелец продолжил выпуск после остановки на этом раунде (`lead drive

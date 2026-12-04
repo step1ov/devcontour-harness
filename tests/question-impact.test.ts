@@ -694,3 +694,54 @@ test('alpha.84: технический вопрос о gate с affects acceptanc
   );
   for (const e of [gate, plain, none, visible]) e.store.close();
 });
+
+test('alpha.84 review: gate question naming API or product stays with the owner; gate id must be near the word in the question', () => {
+  // Пример ревью: вопрос называет gate, но выбор задевает API и продукт.
+  const api: InputQuestion = {
+    ...gateQuestion(),
+    question: 'Gate unit ждёт 404 для удалённой записи, а поручение — 410: какой код отдавать?',
+    affects: ['api', 'product'],
+  };
+  const owner = stoppedBy(api);
+  assert.equal(owner.request.gate, 'unit');
+  assert.equal(leadAnswerBasis(owner.request, TECHNICAL_LIGHT), null);
+  // Даже если API — область ведущего: продукт и API у человека.
+  const withApi = {
+    threshold: 7,
+    leadAnswers: { technical: true, technicalAreas: ['internal', 'api'] as const },
+  };
+  assert.equal(leadAnswerBasis(owner.request, withApi), null);
+  // Вопрос о gate, задевший API из областей ведущего, — уже не только о gate:
+  // без предела ответа он не у ведущего (только правило «поведение прежнее»).
+  assert.equal(
+    leadAnswerLimit(
+      { ...owner.request, question: { ...api, affects: ['acceptance', 'api'] } },
+      withApi,
+    ),
+    'recommended',
+  );
+  // Чистый вопрос об определении gate — ведущему, любым вариантом.
+  const pure: InputQuestion = {
+    ...gateQuestion(),
+    question:
+      'Gate unit падает на чужом тесте вне области поручения: чинить его или сузить самопроверку?',
+    affects: ['acceptance', 'internal'],
+  };
+  const lead = stoppedBy(pure);
+  assert.equal(lead.request.gate, 'unit');
+  assert.equal(leadAnswerBasis(lead.request, TECHNICAL_LIGHT), 'technical');
+  assert.equal(leadAnswerLimit(lead.request, TECHNICAL_LIGHT), undefined);
+  // ID далеко от слова gate — не вопрос о gate.
+  const far = {
+    ...question('technical'),
+    question: 'Gate падает: показывать ли пользователю цену за одну штуку, то есть за unit товара?',
+  };
+  assert.equal(gateQuestionOf(far, GATES), undefined);
+  // Gate, названный только в основании, — не вопрос о gate.
+  const rationaleOnly = {
+    ...question('technical'),
+    rationale: 'gate unit и `npm test` здесь ни при чём',
+  };
+  assert.equal(gateQuestionOf(rationaleOnly, GATES), undefined);
+  for (const e of [owner, lead]) e.store.close();
+});
