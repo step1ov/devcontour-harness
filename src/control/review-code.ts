@@ -43,7 +43,7 @@ import { refuteOutputSchema, reviewOutputSchema } from '../agents/schemas.ts';
 import { redactInspection } from '../agents/inspect.ts';
 import { chooseCheckoutRoot, checkoutPath } from '../environment/checkout-root.ts';
 import { credentialPaths } from '../environment/isolation.ts';
-import { executionEnvironment } from '../environment/lifecycle.ts';
+import { executionEnvironment, type SetupRetry } from '../environment/lifecycle.ts';
 import { git, hostGitArgs } from '../environment/process.ts';
 import { redactDeep, redactThenClip } from '../environment/redaction.ts';
 import type { Engine } from '../engine/engine.ts';
@@ -114,6 +114,8 @@ export interface CodeReviewContext {
   repoPath(path: string): string;
   checkoutRoot?: string;
   environment?: NodeJS.ProcessEnv;
+  /** Пауза перед повтором упавшего шага setup/ready в gates ревью выпуска (alpha.86, A2; тесты). */
+  setupRetryBackoffMs?: number;
 }
 
 const rev = async (path: string, ref: string, flag: string, repositoryId: string) => {
@@ -329,6 +331,8 @@ export interface ReleaseGatesOutcome {
   run: { id: string; passed: boolean; durationMs: number };
   /** Начало прогона (мс эпохи): от него считается стена раунда. */
   startedAt: number;
+  /** Повторы упавших шагов setup/ready этого прогона (alpha.86, A2). */
+  setupRetries?: SetupRetry[];
 }
 
 /** Начало запроса ревью выпуска: в потоке pair (alpha.84) работы gates и ревью сдачи не проходили. */
@@ -1298,6 +1302,18 @@ export async function reviewBranch(
             durationMs: gatesRun.run.durationMs,
             reviewMs,
             wallMs: Date.now() - Math.min(gatesRun.startedAt, reviewStarted),
+            ...(gatesRun.setupRetries?.length
+              ? {
+                  setupRetries: gatesRun.setupRetries.slice(0, 20).map((r) => ({
+                    stage: r.stage.slice(0, 40),
+                    step: r.step.slice(0, 200),
+                    mode: r.mode,
+                    ...(r.services ? { services: r.services.slice(0, 50) } : {}),
+                    ok: r.ok,
+                    first: execution.redact(r.first).slice(0, 1000),
+                  })),
+                }
+              : {}),
           },
         }
       : {}),

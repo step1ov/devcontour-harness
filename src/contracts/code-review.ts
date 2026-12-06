@@ -118,6 +118,24 @@ export const codeReviewRecordSchema = z.strictObject({
       durationMs: z.number().int().nonnegative(),
       reviewMs: z.number().int().nonnegative(),
       wallMs: z.number().int().nonnegative(),
+      /**
+       * Повторы упавших шагов lifecycle setup/ready прогона (alpha.86, A2):
+       * шаг, режим (`per-service` — сборка compose по одной службе), службы,
+       * прошёл ли повтор и причина первого провала.
+       */
+      setupRetries: z
+        .array(
+          z.strictObject({
+            stage: z.string().min(1).max(40),
+            step: z.string().min(1).max(200),
+            mode: z.enum(['repeat', 'per-service']),
+            services: z.array(z.string().min(1).max(200)).max(50).optional(),
+            ok: z.boolean(),
+            first: z.string().max(1000),
+          }),
+        )
+        .max(20)
+        .optional(),
     })
     .optional(),
   /**

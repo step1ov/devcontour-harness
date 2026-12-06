@@ -35,6 +35,7 @@ import { recordDocsWorks } from './lead.ts';
 import { pairReleaseReviewCap } from './pair.ts';
 import { failureSummaryLine } from '../verification/failure-summary.ts';
 import { git } from '../environment/process.ts';
+import type { SetupRetry, SetupRetryOptions } from '../environment/lifecycle.ts';
 import { checkGates, commitOf } from './gates-check.ts';
 import { gateBasis } from '../verification/applicability.ts';
 import {
@@ -500,6 +501,7 @@ async function releaseGates(
     return error;
   };
   let run: Awaited<ReturnType<typeof checkGates>>;
+  const setupRetries: SetupRetry[] = [];
   try {
     run = await checkGates({
       policy: ctx.policy,
@@ -509,6 +511,7 @@ async function releaseGates(
       repositoryId: repo.id,
       rev: sha,
       signal: withTimeout(signal, fullGatesBudgetMs(ctx.policy, repo)),
+      setupRetry: setupRetryOf(ctx, 'полный прогон gates', sha, setupRetries),
     });
   } catch (error) {
     stop.abort(error);
@@ -566,6 +569,33 @@ async function releaseGates(
       .map((g) => g.gate),
     run: { id: run.id, passed: run.passed, durationMs: run.durationMs },
     startedAt,
+    ...(setupRetries.length ? { setupRetries } : {}),
+  };
+}
+
+/** Пауза перед повтором упавшего шага setup/ready в gates ревью выпуска (alpha.86, A2). */
+export const SETUP_RETRY_BACKOFF_MS = 15_000;
+
+/**
+ * Повтор упавшего шага lifecycle setup/ready прогона ревью выпуска (A2):
+ * один повтор после паузы, сборка compose — по одной службе; исход — в
+ * журнал (stderr) и в `into` (запись раунда).
+ */
+function setupRetryOf(
+  ctx: CodeReviewContext,
+  what: string,
+  sha: string,
+  into: SetupRetry[],
+): SetupRetryOptions {
+  const backoffMs = ctx.setupRetryBackoffMs ?? SETUP_RETRY_BACKOFF_MS;
+  return {
+    backoffMs,
+    onRetry: (r) => {
+      into.push(r);
+      process.stderr.write(
+        `harness: review-release: ${what} на ${sha.slice(0, 12)}: шаг ${r.stage}/${r.step} упал (${r.first.split('\n')[0]!.slice(0, 300)}) — повтор после паузы ${Math.round(backoffMs / 1000)} с${r.mode === 'per-service' ? `, сборка по одной службе (${(r.services ?? []).join(', ')})` : ''}: ${r.ok ? 'прошёл' : 'не прошёл'}\n`,
+      );
+    },
   };
 }
 
@@ -798,6 +828,7 @@ async function cleanRun(
       skipCovered: false,
       cleanEnvironment: true,
       signal,
+      setupRetry: setupRetryOf(ctx, 'проход в чистом окружении', rev, []),
     });
   } catch (e) {
     return { error: e instanceof Error ? e.message : String(e) };
