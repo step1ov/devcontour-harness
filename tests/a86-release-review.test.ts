@@ -263,3 +263,16 @@ ${junit('<testcase classname="app" name="ok"/>')}`,
     `чистый проход начат до конца полного прогона: ${JSON.stringify(events)}`,
   );
 });
+
+test('alpha.86 A2–A4 только в потоке agent: ревью выпуска без договора из файлов (pair, lead) шаг setup не повторяет и проходы не хранит', async () => {
+  const f = fixture((p) => {
+    p.repositories[0].lifecycle = { setup: [setupStep(800)], ready: [], teardown: [NOOP_TEARDOWN] };
+  });
+  await assert.rejects(
+    f.review({ inputs: undefined, subject: undefined }),
+    (e: unknown) => e instanceof Error && !/повтор после паузы/.test(e.message),
+  );
+  assert.equal(setupRuns(f.root), 1, 'без повтора');
+  const passesDir = join(f.state, 'review-release', 'passes');
+  assert.equal(existsSync(passesDir) ? readdirSync(passesDir).length : 0, 0);
+});

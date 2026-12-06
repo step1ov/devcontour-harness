@@ -184,7 +184,8 @@ export interface ReleaseContract {
    */
   gates?: Promise<ReleaseGatesOutcome>;
   /**
-   * Проход в чистом окружении (alpha.85, R3; с alpha.86 — сразу, рядом с
+   * Проход в чистом окружении (alpha.85, R3): после полного прогона (или
+   * сразу при годном прежнем; в потоке agent, alpha.86 — сразу, рядом с
    * полным прогоном), параллельно с проходами; его находки —
    * раунда. Обещание не отказывает (отказ прохода — в `cleanEnv.error`).
    * Запуск — функция: обзор начинает проход только после сверки с прежним
@@ -755,7 +756,8 @@ export async function reviewBranch(
   // итог; повтор с тем же head, договором, раундом и reviewer проходы не
   // исполняет снова. Ключ — digest запроса (head, договор, раунд, прежние
   // находки, diff) и назначения reviewer.
-  const passKey = release
+  // Только договор из файлов (поток agent): pair и lead заморожены.
+  const passKey = contract?.inputs?.length
     ? digestOf({
         subject,
         head,
@@ -765,7 +767,7 @@ export async function reviewBranch(
         author,
         count,
         mode: reviewPassModeOf(policy.review.passes, { kind: 'release' }).mode,
-        strict: !!release.pair?.strict,
+        strict: !!release?.pair?.strict,
         prompt: digestOf(prompt),
       })
     : undefined;

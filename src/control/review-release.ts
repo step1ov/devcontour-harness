@@ -370,11 +370,16 @@ export async function reviewRelease(
   // Прерванный прогон (отмена, предел времени) — не провал кода: он
   // останавливает и проходы, раунд не записывается.
   const stop = new AbortController();
-  const gates = problem() ? releaseGates(ctx, repo, sha, input.signal, stop) : undefined;
+  // Механика раунда alpha.86 (A2–A4: повтор setup, проход в чистом
+  // окружении рядом с прогоном, итог проходов отказанной попытки) — только
+  // у договора из файлов (поток agent); pair и lead заморожены.
+  const agentFlow = !!input.inputs;
+  const gates = problem() ? releaseGates(ctx, repo, sha, input.signal, stop, agentFlow) : undefined;
   // Обещание ждёт обзор; отказ до ожидания — не «необработанный».
   gates?.catch(() => undefined);
-  // Проход в чистом окружении (alpha.85, R3): с alpha.86 (A4) — сразу,
-  // параллельно и с полным прогоном, и с проходами reviewer.
+  // Проход в чистом окружении (alpha.85, R3): после полного прогона (или
+  // сразу, если годный прогон уже есть), параллельно с проходами reviewer;
+  // в потоке agent (alpha.86, A4) — сразу, рядом и с полным прогоном.
   // Начинает его обзор — только после сверки с прежним одобренным раундом
   // (ревью R2-S1): возвращённый прежний раунд прохода не запускает, и в
   // фоне после выхода ничего не остаётся.
@@ -387,6 +392,8 @@ export async function reviewRelease(
         sha,
         ...(mergeBase ? { mergeBase } : {}),
         full: gates,
+        parallel: agentFlow,
+        retry: agentFlow,
         signal: AbortSignal.any([
           ...(input.signal ? [input.signal] : []),
           stop.signal,
@@ -493,6 +500,8 @@ async function releaseGates(
   sha: string,
   signal: AbortSignal | undefined,
   stop: AbortController,
+  /** Повтор упавшего шага setup/ready (alpha.86 A2, поток agent). */
+  retry = false,
 ): Promise<ReleaseGatesOutcome> {
   const startedAt = Date.now();
   const refuse = (message: string) => {
@@ -511,7 +520,7 @@ async function releaseGates(
       repositoryId: repo.id,
       rev: sha,
       signal: withTimeout(signal, fullGatesBudgetMs(ctx.policy, repo)),
-      setupRetry: setupRetryOf(ctx, 'полный прогон gates', sha, setupRetries),
+      ...(retry ? { setupRetry: setupRetryOf(ctx, 'полный прогон gates', sha, setupRetries) } : {}),
     });
   } catch (error) {
     stop.abort(error);
@@ -610,9 +619,11 @@ type CleanRun = { sha: string; gates: CleanGateResult[] } | { error: string };
  * чистого набора (`release.cleanEnvGates`, умолчание или запасные сценарии
  * корневого package.json) ещё раз — без переменных harness, DevContour,
  * попытки и портов и без файлов `.env`, но с окружением, объявленным
- * политикой. Идёт сразу (alpha.86, A4), параллельно с полным прогоном
- * (`full`) и проходами reviewer, под своим именем проекта compose; судится
- * после полного прогона — только gates, зелёные в нём (или запасные). Красный в чистом окружении gate (зелёный в полном
+ * политикой. Идёт после полного прогона (`full`; нет — годный прогон уже
+ * есть, тогда сразу), а в потоке agent (`parallel`, alpha.86 A4) — сразу,
+ * рядом с ним; под своим именем проекта compose, параллельно с проходами
+ * reviewer. Судится после полного прогона — только gates, зелёные в нём
+ * (или запасные). Красный в чистом окружении gate (зелёный в полном
  * прогоне или запасной) — блокирующая находка, только если тот же gate
  * проходит в чистом окружении на merge-base выпуска (или его там нет);
  * красный и там — заметка «existing, outside the release»; провал по
@@ -627,6 +638,10 @@ async function cleanPass(
     mergeBase?: string;
     full: Promise<ReleaseGatesOutcome> | undefined;
     signal: AbortSignal;
+    /** Поток agent (договор из файлов, alpha.86 A4): проход рядом с полным прогоном. */
+    parallel: boolean;
+    /** Повтор упавшего шага setup/ready (alpha.86 A2, поток agent). */
+    retry: boolean;
   },
 ): Promise<CleanEnvOutcome> {
   const unknown = unknownCleanEnvGates(ctx.policy, repo);
@@ -634,25 +649,33 @@ async function cleanPass(
     process.stderr.write(
       `harness: release.cleanEnvGates называет gates, которых нет в репозитории ${repo.id}: ${unknown.join(', ')} — проход в чистом окружении их не исполняет\n`,
     );
+  // Поток pair и lead (заморожены): проход — после полного прогона, как в alpha.85.
+  const serialFull = o.parallel ? undefined : o.full && (await o.full.catch(() => undefined));
+  if (!o.parallel && o.full && !serialFull) return { set: [], findings: [], unknown };
   const fallback = await cleanEnvFallbackAt(ctx, repo, o.sha);
   const ids = fallback.length ? fallback.map((g) => g.id) : cleanEnvGatesOf(ctx.policy, repo);
   if (!ids.length) {
-    await o.full?.catch(() => undefined);
+    if (o.parallel) await o.full?.catch(() => undefined);
     return { set: [], findings: [], unknown };
   }
   const started = Date.now();
   // Предел прохода — от его начала: голова и merge-base, по пределу полного
   // прогона на каждый; идущий рядом полный прогон может держать ресурсы
   // аренды — ещё один предел.
-  const signal = withTimeout(o.signal, fullGatesBudgetMs(ctx.policy, repo) * (o.full ? 3 : 2));
-  // Проход на голове начинается сразу, рядом с полным прогоном (alpha.86,
-  // A4), а не после него: его стена больше не на критическом пути раунда.
-  const pending = cleanRun(ctx, repo, fallback, o.sha, ids, signal).catch(
-    (e: unknown): CleanRun => ({ error: e instanceof Error ? e.message : String(e) }),
+  const signal = withTimeout(
+    o.signal,
+    fullGatesBudgetMs(ctx.policy, repo) * (o.parallel && o.full ? 3 : 2),
   );
+  // Поток agent (alpha.86, A4): проход на голове начинается сразу, рядом с
+  // полным прогоном, а не после него — его стена не на критическом пути.
+  const pending = o.parallel
+    ? cleanRun(ctx, repo, fallback, o.sha, ids, signal, o.retry).catch((e: unknown): CleanRun => ({
+        error: e instanceof Error ? e.message : String(e),
+      }))
+    : undefined;
   // Полный прогон отказал — раунда не будет, итог прохода не нужен (его
   // сигнал уже снят остановкой проходов).
-  const full = o.full ? await o.full.catch(() => undefined) : undefined;
+  const full = o.parallel ? o.full && (await o.full.catch(() => undefined)) : serialFull;
   if (o.full && !full) {
     await pending;
     return { set: [], findings: [], unknown };
@@ -664,11 +687,17 @@ async function cleanPass(
   const green = new Set(full ? full.green : repo.gates.map((g) => g.id));
   const fallbackIds = new Set(fallback.map((g) => g.id));
   const runIds = ids.filter((id) => green.has(id) || fallbackIds.has(id));
-  const ran = await pending;
-  if (!runIds.length) return { set: ids, findings: [], unknown };
-  // Итоги gates набора, красных в полном прогоне, — не этого прохода.
+  if (!runIds.length) {
+    await pending;
+    return { set: ids, findings: [], unknown };
+  }
+  const ran = pending
+    ? await pending
+    : await cleanRun(ctx, repo, fallback, o.sha, runIds, signal, o.retry);
+  // Итоги gates набора, красных в полном прогоне, — не этого прохода
+  // (проход рядом с прогоном исполнил весь набор).
   const head: CleanRun =
-    'error' in ran
+    'error' in ran || !o.parallel
       ? ran
       : {
           sha: ran.sha,
@@ -707,7 +736,7 @@ async function cleanPass(
       .map((g) => g.gate)
       .filter((id) => !fallbackIds.has(id) || baseFallback.some((b) => b.id === id));
     const r = present.length
-      ? await cleanRun(ctx, repo, baseFallback, o.mergeBase, present, signal)
+      ? await cleanRun(ctx, repo, baseFallback, o.mergeBase, present, signal, o.retry)
       : undefined;
     if (!r || !('error' in r)) {
       const state = new Map<string, BaseState>();
@@ -812,6 +841,7 @@ async function cleanRun(
   rev: string,
   ids: readonly string[],
   signal: AbortSignal,
+  retry = false,
 ): Promise<CleanRun> {
   const cleanRepo = { ...repo, gates: [...repo.gates, ...fallback] };
   const basisOf = (id: string) => {
@@ -849,7 +879,7 @@ async function cleanRun(
       skipCovered: false,
       cleanEnvironment: true,
       signal,
-      setupRetry: setupRetryOf(ctx, 'проход в чистом окружении', rev, []),
+      ...(retry ? { setupRetry: setupRetryOf(ctx, 'проход в чистом окружении', rev, []) } : {}),
     });
   } catch (e) {
     return { error: e instanceof Error ? e.message : String(e) };
