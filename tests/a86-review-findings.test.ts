@@ -290,7 +290,7 @@ test('alpha.86 B2: сверка настроек не указывает на .h
       misses.every((m) => !guardedSettingPlace(m.place, PROTECTED)),
       JSON.stringify(misses),
     );
-    // Защищённый генератор (S7) — не пропущен молча: он в той же находке у читателя.
+    // Защищённый генератор не пропущен молча: он в той же находке у читателя.
     assert.deepEqual(
       misses.map((m) => [m.key, m.place, m.environment ?? null]),
       [
@@ -465,7 +465,7 @@ test('alpha.86 B3: группа — от двух находок, называю
       [KEY],
     );
     // Настройки выпуска — по сверке настроек: ключ примера окружения, не
-    // константа кода (DR5).
+    // константа кода.
     assert.deepEqual(
       [
         ...(await releaseSettingKeys(r.root, base, head, [
@@ -506,7 +506,7 @@ const roundOf = (round: number, findings: Finding[]) =>
     findings,
   }) as unknown as CodeReviewRecord;
 
-test('alpha.86 B3 (DR5): сводятся только новые находки одного раунда и только по настройке выпуска; оставшийся член группы хранит причину', async () => {
+test('alpha.86 B3: сводятся только новые находки одного раунда и только по настройке выпуска; оставшийся член группы хранит причину', async () => {
   const r = repo();
   try {
     const base = r.commit(settingsTree());
@@ -555,8 +555,8 @@ test('alpha.86 B3 (DR5): сводятся только новые находки
       r2.map((f) => f.rootCause ?? null),
       [KEY, KEY, KEY, KEY],
     );
-    // Новая группа, к которой примкнула прежняя причина, — новая (DR5);
-    // закрытый член группы при открытой F2 — не закрытие (S4).
+    // Новая группа, к которой примкнула прежняя причина, — новая;
+    // закрытый член группы при открытой F2 — не закрытие.
     assert.deepEqual(roundBalance(roundOf(2, r2), roundOf(1, r1), { rootCauses: true }), {
       added: 1,
       closed: 0,
@@ -586,7 +586,7 @@ test('alpha.86 B3 (DR5): сводятся только новые находки
   }
 });
 
-test('alpha.86 B3 (DR5): пять новых дефектов, называющих не-настройку прежней находки, — пять новых, и остановка «новых больше» срабатывает', async () => {
+test('alpha.86 B3: пять новых дефектов, называющих не-настройку прежней находки, — пять новых, и остановка «новых больше» срабатывает', async () => {
   const r = repo();
   try {
     const base = r.commit(settingsTree());
@@ -848,7 +848,7 @@ test('alpha.86 B2+B3: эталонный сценарий в потоке agent 
   });
   const r = await f.review(true);
   assert.equal(codeReviewRecordSchema.safeParse(r).success, true);
-  // Reviewer получил защищённые пути политики (N3).
+  // Reviewer получил защищённые пути политики.
   assert.ok(reviewerPrompt(f.state, r.id).includes(reviewerProtectedPathsText(PROTECTED)));
   const open = r.findings.filter((x) => x.status === 'open' && x.severity === 'blocking');
   assert.deepEqual(
@@ -888,7 +888,7 @@ test('alpha.86 B2+B3: эталонный сценарий в потоке agent 
 
   // Настройка стала необязательной (существующая настройка), документ её
   // называет: gates зелёные — находка защищённой конфигурации остаётся
-  // заметкой (DR4), группа закрыта одной.
+  // заметкой, группа закрыта одной.
   const optional = f.commit(
     { [READER]: OPTIONAL_READER, 'docs/setup.md': [...FAMILY, KEY].join(', ') + '\n' },
     'optional endpoint',
@@ -910,7 +910,7 @@ test('alpha.86 B2+B3: эталонный сценарий в потоке agent 
   assert.equal(agentRoundDecision(done, r, 3, false).kind, 'done');
 });
 
-test('alpha.86 B2 (S1, DR4): записанный прошедший полный прогон gates на head — тоже заметка, не блокирующая', async () => {
+test('alpha.86 B2: записанный прошедший полный прогон gates на head — тоже заметка, не блокирующая', async () => {
   const f = releaseFixture();
   const { blocking } = await firstRound(f, true);
   // Раунд 2 сразу с необязательной настройкой: gates зелёные.
@@ -938,7 +938,7 @@ test('alpha.86 B2 (S1, DR4): записанный прошедший полны�
   assert.equal(r.approved, true, r.summary);
 });
 
-test('alpha.86 DR1: ревью выпуска вне потока agent не группирует — баланс pair и ведущего как в alpha.85', async () => {
+test('alpha.86: ревью выпуска вне потока agent не группирует — баланс pair и ведущего как в alpha.85', async () => {
   const f = releaseFixture();
   const { first, blocking } = await firstRound(f, false);
   const fixed = f.commit(settingChange(), 'item storage endpoint');
@@ -959,4 +959,55 @@ test('alpha.86 DR1: ревью выпуска вне потока agent не г�
   // Правило настроек и защищённые пути — во всех потоках.
   assert.ok(open.some((x) => x.message.startsWith(PROTECTED_SETTING_TEXT)));
   assert.deepEqual(roundBalance(r, first), { added: 7, closed: 1 });
+});
+
+test('смена веса открытой находки — не новая находка: заметка, ставшая блокирующей, не добавлена; блокирующая, ставшая заметкой, — закрыта (agent и pair)', () => {
+  const setting = (severity: 'note' | 'blocking', changedIn: number) =>
+    finding(1, `${PROTECTED_SETTING_TEXT} ${KEY}.`, {
+      severity,
+      openedIn: 1,
+      changedIn,
+    });
+  const fixed = finding(2, 'Upload ignores the size limit.', { openedIn: 1 });
+  // Раунд 2: находка настройки — заметка (полные gates прошли).
+  const r2 = roundOf(2, [setting('note', 2), fixed]);
+  // Раунд 3: исправление закрыло находку reviewer и принесло одну новую;
+  // полные gates упали — заметка настройки снова блокирующая.
+  const r3 = roundOf(3, [
+    setting('blocking', 3),
+    { ...fixed, status: 'closed', changedIn: 3 },
+    finding(3, 'Thumbnail job leaks a temp file.', { openedIn: 3, changedIn: 3 }),
+  ]);
+  for (const options of [{ rootCauses: true }, {}])
+    assert.deepEqual(
+      roundBalance(r3, r2, options),
+      { added: 1, closed: 1 },
+      JSON.stringify(options),
+    );
+  assert.equal(agentRoundDecision(r3, r2, 5, false).kind, 'fix');
+  // Обратно: блокирующая стала заметкой — закрыта для баланса.
+  const r4 = roundOf(4, [setting('note', 4), r3.findings[1]!, r3.findings[2]!]);
+  for (const options of [{ rootCauses: true }, {}])
+    assert.deepEqual(
+      roundBalance(r4, r3, options),
+      { added: 0, closed: 1 },
+      JSON.stringify(options),
+    );
+});
+
+test('группа прежнего раунда закрыта, когда закрыты её находки, даже если новая несвязанная находка упоминает ту же настройку', () => {
+  const r1 = roundOf(1, [
+    finding(1, `Gate api failed: ${KEY} is not set.`, { rootCause: KEY }),
+    finding(2, `${READER} reads ${KEY} without validation.`, { rootCause: KEY }),
+  ]);
+  const r2 = roundOf(2, [
+    { ...r1.findings[0]!, status: 'closed', changedIn: 2 },
+    { ...r1.findings[1]!, status: 'closed', changedIn: 2 },
+    finding(3, `Now that ${KEY} is set, the retry loop never backs off.`, {
+      openedIn: 2,
+      changedIn: 2,
+    }),
+  ]);
+  assert.deepEqual(roundBalance(r2, r1, { rootCauses: true }), { added: 1, closed: 1 });
+  assert.equal(agentRoundDecision(r2, r1, 5, false).kind, 'fix');
 });
