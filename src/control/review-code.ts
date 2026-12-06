@@ -750,8 +750,32 @@ export async function reviewBranch(
   // ответа — итог по первому с записанной причиной. Изменённое дерево любого
   // — отказ раунда.
   const count = release && round === 1 ? releaseFirstPassesOf(policy.review.passes) : 1;
+  // Итог проходов ревью выпуска на том же запросе (alpha.86, A3): попытка,
+  // отказанная после проходов (провал setup прогона gates), оставляет их
+  // итог; повтор с тем же head, договором, раундом и reviewer проходы не
+  // исполняет снова. Ключ — digest запроса (head, договор, раунд, прежние
+  // находки, diff) и назначения reviewer.
+  const passKey = release
+    ? digestOf({
+        subject,
+        head,
+        mergeBase,
+        contextDigest: contextDigest ?? null,
+        reviewerBinding,
+        author,
+        count,
+        mode: reviewPassModeOf(policy.review.passes, { kind: 'release' }).mode,
+        strict: !!release.pair?.strict,
+        prompt: digestOf(prompt),
+      })
+    : undefined;
+  const stored = passKey ? await readStoredPasses(stateDir, passKey) : undefined;
   try {
-    if (count === 2) {
+    if (stored) {
+      response = stored.response;
+      passes = stored.passes;
+      independent = stored.independent;
+    } else if (count === 2) {
       // Второй первый проход (alpha.83) — с другим углом: чек-лист по
       // договору выпуска и известные классы дефектов; запрос — в артефактах.
       const second = assemble(SECOND_FIRST_PASS_TEXT);
@@ -839,7 +863,7 @@ export async function reviewBranch(
     // Второй проход приёмки выпуска (alpha.70, умолчание `always`): свежий
     // вызов reviewer опровергает блокирующие находки и ищет пропущенные —
     // в своём detached-дереве head: его изменения не трогают первый проход.
-    if (release && response.status === 'ok' && !mutated) {
+    if (release && !stored && response.status === 'ok' && !mutated) {
       const first = reviewResultSchema.safeParse(response.output);
       const choice2 = reviewPassModeOf(policy.review.passes, { kind: 'release' });
       if (first.success && !reviewIssues(first.data, open).length) {
@@ -993,6 +1017,10 @@ export async function reviewBranch(
       await rm(t, { recursive: true, force: true }).catch(() => undefined);
     if (trees !== dir) await rmdir(trees).catch(() => undefined);
   }
+  // Проходы закончены (отменённый проход бросил бы выше): итог — до проверки
+  // отмены, её мог вызвать отказ прогона gates уже после проходов.
+  if (passKey && !stored && response.status === 'ok' && !mutated)
+    await storePasses(stateDir, passKey, { id, response, passes, independent });
   if (signal.aborted) throw cancelled(signal);
   if (response.status !== 'ok')
     throw new HarnessError(
@@ -1338,6 +1366,7 @@ export async function reviewBranch(
       : {}),
     ...(passes ? { passes } : {}),
     ...(independent ? { independent } : {}),
+    ...(stored ? { passesFrom: stored.id } : {}),
     ...(delta ? { delta: { from: delta.from, files: delta.files, digest: delta.digest } } : {}),
     ...(outside.size
       ? { outsideRelease: { count: outside.size, ids: [...outside].slice(0, 200) } }
@@ -1378,7 +1407,49 @@ export async function reviewBranch(
       );
     tx.putLocal('code-reviews', WORKSPACE_OWNER, saved.id, saved);
   });
+  // Раунд записан: итог проходов этого запроса больше не нужен.
+  if (passKey)
+    await rm(storedPassesFile(stateDir, passKey), { force: true }).catch(() => undefined);
   return saved;
+}
+
+/** Файл итога проходов ревью выпуска по ключу запроса (alpha.86, A3). */
+const storedPassesFile = (stateDir: string, key: string) =>
+  join(stateDir, 'review-release', 'passes', `${key}.json`);
+
+interface StoredPasses {
+  /** Вызов ревью, исполнивший проходы. */
+  id: string;
+  response: Awaited<ReturnType<typeof measuredInvoke>>;
+  passes?: ReviewPassesRecord | undefined;
+  independent?: CodeReviewRecord['independent'];
+}
+
+async function storePasses(stateDir: string, key: string, value: StoredPasses) {
+  const file = storedPassesFile(stateDir, key);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify({ version: 1, at: new Date().toISOString(), ...value }), {
+    mode: 0o600,
+  }).catch(() => undefined);
+}
+
+/** Итог проходов того же запроса; нет или не читается — `undefined` (проходы исполняются). */
+async function readStoredPasses(stateDir: string, key: string): Promise<StoredPasses | undefined> {
+  try {
+    const value = JSON.parse(await readFile(storedPassesFile(stateDir, key), 'utf8')) as
+      (StoredPasses & { version?: unknown }) | null;
+    if (
+      !value ||
+      value.version !== 1 ||
+      typeof value.id !== 'string' ||
+      value.response?.status !== 'ok' ||
+      !value.response.diagnostics
+    )
+      return undefined;
+    return value;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Предел раздела «изменения с прошлого раунда» в запросе ревью выпуска. */

@@ -1541,3 +1541,54 @@ test('alpha.86 A5: замеры цикла — токены агента при�
   assert.equal(d2.timings.tokens.agent.inputTokens, 2800);
   assert.equal(d2.timings.tokens.agent.usd, 0.1);
 });
+
+test('alpha.86 A2, A3, A5: setup прогона gates упал и после повтора — no-progress (21), попытка записана с расходом reviewer; повтор берёт её проходы, итог reviewer включает отказ и называет его отдельно', async () => {
+  const f = fixture((p) => {
+    const marker = `require('path').join(require('path').dirname(process.env.FIXTURE_SCENARIO), 'setup-ok')`;
+    p.repositories[0].lifecycle = {
+      setup: [
+        {
+          id: 'compose-build',
+          command: [
+            process.execPath,
+            '-e',
+            `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200); if (!require('fs').existsSync(${marker})) { console.error('registry timeout'); process.exit(1); }`,
+          ],
+          timeoutMs: 60_000,
+        },
+      ],
+      ready: [],
+      teardown: [{ id: 'down', command: [process.execPath, '-e', '0'], timeoutMs: 60_000 }],
+    };
+  });
+  (f.ctx as { setupRetryBackoffMs?: number }).setupRetryBackoffMs = 10;
+  const first = await f.drive();
+  assert.equal(first.outcome, 'no-progress', first.message);
+  assert.equal(AGENT_DRIVE_EXIT_CODES[first.outcome], 21);
+  assert.match(first.message, /ревью выпуска не дало раунда: .*compose-build\.retry/s);
+  let loop = loopOf(f);
+  assert.equal(agentLoopSchema.safeParse(loop).success, true);
+  assert.equal(loop.rounds.length, 0);
+  assert.equal(loop.refused?.length, 1);
+  const refused = (loop.refused ?? [])[0];
+  assert.ok(refused);
+  assert.ok((refused.reviewer?.calls ?? 0) >= 1, JSON.stringify(refused));
+  assert.equal(first.timings.tokens.reviewerRefused?.calls, refused.reviewer!.calls);
+  assert.equal(first.timings.tokens.reviewer.calls, refused.reviewer!.calls);
+
+  writeFileSync(join(dirname(f.scenarioPath), 'setup-ok'), '');
+  const second = await f.drive();
+  assert.equal(second.outcome, 'release-done', second.message);
+  loop = loopOf(f);
+  assert.equal(loop.rounds.length, 1);
+  const record = f.engine.read((v) =>
+    v
+      .locals('code-reviews', WORKSPACE_OWNER)
+      .map((r) => r.value)
+      .find((r) => r.id === loop.rounds[0]!.recordId),
+  )!;
+  assert.match(record.passesFrom ?? '', /^RR-/, 'проходы взяты из отказанной попытки');
+  assert.equal(loop.rounds[0]!.reviewer, undefined, 'раунду проходы не засчитаны второй раз');
+  assert.equal(second.timings.tokens.reviewer.calls, refused.reviewer!.calls);
+  assert.equal(second.timings.tokens.reviewerRefused?.calls, refused.reviewer!.calls);
+});

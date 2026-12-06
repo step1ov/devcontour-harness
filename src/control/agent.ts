@@ -634,7 +634,9 @@ export function turnUsageIncrements(
       return a === null || b === null || b >= a;
     });
     const usdGrows =
-      prev.reportedUsd === null || usage.reportedUsd === null || usage.reportedUsd >= prev.reportedUsd;
+      prev.reportedUsd === null ||
+      usage.reportedUsd === null ||
+      usage.reportedUsd >= prev.reportedUsd;
     if (!grows || !usdGrows) return usage;
     const minus = (a: number | null, b: number | null) => (a === null || b === null ? a : a - b);
     return {

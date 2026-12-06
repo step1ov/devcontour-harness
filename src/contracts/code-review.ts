@@ -163,6 +163,11 @@ export const codeReviewRecordSchema = z.strictObject({
    * объединены, одобрение — только если одобрили оба. `used` — сколько
    * ответов вошло в итог (второй не дал валидного ответа — 1, `reason`).
    */
+  /**
+   * Проходы reviewer этого раунда взяты из попытки, отказанной после них
+   * (alpha.86, A3): ID того вызова ревью; тот же запрос — те же проходы.
+   */
+  passesFrom: z.string().min(1).max(200).optional(),
   independent: z
     .strictObject({
       count: z.number().int().min(2).max(2),
