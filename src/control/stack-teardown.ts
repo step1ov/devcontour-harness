@@ -107,6 +107,11 @@ const RUN_DIR =
 const RUN_RESULTS = ['result.json', 'clean-env.json'];
 /** Прогон без итога, менявшийся позже этого срока, считается идущим. */
 export const RUN_LIVE_MS = 15 * 60 * 1000;
+/**
+ * Метка процесса прогона старше этого срока — остаток прерванного прогона,
+ * даже если процесс с её pid жив: прогон проверок столько не идёт.
+ */
+export const RUN_PID_MAX_MS = 6 * 60 * 60 * 1000;
 
 /**
  * Проекты compose прогонов проверок этого состояния (`<состояние>/gates-at`):
@@ -167,12 +172,18 @@ export function stateRunProjects(
       }
     // Метка процесса прогона: прогон идёт, пока жив процесс,
     // который его исполняет, — и в долгом gate, когда каталоги не меняются.
-    // Без метки (прогон прежней версии) — по давности изменения каталогов.
+    // Метка старше `RUN_PID_MAX_MS` — остаток прерванного прогона (pid мог
+    // достаться другому процессу после перезапуска хоста). Без метки (прогон
+    // прежней версии) — по давности изменения каталогов.
     const marked = (() => {
+      const file = join(dir, RUN_PID_MARKER);
       try {
-        const pid = Number(readFileSync(join(dir, RUN_PID_MARKER), 'utf8').trim());
+        const [pidText, startedText] = readFileSync(file, 'utf8').trim().split(/\s+/);
+        const pid = Number(pidText);
         // Метка не разобрана — как без метки.
-        return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+        if (!Number.isInteger(pid) || pid <= 0) return undefined;
+        const started = Number(startedText);
+        return { pid, started: Number.isFinite(started) && started > 0 ? started : mtime(file) };
       } catch {
         return undefined;
       }
@@ -184,7 +195,7 @@ export function stateRunProjects(
     );
     const live =
       marked !== undefined
-        ? alive(marked)
+        ? now - marked.started < RUN_PID_MAX_MS && alive(marked.pid)
         : !finished && (options.busy || now - changed < RUN_LIVE_MS);
     for (const id of ids) (live ? out.live : out.projects).add(composeProjectName(name, id));
   }

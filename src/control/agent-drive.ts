@@ -92,7 +92,7 @@ import {
 } from './stack-teardown.ts';
 import type { DockerRun } from '../environment/compose-env.ts';
 import { briefSetupProblem, openBlocking, pairRole, roundBalance } from './pair.ts';
-import { releaseReviewSubjects } from './review-code.ts';
+import { pruneStoredPasses, releaseReviewSubjects } from './review-code.ts';
 import type { ReleaseInputs, ReleaseReviewInput } from './review-release.ts';
 import type { Engine } from '../engine/engine.ts';
 import { callRecords } from '../engine/usage.ts';
@@ -412,6 +412,12 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
       log(`убраны корни controller этого состояния в ${swept.base}: ${swept.removed}`);
   };
   await sweepTemp(false);
+  // Итоги проходов ревью выпуска, повтора которых не будет (давние, циклов,
+  // которых нет, или head, которого нет), — при старте.
+  const pruned = await pruneStoredPasses(input.stateDir, {
+    loopExists: (loopId) => !!readLoop(input.stateDir, loopId),
+  }).catch(() => 0);
+  if (pruned) log(`убраны устаревшие итоги проходов ревью выпуска: ${pruned}`);
   let current: AgentLoop = loop;
   const save = (next: AgentLoop) => {
     current = { ...next, updatedAt: iso(now()) };
@@ -524,7 +530,7 @@ async function agentTeardown(
 /**
  * База нового цикла (alpha.86, A1): явная `--base` — только она (нет —
  * `NOT_FOUND`); без неё — target ref репозитория, если он есть, иначе
- * текущая ветка репозитория (HEAD корня, ветка настройки S1): до первого
+ * текущая ветка репозитория (HEAD корня, ветка настройки): до первого
  * выпуска цели ещё нет. Выбор пишется в журнал драйвера.
  */
 async function defaultBase(

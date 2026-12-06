@@ -721,14 +721,15 @@ export async function reviewBranch(
   let passes: ReviewPassesRecord | undefined;
   let independent: CodeReviewRecord['independent'];
   /**
-   * Проход этого вызова прерван: вернулся отменённым или по
-   * таймауту, или уже после отмены вызова. Адаптер отмену не бросает, а
-   * возвращает (`cancelled`), так что неполный набор проходов выглядел бы
-   * как итог `ok`; такой набор не хранится — повтор исполняет проходы снова.
+   * Проход этого вызова закончился не итогом `ok`: вернулся отменённым, по
+   * таймауту или с отказом, бросил ошибку или закончился уже после отмены
+   * вызова. Адаптер отмену не бросает, а возвращает (`cancelled`), так что
+   * неполный набор проходов выглядел бы как итог `ok`; такой набор не
+   * хранится — повтор исполняет проходы снова (сбой мог быть временным).
    */
   let cutShort = false;
   const passEnded = (status: string) => {
-    if (signal.aborted || status === 'cancelled' || status === 'timeout') cutShort = true;
+    if (signal.aborted || status !== 'ok') cutShort = true;
   };
   /** Первый проход в своём detached-дереве head; изменённое дерево — `mutated`. */
   const firstPass = async (
@@ -845,6 +846,7 @@ export async function reviewBranch(
           s.reason.code === 'CANCELLED'
         )
           throw s.reason;
+      if (settled.some((s) => s.status === 'rejected')) cutShort = true;
       const [a, b] = settled;
       if (a.status === 'rejected' && b.status === 'rejected') throw a.reason;
       const ok = (s: (typeof settled)[number]) =>
@@ -1074,10 +1076,27 @@ export async function reviewBranch(
     if (trees !== dir) await rmdir(trees).catch(() => undefined);
   }
   // Проходы закончены: итог — до проверки отмены, её мог вызвать отказ
-  // прогона gates уже после проходов. Проход, прерванный отменой или
-  // таймаутом, итог не хранит (`cutShort`).
-  if (passKey && !stored && !cutShort && response.status === 'ok' && !mutated)
-    await storePasses(stateDir, passKey, { id, response, passes, independent });
+  // прогона gates уже после проходов. Хранится только полный набор: каждый
+  // проход закончился итогом `ok` (`cutShort`), второй проход не `failed`,
+  // оба независимых первых прохода дали ответ.
+  if (
+    passKey &&
+    !stored &&
+    !cutShort &&
+    response.status === 'ok' &&
+    !mutated &&
+    passes?.status !== 'failed' &&
+    (!independent || independent.used === independent.count)
+  )
+    await storePasses(stateDir, passKey, {
+      id,
+      response,
+      passes,
+      independent,
+      ...(release?.subject ? { loop: release.subject } : {}),
+      head,
+      repositoryPath: path,
+    });
   if (signal.aborted) throw cancelled(signal);
   if (response.status !== 'ok')
     throw new HarnessError(
@@ -1088,11 +1107,11 @@ export async function reviewBranch(
   // Полный прогон gates, шедший параллельно с проходами (alpha.84, A4).
   const gatesRun = release?.gates ? await release.gates : undefined;
   const cleanRun = cleanStarted ? await cleanStarted : undefined;
-  // Полный прогон gates на head прошёл (alpha.86, ревью B-S1): этот, или
+  // Полный прогон gates на head прошёл (alpha.86): этот, или
   // годный записанный — без него review-release прогона не начинает
   // (`fullGatesProblem`), будь то `harness gates --sha` или прежняя попытка.
   const fullGatesPassed = gatesRun ? gatesRun.run.passed : !!release;
-  // Находка защищённой конфигурации (alpha.86, решение DR4): прошли
+  // Находка защищённой конфигурации (alpha.86): прошли
   // gates — заметка (подтвердить необязательность), иначе — блокирующая.
   const protectedSetting = <T extends { message: string }>(x: T) =>
     ({
@@ -1131,7 +1150,7 @@ export async function reviewBranch(
         ] as const,
     ),
     // Защищённая конфигурация без настройки (alpha.86): прошли полные
-    // gates — заметка, не блокирующая (DR4).
+    // gates — заметка, не блокирующая.
     ...[...settings].map(
       ([k, v]) =>
         [
@@ -1305,7 +1324,7 @@ export async function reviewBranch(
           : settingsClosed.get(f.id);
         if (basis) return { ...f, status: 'closed' as const, changedIn: round, basis };
         // Находка защищённой конфигурации держится; её вес — по полному
-        // прогону gates этого head (DR4): прошёл — заметка, нет — блокирующая.
+        // прогону gates этого head: прошёл — заметка, нет — блокирующая.
         if (f.message.startsWith(PROTECTED_SETTING_TEXT)) {
           const now = protectedSetting(f);
           return now.severity === f.severity && now.message === f.message
@@ -1517,6 +1536,10 @@ const storedPassesFile = (stateDir: string, key: string) =>
 interface StoredPasses {
   /** Вызов ревью, исполнивший проходы. */
   id: string;
+  /** Предмет вызова (ID цикла agent), head и репозиторий — для уборки. */
+  loop?: string;
+  head?: string;
+  repositoryPath?: string;
   response: Awaited<ReturnType<typeof measuredInvoke>>;
   passes?: ReviewPassesRecord | undefined;
   independent?: CodeReviewRecord['independent'];
@@ -1528,6 +1551,58 @@ async function storePasses(stateDir: string, key: string, value: StoredPasses) {
   await writeFile(file, JSON.stringify({ version: 1, at: new Date().toISOString(), ...value }), {
     mode: 0o600,
   }).catch(() => undefined);
+}
+
+/** Итог проходов старше этого срока убирается при старте `agent drive`. */
+export const STORED_PASSES_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Уборка итогов проходов ревью выпуска (`<state>/review-release/passes`) при
+ * старте `agent drive`: файл старше `STORED_PASSES_MAX_MS`, файл цикла,
+ * которого больше нет (`loopExists`), и файл, чьего head нет в его
+ * репозитории (ветку переписали, репозиторий убрали), — снимаются. Повтор
+ * такого запроса не придёт; без уборки файлы копились бы. Возвращает число
+ * снятых файлов.
+ */
+export async function pruneStoredPasses(
+  stateDir: string,
+  options: { loopExists: (id: string) => boolean; now?: number },
+): Promise<number> {
+  const dir = join(stateDir, 'review-release', 'passes');
+  const now = options.now ?? Date.now();
+  let names: string[];
+  try {
+    names = (await readdir(dir)).filter((n) => n.endsWith('.json'));
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    const file = join(dir, name);
+    const stale = await (async () => {
+      const info = await stat(file).catch(() => undefined);
+      if (!info?.isFile()) return false;
+      if (now - info.mtimeMs > STORED_PASSES_MAX_MS) return true;
+      const value = await readFile(file, 'utf8')
+        .then((t) => JSON.parse(t) as Partial<StoredPasses> | null)
+        .catch(() => null);
+      if (!value) return false;
+      if (typeof value.loop === 'string' && !options.loopExists(value.loop)) return true;
+      if (typeof value.head === 'string' && typeof value.repositoryPath === 'string')
+        return !(await git(value.repositoryPath, 'cat-file', '-e', `${value.head}^{commit}`).then(
+          () => true,
+          () => false,
+        ));
+      return false;
+    })();
+    if (!stale) continue;
+    // Ровно этот файл итога в каталоге итогов.
+    await rm(file, { force: true }).then(
+      () => removed++,
+      () => undefined,
+    );
+  }
+  return removed;
 }
 
 /**
@@ -1843,7 +1918,7 @@ export function reviewerProtectedPathsText(paths: readonly string[] | undefined)
 }
 
 /**
- * Одна причина — одна находка (alpha.86; поток agent, решения DR1, DR5):
+ * Одна причина — одна находка (alpha.86; только поток agent):
  * новые в этом раунде открытые блокирующие находки (не открытые
  * блокирующие в прежнем раунде), которые называют одну настройку,
  * введённую выпуском (`releaseSettingKeys`, и её нет в дереве merge-base),

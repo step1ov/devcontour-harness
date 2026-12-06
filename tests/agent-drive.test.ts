@@ -69,7 +69,7 @@ import {
   readLoop,
 } from '../src/control/agent.ts';
 import { teardownStacks } from '../src/control/stack-teardown.ts';
-import { GATE_ENVIRONMENT_TEXT } from '../src/control/review-code.ts';
+import { GATE_ENVIRONMENT_TEXT, releaseReviewSubjects } from '../src/control/review-code.ts';
 import type { DockerRun } from '../src/environment/compose-env.ts';
 import { composeProjectName } from '../src/environment/attempt-ports.ts';
 import { CONTROLLER_TEMP_MARKER, controllerTemp } from '../src/environment/controller-temp.ts';
@@ -1539,7 +1539,8 @@ test('alpha.86 A5: замеры цикла — токены агента при�
   assert.equal(data.timings.tokens.agent.calls, 2);
   assert.equal(data.timings.tokens.reviewerRefused, undefined);
 
-  // claude: модель из потока; расход вызова берётся как есть (  // fixture claude сообщает расход вызова, вычитание дало бы 1400 и 0.05).
+  // claude: модель из потока; расход вызова берётся как есть (fixture claude
+  // сообщает расход вызова; вычитание дало бы 1400 и 0.05).
   const g = fixture();
   g.rounds.reviewer = (round, open) =>
     round === 1
@@ -1662,4 +1663,61 @@ test('alpha.86 C1, C2: release done снимает образы прогонов
     f.logs.some((l) => /корни controller этого состояния/.test(l)),
     f.logs.join('\n'),
   );
+});
+
+/** Порт ревью, чьё ревью выпуска раунда не даёт; расход reviewer — по 1 вызову на предмет. */
+const refusingPort = (onReview: () => void) => {
+  const asked: string[] = [];
+  const port: AgentDriveInput['review'] = {
+    review: () => {
+      onReview();
+      return Promise.reject(new HarnessError('CANCELLED', 'ревью выпуска прервано'));
+    },
+    rounds: () => [],
+    reviewerUsage: (subject) => {
+      asked.push(subject);
+      return {
+        inputTokens: 100,
+        outputTokens: 10,
+        cacheReadTokens: 0,
+        usd: 0.01,
+        calls: 1,
+        complete: true,
+      };
+    },
+  };
+  return { port, asked };
+};
+
+test('попытка ревью, прерванная человеком, записана с расходом reviewer; при нескольких ролях репозитория расход — сумма предметов всех ролей', async () => {
+  const f = fixture((p) => {
+    const roles = p.roles as Record<string, unknown>;
+    roles.second = structuredClone(roles[Object.keys(roles)[0]!]);
+  });
+  const abort = new AbortController();
+  const { port, asked } = refusingPort(() => abort.abort());
+  const data = await f.drive({ review: port, signal: abort.signal });
+  assert.equal(data.outcome, 'aborted', data.message);
+  const loop = loopOf(f);
+  assert.equal(agentLoopSchema.safeParse(loop).success, true);
+  const subjects = releaseReviewSubjects(f.policy, loop.repositoryId, loop.base, loop.id);
+  assert.equal(subjects.length, 2);
+  assert.deepEqual([...new Set(asked)].sort(), [...subjects].sort());
+  assert.equal(loop.refused?.length, 1, JSON.stringify(loop.refused));
+  const [refused] = loop.refused ?? [];
+  assert.match(refused!.reason, /^прервано: /);
+  assert.deepEqual(
+    refused!.reviewer && [refused!.reviewer.calls, refused!.reviewer.inputTokens],
+    [2, 200],
+  );
+});
+
+test('попытка ревью, прерванная человеком до вызовов reviewer, не записывается', async () => {
+  const f = fixture();
+  const abort = new AbortController();
+  const { port } = refusingPort(() => abort.abort());
+  port.reviewerUsage = () => undefined;
+  const data = await f.drive({ review: port, signal: abort.signal });
+  assert.equal(data.outcome, 'aborted', data.message);
+  assert.equal(loopOf(f).refused, undefined);
 });

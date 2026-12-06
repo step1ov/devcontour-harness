@@ -25,6 +25,7 @@ import { composeProjectName } from '../src/environment/attempt-ports.ts';
 import type { DockerRun } from '../src/environment/compose-env.ts';
 import {
   RUN_LIVE_MS,
+  RUN_PID_MAX_MS,
   stateRunProjects,
   stateStackScope,
   teardownStacks,
@@ -263,14 +264,30 @@ test('alpha.86: прогон с меткой процесса — идущий, 
   // Прогон прежней версии без метки: давний — остаток, недавний — идущий.
   const legacyOld = run(state, `GA-${uuid(23)}`, { ageMs: RUN_LIVE_MS + 60_000 });
   const legacyNew = run(state, `GA-${uuid(24)}`);
+  // Метка старше RUN_PID_MAX_MS с живым pid (pid достался другому процессу
+  // после перезапуска хоста) — остаток: по времени в метке и, у метки без
+  // времени, по времени её файла.
+  const stale = run(state, `GA-${uuid(25)}`);
+  writeFileSync(
+    join(state, 'gates-at', stale, RUN_PID_MARKER),
+    `4242 ${Date.now() - RUN_PID_MAX_MS - 60_000}\n`,
+  );
+  const staleBare = run(state, `GA-${uuid(26)}`);
+  const bareMarker = join(state, 'gates-at', staleBare, RUN_PID_MARKER);
+  writeFileSync(bareMarker, '4242\n');
+  const old = new Date(Date.now() - RUN_PID_MAX_MS - 60_000);
+  utimesSync(bareMarker, old, old);
+  // Свежая метка со временем начала и живым pid — идущий.
+  const fresh = run(state, `GA-${uuid(27)}`, { ageMs: RUN_LIVE_MS + 60_000 });
+  writeFileSync(join(state, 'gates-at', fresh, RUN_PID_MARKER), `4242 ${Date.now() - 60_000}\n`);
   const alive = (pid: number) => pid === 4242;
   const found = stateRunProjects(state, { repositoryIds: ['app'], alive });
-  assert.deepEqual(found.live.sort(), [p(long), p(legacyNew)].sort());
-  assert.deepEqual(found.projects.sort(), [p(dead), p(legacyOld)].sort());
+  assert.deepEqual(found.live.sort(), [p(long), p(legacyNew), p(fresh)].sort());
+  assert.deepEqual(found.projects.sort(), [p(dead), p(legacyOld), p(stale), p(staleBare)].sort());
   // Метка живого процесса держит прогон и при идущем соседнем драйвере; метка
   // умершего — нет (без метки при соседнем драйвере — все без итога идущие).
   const busy = stateRunProjects(state, { repositoryIds: ['app'], alive, busy: true });
-  assert.deepEqual(busy.live.sort(), [p(long), p(legacyOld), p(legacyNew)].sort());
+  assert.deepEqual(busy.live.sort(), [p(long), p(legacyOld), p(legacyNew), p(fresh)].sort());
   // Своя метка процесса теста — живой процесс по умолчанию.
   writeFileSync(join(state, 'gates-at', dead, RUN_PID_MARKER), `${process.pid}\n`);
   assert.ok(stateRunProjects(state, { repositoryIds: ['app'] }).live.includes(p(dead)));
