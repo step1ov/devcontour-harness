@@ -11,6 +11,7 @@ import {
 import { git } from '../environment/process.ts';
 import { coveredSkips, gateCoverageAt } from '../verification/gate-coverage.ts';
 import { runGatesAt } from '../verification/gates-at.ts';
+import type { SetupRetryOptions } from '../environment/lifecycle.ts';
 import { sandboxLimitBackend } from '../verification/gates.ts';
 import { sandboxLimitLine } from '../verification/sandbox-signatures.ts';
 import { failureSummaryLine } from '../verification/failure-summary.ts';
@@ -53,6 +54,10 @@ export interface GateCheckInput {
    * `result.json` — evidence gates на этом SHA его не видит.
    */
   cleanEnvironment?: boolean;
+  /** Повтор упавшего шага setup/ready (alpha.86, A2; `runGatesAt` `setupRetry`). */
+  setupRetry?: SetupRetryOptions;
+  /** Окружение прогона поднято: lifecycle setup/ready прошёл (см. `GatesAtInput`). */
+  onEnvironmentReady?: () => void;
 }
 
 /** Файл итога прохода в чистом окружении в каталоге `gates-at/<id>`. */
@@ -154,6 +159,8 @@ export async function checkGates(input: GateCheckInput) {
       ...(input.failFast ? { failFast: true } : {}),
       ...(covered.length ? { covered } : {}),
       ...(input.cleanEnvironment ? { cleanEnvironment: true } : {}),
+      ...(input.setupRetry ? { setupRetry: input.setupRetry } : {}),
+      ...(input.onEnvironmentReady ? { onEnvironmentReady: input.onEnvironmentReady } : {}),
     },
   );
   const coveredRun = new Set((result.covered ?? []).map((c) => c.gate));

@@ -46,6 +46,7 @@ import {
 import { SESSION_NOT_FOUND } from '../agents/cli-adapter.ts';
 import { usageStream } from '../agents/usage.ts';
 import { git } from '../environment/process.ts';
+import { sweepStateControllerTemp } from '../environment/controller-temp.ts';
 import {
   acquireDriveLock,
   agentBranch,
@@ -58,7 +59,9 @@ import {
   agentRoundDecision,
   agentTimings,
   agentTurnArgv,
+  argvModel,
   answerMessage,
+  addTokens,
   addUsage,
   defaultAgentArgv,
   emptyTokens,
@@ -89,6 +92,7 @@ import {
 } from './stack-teardown.ts';
 import type { DockerRun } from '../environment/compose-env.ts';
 import { briefSetupProblem, openBlocking, pairRole, roundBalance } from './pair.ts';
+import { pruneStoredPasses, releaseReviewSubjects } from './review-code.ts';
 import type { ReleaseInputs, ReleaseReviewInput } from './review-release.ts';
 import type { Engine } from '../engine/engine.ts';
 import { callRecords } from '../engine/usage.ts';
@@ -131,7 +135,7 @@ export interface AgentDriveInput {
   brief: { path: string; text: string };
   /** Ответы владельца (`--owner-answers`). */
   answers?: { path: string; text: string };
-  /** База выпуска (`--base`); нет — target ref репозитория. Только при создании цикла. */
+  /** База выпуска (`--base`); нет — target ref репозитория, а без него — текущая ветка репозитория. Только при создании цикла. */
   base?: string;
   /** Решение владельца продолжить после остановки (`--continue-round`). */
   continueRound?: boolean;
@@ -151,6 +155,8 @@ export interface AgentDriveInput {
   doctor?: () => Promise<PairCheck>;
   /** Запуск docker для уборки стеков (тесты подменяют; тогда уборка идёт и при HARNESS_STACK_TEARDOWN=off). */
   docker?: DockerRun;
+  /** Каталог корней controller для уборки корней этого состояния (тесты); нет — `/tmp`. */
+  tempBase?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   onLog?: (line: string) => void;
@@ -395,6 +401,23 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
       'NOT_READY',
       `agent drive: драйвер цикла ${id} уже идёт (${driveLockFile(input.stateDir, id)})`,
     );
+  // Корни controller этого состояния (alpha.86): остатки сессии настройки
+  // убираются при старте и на выходе, как у lead drive.
+  const sweepTemp = async (release: boolean) => {
+    const swept = await sweepStateControllerTemp(input.stateDir, {
+      ...(input.tempBase !== undefined ? { base: input.tempBase } : {}),
+      release,
+    }).catch(() => undefined);
+    if (swept?.removed)
+      log(`убраны корни controller этого состояния в ${swept.base}: ${swept.removed}`);
+  };
+  await sweepTemp(false);
+  // Итоги проходов ревью выпуска, повтора которых не будет (давние, циклов,
+  // которых нет, или head, которого нет), — при старте.
+  const pruned = await pruneStoredPasses(input.stateDir, {
+    loopExists: (loopId) => !!readLoop(input.stateDir, loopId),
+  }).catch(() => 0);
+  if (pruned) log(`убраны устаревшие итоги проходов ревью выпуска: ${pruned}`);
   let current: AgentLoop = loop;
   const save = (next: AgentLoop) => {
     current = { ...next, updatedAt: iso(now()) };
@@ -422,6 +445,7 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
         const teardown = await agentTeardown(input, id, log);
         save({ ...current, teardown: { at: iso(now()), ...teardown } });
       }
+      await sweepTemp(true);
     } finally {
       releaseDriveLock(input.stateDir, id);
     }
@@ -433,7 +457,8 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
 /**
  * Область уборки стеков цикла — область всего состояния (`stateStackScope`:
  * каталог состояния, кэш его деревьев, деревья и проекты попыток, проекты
- * циклов agent). Дерево агента лежит под каталогом состояния
+ * циклов agent, проекты прогонов gates, чистого окружения и smoke с их
+ * образами — alpha.86). Дерево агента лежит под каталогом состояния
  * (`<state>/agent/<id>/hx-agent-<id>`) и входит в неё корнем каталога
  * состояния; ничего вне этого состояния не трогается. Деревья циклов с
  * идущим драйвером (кроме этого) и каталоги репозиториев — не трогаются.
@@ -442,9 +467,10 @@ export function agentStackScope(
   stateDir: string,
   loopId: string,
   repositories: readonly string[] = [],
+  repositoryIds: readonly string[] = [],
 ): StackTeardownScope {
   const dir = resolve(stateDir);
-  const options = { loop: loopId, repositories };
+  const options = { loop: loopId, repositories, repositoryIds };
   return (
     readState(dir, (view) => stateStackScope(view, dir, options)) ??
     stateStackScope({ attempts: () => [] }, dir, options)
@@ -464,7 +490,12 @@ async function agentTeardown(
   const report = await Promise.resolve()
     .then(() =>
       teardownStateStacks(
-        agentStackScope(input.stateDir, loopId, policyRepositoryPaths(input.policy, input.baseDir)),
+        agentStackScope(
+          input.stateDir,
+          loopId,
+          policyRepositoryPaths(input.policy, input.baseDir),
+          input.policy.repositories.map((r) => r.id),
+        ),
         {
           env,
           ...(input.docker ? { docker: input.docker } : {}),
@@ -496,6 +527,46 @@ async function agentTeardown(
   };
 }
 
+/**
+ * База нового цикла (alpha.86, A1): явная `--base` — только она (нет —
+ * `NOT_FOUND`); без неё — target ref репозитория, если он есть, иначе
+ * текущая ветка репозитория (HEAD корня, ветка настройки): до первого
+ * выпуска цели ещё нет. Выбор пишется в журнал драйвера.
+ */
+async function defaultBase(
+  input: AgentDriveInput,
+  repo: ExecutionPolicy['repositories'][number],
+  repoPath: string,
+): Promise<{ ref: string; sha: string }> {
+  const commit = (ref: string) =>
+    git(repoPath, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`).catch(
+      () => undefined,
+    );
+  const missing = (ref: string) =>
+    new HarnessError('NOT_FOUND', `agent drive: база ${ref} не найдена в ${repo.id}`, [
+      { path: ['--base'], message: ref },
+    ]);
+  if (input.base) {
+    const sha = await commit(input.base);
+    if (!sha) throw missing(input.base);
+    return { ref: input.base, sha };
+  }
+  const target = await commit(repo.targetRef);
+  if (target) {
+    input.onLog?.(`база цикла: ${repo.targetRef} (цель репозитория)`);
+    return { ref: repo.targetRef, sha: target };
+  }
+  const branch = await git(repoPath, 'symbolic-ref', '-q', 'HEAD').catch(() => '');
+  const ref = branch || 'HEAD';
+  const sha = await commit(ref);
+  if (!sha) throw missing(repo.targetRef);
+  input.onLog?.(
+    `база цикла: ${ref} (текущая ветка репозитория ${repo.id}${branch ? '' : ', HEAD отсоединён'}) — цели ${repo.targetRef} ещё нет`,
+  );
+  // Отсоединённый HEAD записывается SHA: имя `HEAD` позже значило бы другое.
+  return { ref: branch || sha, sha };
+}
+
 /** Создать цикл: ветка от базы в отдельном дереве под каталогом состояния. */
 async function createLoop(
   input: AgentDriveInput,
@@ -507,21 +578,7 @@ async function createLoop(
   },
 ): Promise<AgentLoop> {
   const repo = input.policy.repositories[0]!;
-  const baseRef = input.base ?? repo.targetRef;
-  let base: string;
-  try {
-    base = await git(
-      c.repoPath,
-      'rev-parse',
-      '--verify',
-      '--end-of-options',
-      `${baseRef}^{commit}`,
-    );
-  } catch {
-    throw new HarnessError('NOT_FOUND', `agent drive: база ${baseRef} не найдена в ${repo.id}`, [
-      { path: ['--base'], message: baseRef },
-    ]);
-  }
+  const { ref: baseRef, sha: base } = await defaultBase(input, repo, c.repoPath);
   const branch = agentBranch(c.id);
   const exists = await git(c.repoPath, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)
     .then(() => true)
@@ -661,7 +718,12 @@ async function driveLoop(input: AgentDriveInput, c: LoopCtx): Promise<AgentDrive
         waits: closeWait(loop.waits, c.now()),
         pending: {
           kind: 'answer',
-          message: answerMessage(q.question, text, input.brief.text),
+          message: answerMessage(
+            q.question,
+            text,
+            input.brief.text,
+            input.policy.repositories[0]!.protectedPaths,
+          ),
         },
       });
       c.log(`ответ владельца на вопрос ${q.id} записан — продолжаю ту же сессию агента`);
@@ -713,7 +775,10 @@ async function driveLoop(input: AgentDriveInput, c: LoopCtx): Promise<AgentDrive
           : {
               pending: {
                 kind: 'continue' as const,
-                message: fixMessage(record, input.brief.text, { continued: true }),
+                message: fixMessage(record, input.brief.text, {
+                  continued: true,
+                  protectedPaths: input.policy.repositories[0]!.protectedPaths,
+                }),
               },
             }),
       });
@@ -865,7 +930,8 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
       ...(sessionId ? { sessionId } : {}),
       ...(run.timedOut ? { timedOut: true as const } : {}),
       usage: run.usage,
-      model: run.model,
+      // Поток codex модель не называет: тогда — из команды хода (A5).
+      model: run.model ?? argvModel(argv),
       ...(run.error ? { error: run.error.slice(0, 2000) } : {}),
     };
     return { turn: ended, run };
@@ -1040,8 +1106,50 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
       ...(input.signal ? { signal: input.signal } : {}),
     });
   } catch (error) {
-    if (input.signal?.aborted) return { kind: 'aborted' };
     const message = error instanceof Error ? error.message : String(error);
+    /**
+     * Попытка без раунда (A5): её расход reviewer — в итоге reviewer замеров.
+     * Предмет — раунда цикла, иначе любой роли репозитория
+     * (при нескольких ролях умолчания нет — берутся предметы всех ролей).
+     */
+    const recordRefused = (reason: string, onlySpent = false) => {
+      loop = c.get();
+      const subjects = loop.rounds[0]
+        ? [loop.rounds[0].subject]
+        : releaseReviewSubjects(input.policy, loop.repositoryId, loop.base, loop.id);
+      const reviewer = [...new Set(subjects)]
+        .map((s) => input.review.reviewerUsage(s, iso(started)))
+        .reduce<AgentTokens | undefined>(
+          (sum, u) => (!u ? sum : !sum ? u : addTokens(sum, u)),
+          undefined,
+        );
+      if (onlySpent && !reviewer?.calls) return;
+      const ended = c.now();
+      c.save({
+        ...loop,
+        refused: [
+          ...(loop.refused ?? []),
+          {
+            head,
+            startedAt: iso(started),
+            endedAt: iso(ended),
+            ms: Math.max(0, ended - started),
+            reason: reason.slice(0, 2000),
+            ...(reviewer ? { reviewer } : {}),
+          },
+        ].slice(-200),
+      });
+    };
+    // Прервано человеком: раунда нет, но вызовы reviewer до отмены оплачены
+    // — попытка записывается, если расход есть.
+    if (input.signal?.aborted) {
+      try {
+        recordRefused('прервано: ' + message, true);
+      } catch {
+        /* запись расхода не мешает выходу по отмене */
+      }
+      return { kind: 'aborted' };
+    }
     // Предел раундов исчерпан (ревью нового HEAD после последнего раунда):
     // повтор не поможет — решение владельца (`--continue-round` по последнему раунду).
     if (error instanceof HarnessError && error.code === 'ATTEMPTS_EXHAUSTED') {
@@ -1061,6 +1169,7 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
       });
       return { kind: 'owner', message: reason };
     }
+    recordRefused(message);
     return {
       kind: 'refused',
       message:
@@ -1078,7 +1187,7 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
     c.cap + refusedRounds(loop, record.id),
     loop.continued.includes(record.id),
   );
-  const balance = roundBalance(record, previous);
+  const balance = roundBalance(record, previous, { rootCauses: true });
   const ended = c.now();
   const reviewer = input.review.reviewerUsage(record.subject, iso(started));
   const entry: AgentRound = {
@@ -1109,7 +1218,12 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
       ...loop,
       rounds,
       phase: 'agent',
-      pending: { kind: 'fix', message: fixMessage(record, input.brief.text) },
+      pending: {
+        kind: 'fix',
+        message: fixMessage(record, input.brief.text, {
+          protectedPaths: input.policy.repositories[0]!.protectedPaths,
+        }),
+      },
     });
     c.log(
       `раунд ${record.round}: ${entry.blocking} блокирующих находок (новых ${entry.added}, закрыто ${entry.closed}; замечаний ${entry.notes}) — уходят той же сессии агента`,

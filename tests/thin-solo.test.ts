@@ -1076,7 +1076,10 @@ test('solo (alpha.83): исправление выпуска с меткой aut
   assert.equal(seen, 'release-round-1', 'признак — ID раунда при регистрации');
   // Текст писателю: о ревью сдачи молчит; настройка — во все места.
   assert.doesNotMatch(ctx.prompt(0), /sensitive works are reviewed at every handover/);
-  assert.match(ctx.prompt(0), /update every place it lives in the same handover/);
+  assert.match(
+    ctx.prompt(0),
+    /update in the same handover every place it lives that this release may change/,
+  );
   const { result, order } = ctx.h().engine.read((v) => ({
     result: runResult(v.attempts('add-greeting')[0]!, '0.1.0-test'),
     order: v.work('add-greeting')!.order,
@@ -1123,6 +1126,6 @@ test('solo (alpha.83): работа, зарегистрированная до �
   );
   // Правило «настройку — во все места» — по тому же признаку, что ревью:
   // основная работа его не получает; дешёвые gates раунда — как прежде.
-  assert.doesNotMatch(ctx.prompt(0), /update every place it lives/);
+  assert.doesNotMatch(ctx.prompt(0), /update in the same handover every place it lives/);
   assert.match(ctx.prompt(0), /counts as a release fix/);
 });

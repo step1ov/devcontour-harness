@@ -36,6 +36,7 @@ import {
   refutePromptText,
   refuteResultSchema,
   reviewPassModeOf,
+  reviewPassesRecordSchema,
   releaseFirstPassesOf,
   type ReviewResult,
 } from '../contracts/index.ts';
@@ -43,19 +44,26 @@ import { refuteOutputSchema, reviewOutputSchema } from '../agents/schemas.ts';
 import { redactInspection } from '../agents/inspect.ts';
 import { chooseCheckoutRoot, checkoutPath } from '../environment/checkout-root.ts';
 import { credentialPaths } from '../environment/isolation.ts';
-import { executionEnvironment } from '../environment/lifecycle.ts';
+import { executionEnvironment, type SetupRetry } from '../environment/lifecycle.ts';
 import { git, hostGitArgs } from '../environment/process.ts';
 import { redactDeep, redactThenClip } from '../environment/redaction.ts';
 import type { Engine } from '../engine/engine.ts';
 import { TaskFailure } from '../engine/failure.ts';
 import { measuredInvoke } from '../engine/measured.ts';
+import { HARNESS_VERSION } from '../package.ts';
 import { GATES_RESULT_FILE } from './gates-check.ts';
+import { findingIdentifiers, introducedIdentifiers, rootCauseGroups } from './root-cause.ts';
+import { SAFE_DEFAULT_TEXT } from './safe-default.ts';
 import {
+  PROTECTED_SETTING_TEXT,
   SETTING_RULE_PREFIX,
   settingMissMessage,
+  settingMissEnvironment,
   settingMissOpen,
   settingMissSource,
+  releaseSettingKeys,
   settingMisses,
+  withGatesPassed,
 } from './setting-check.ts';
 
 /** Git без обрезки вывода: stdout целиком (Buffer), предел — `maxBuffer`. */
@@ -114,6 +122,8 @@ export interface CodeReviewContext {
   repoPath(path: string): string;
   checkoutRoot?: string;
   environment?: NodeJS.ProcessEnv;
+  /** Пауза перед повтором упавшего шага setup/ready в gates ревью выпуска (alpha.86, A2; тесты). */
+  setupRetryBackoffMs?: number;
 }
 
 const rev = async (path: string, ref: string, flag: string, repositoryId: string) => {
@@ -183,13 +193,52 @@ export interface ReleaseContract {
   gates?: Promise<ReleaseGatesOutcome>;
   /**
    * Проход в чистом окружении (alpha.85, R3): после полного прогона (или
-   * сразу при годном прежнем), параллельно с проходами; его находки —
+   * сразу при годном прежнем; в потоке agent, alpha.86 — сразу, рядом с
+   * полным прогоном), параллельно с проходами; его находки —
    * раунда. Обещание не отказывает (отказ прохода — в `cleanEnv.error`).
    * Запуск — функция: обзор начинает проход только после сверки с прежним
    * одобренным раундом (ревью R2-S1), возвращённый прежний раунд прохода
    * не оставляет.
    */
   clean?: () => Promise<CleanEnvOutcome>;
+}
+
+/** Ключ предмета ревью выпуска: репозиторий, роль, база (SHA) и, у цикла agent, его ID. */
+export const releaseReviewSubject = (
+  repositoryId: string,
+  role: string,
+  base: string,
+  loop?: string,
+) => digestOf({ kind: 'release-review', repositoryId, role, base, ...(loop ? { loop } : {}) });
+
+/**
+ * Предмет ревью выпуска, которое `review-release` откроет без `--role`
+ * (единственная роль репозитория); ролей несколько — `undefined`.
+ */
+export function defaultReleaseSubject(
+  policy: ExecutionPolicy,
+  repositoryId: string,
+  base: string,
+  loop?: string,
+): string | undefined {
+  const roles = rolesOf(policy, repositoryId);
+  return roles.length === 1 ? releaseReviewSubject(repositoryId, roles[0]!, base, loop) : undefined;
+}
+
+/**
+ * Предметы ревью выпуска всех ролей репозитория: роль,
+ * которую выбрало ревью, вызывающему неизвестна, а расход reviewer
+ * записан под предметом этой роли.
+ */
+export function releaseReviewSubjects(
+  policy: ExecutionPolicy,
+  repositoryId: string,
+  base: string,
+  loop?: string,
+): string[] {
+  return rolesOf(policy, repositoryId).map((role) =>
+    releaseReviewSubject(repositoryId, role, base, loop),
+  );
 }
 
 /** Правило находки провалившегося gate раунда выпуска: `controller-gate:<id>`. */
@@ -285,6 +334,8 @@ export interface CleanEnvOutcome {
     preexisting?: string[];
     /** Провалы окружения или инструмента: заметки. */
     environment?: string[];
+    /** Повторы упавших шагов setup/ready прохода (alpha.86 A2). */
+    setupRetries?: SetupRetry[];
   };
 }
 
@@ -307,6 +358,8 @@ export interface ReleaseGatesOutcome {
   run: { id: string; passed: boolean; durationMs: number };
   /** Начало прогона (мс эпохи): от него считается стена раунда. */
   startedAt: number;
+  /** Повторы упавших шагов setup/ready этого прогона (alpha.86, A2). */
+  setupRetries?: SetupRetry[];
 }
 
 /** Начало запроса ревью выпуска: в потоке pair (alpha.84) работы gates и ревью сдачи не проходили. */
@@ -473,13 +526,7 @@ export async function reviewBranch(
   }
   const commits = Number(await git(path, 'rev-list', '--count', `${mergeBase}..${head}`));
   const subject = release
-    ? digestOf({
-        kind: 'release-review',
-        repositoryId: repo.id,
-        role,
-        base,
-        ...(release.subject ? { loop: release.subject } : {}),
-      })
+    ? releaseReviewSubject(repo.id, role, base, release.subject)
     : digestOf({
         kind: 'code-review',
         repositoryId: repo.id,
@@ -551,7 +598,10 @@ export async function reviewBranch(
   // пересверяются на head: закрывает их controller.
   const settings = new Map<string, { message: string; rule: string; path: string }>();
   if (delta)
-    for (const m of await settingMisses(path, delta.from, head).catch(() => []))
+    for (const m of await settingMisses(path, delta.from, head, {
+      protectedPaths: repo.protectedPaths,
+      releaseFiles: names,
+    }).catch(() => []))
       settings.set(settingFindingId(subject, m.key, m.place), {
         message: settingMissMessage(m),
         rule: SETTING_RULE_PREFIX + m.key,
@@ -568,7 +618,11 @@ export async function reviewBranch(
       ) {
         const key = f.rule.slice(SETTING_RULE_PREFIX.length);
         if (settings.has(settingFindingId(subject, key, f.path))) continue;
-        const state = await settingMissOpen(path, head, key, f.path, settingMissSource(f.message));
+        const environment = settingMissEnvironment(f.message);
+        const state = await settingMissOpen(path, head, key, f.path, settingMissSource(f.message), {
+          protectedPaths: repo.protectedPaths,
+          ...(environment ? { environment } : {}),
+        });
         if (!state.open) settingsClosed.set(f.id, 'controller: ' + state.basis);
       }
 
@@ -634,7 +688,7 @@ export async function reviewBranch(
         : '',
       delta ? releaseDeltaText(delta, last!.round) : '',
       settings.size
-        ? 'Mechanical setting check by the controller (already recorded as blocking findings of this round; do not report them again): ' +
+        ? 'Mechanical setting check by the controller (already recorded as findings of this round; do not report them again): ' +
           JSON.stringify([...settings.values()].map((x) => ({ path: x.path, message: x.message })))
         : '',
       contract?.prompt ?? '',
@@ -644,6 +698,7 @@ export async function reviewBranch(
       release ? PLAIN_CHECKOUT_RELEASE_TEXT : '',
       release ? RELEASE_SCOPE_TEXT : '',
       release ? RELEASE_DEFECT_CLASSES_TEXT : '',
+      release ? reviewerProtectedPathsText(repo.protectedPaths) : '',
       angle ?? '',
       'Report execution.commands or an empty list with execution.noCommandsReason. Findings need a message; use null where a field does not apply.',
       names.length
@@ -665,6 +720,17 @@ export async function reviewBranch(
   let mutated: string | undefined;
   let passes: ReviewPassesRecord | undefined;
   let independent: CodeReviewRecord['independent'];
+  /**
+   * Проход этого вызова закончился не итогом `ok`: вернулся отменённым, по
+   * таймауту или с отказом, бросил ошибку или закончился уже после отмены
+   * вызова. Адаптер отмену не бросает, а возвращает (`cancelled`), так что
+   * неполный набор проходов выглядел бы как итог `ok`; такой набор не
+   * хранится — повтор исполняет проходы снова (сбой мог быть временным).
+   */
+  let cutShort = false;
+  const passEnded = (status: string) => {
+    if (signal.aborted || status !== 'ok') cutShort = true;
+  };
   /** Первый проход в своём detached-дереве head; изменённое дерево — `mutated`. */
   const firstPass = async (
     treeCwd: string,
@@ -708,6 +774,7 @@ export async function reviewBranch(
         throw new HarnessError('BUDGET_EXHAUSTED', error.message);
       throw error;
     });
+    passEnded(out.status);
     const dirty = await git(
       treeCwd,
       'status',
@@ -730,8 +797,36 @@ export async function reviewBranch(
   // ответа — итог по первому с записанной причиной. Изменённое дерево любого
   // — отказ раунда.
   const count = release && round === 1 ? releaseFirstPassesOf(policy.review.passes) : 1;
+  // Итог проходов ревью выпуска на том же запросе (alpha.86, A3): попытка,
+  // отказанная после проходов (провал setup прогона gates), оставляет их
+  // итог; повтор с тем же head, договором, раундом и reviewer проходы не
+  // исполняет снова. Ключ — digest запроса (head, договор, раунд, прежние
+  // находки, diff) и назначения reviewer.
+  // Только договор из файлов (поток agent): pair и lead заморожены.
+  const passKey = contract?.inputs?.length
+    ? digestOf({
+        // Версия harness: итог, записанный другой версией, не
+        // берётся — форма записи и запроса могла измениться.
+        harness: HARNESS_VERSION,
+        subject,
+        head,
+        mergeBase,
+        contextDigest: contextDigest ?? null,
+        reviewerBinding,
+        author,
+        count,
+        mode: reviewPassModeOf(policy.review.passes, { kind: 'release' }).mode,
+        strict: !!release?.pair?.strict,
+        prompt: digestOf(prompt),
+      })
+    : undefined;
+  const stored = passKey ? await readStoredPasses(stateDir, passKey) : undefined;
   try {
-    if (count === 2) {
+    if (stored) {
+      response = stored.response;
+      passes = stored.passes;
+      independent = stored.independent;
+    } else if (count === 2) {
       // Второй первый проход (alpha.83) — с другим углом: чек-лист по
       // договору выпуска и известные классы дефектов; запрос — в артефактах.
       const second = assemble(SECOND_FIRST_PASS_TEXT);
@@ -751,6 +846,7 @@ export async function reviewBranch(
           s.reason.code === 'CANCELLED'
         )
           throw s.reason;
+      if (settled.some((s) => s.status === 'rejected')) cutShort = true;
       const [a, b] = settled;
       if (a.status === 'rejected' && b.status === 'rejected') throw a.reason;
       const ok = (s: (typeof settled)[number]) =>
@@ -819,7 +915,7 @@ export async function reviewBranch(
     // Второй проход приёмки выпуска (alpha.70, умолчание `always`): свежий
     // вызов reviewer опровергает блокирующие находки и ищет пропущенные —
     // в своём detached-дереве head: его изменения не трогают первый проход.
-    if (release && response.status === 'ok' && !mutated) {
+    if (release && !stored && response.status === 'ok' && !mutated) {
       const first = reviewResultSchema.safeParse(response.output);
       const choice2 = reviewPassModeOf(policy.review.passes, { kind: 'release' });
       if (first.success && !reviewIssues(first.data, open).length) {
@@ -886,10 +982,16 @@ export async function reviewBranch(
                   },
                 ),
               )
+              .then((out) => {
+                passEnded(out.status);
+                return out;
+              })
               .catch((error: unknown) => {
                 if (signal.aborted) throw cancelled(signal);
                 if (error instanceof TaskFailure && error.kind === 'budget')
                   throw new HarnessError('BUDGET_EXHAUSTED', error.message);
+                // Второй вызов не выполнен — набор проходов неполный.
+                cutShort = true;
                 return undefined;
               });
             // Дерево второго прохода проверяется до уборки (ревью 2) — с index
@@ -973,6 +1075,28 @@ export async function reviewBranch(
       await rm(t, { recursive: true, force: true }).catch(() => undefined);
     if (trees !== dir) await rmdir(trees).catch(() => undefined);
   }
+  // Проходы закончены: итог — до проверки отмены, её мог вызвать отказ
+  // прогона gates уже после проходов. Хранится только полный набор: каждый
+  // проход закончился итогом `ok` (`cutShort`), второй проход не `failed`,
+  // оба независимых первых прохода дали ответ.
+  if (
+    passKey &&
+    !stored &&
+    !cutShort &&
+    response.status === 'ok' &&
+    !mutated &&
+    passes?.status !== 'failed' &&
+    (!independent || independent.used === independent.count)
+  )
+    await storePasses(stateDir, passKey, {
+      id,
+      response,
+      passes,
+      independent,
+      ...(release?.subject ? { loop: release.subject } : {}),
+      head,
+      repositoryPath: path,
+    });
   if (signal.aborted) throw cancelled(signal);
   if (response.status !== 'ok')
     throw new HarnessError(
@@ -983,6 +1107,18 @@ export async function reviewBranch(
   // Полный прогон gates, шедший параллельно с проходами (alpha.84, A4).
   const gatesRun = release?.gates ? await release.gates : undefined;
   const cleanRun = cleanStarted ? await cleanStarted : undefined;
+  // Полный прогон gates на head прошёл (alpha.86): этот, или
+  // годный записанный — без него review-release прогона не начинает
+  // (`fullGatesProblem`), будь то `harness gates --sha` или прежняя попытка.
+  const fullGatesPassed = gatesRun ? gatesRun.run.passed : !!release;
+  // Находка защищённой конфигурации (alpha.86): прошли
+  // gates — заметка (подтвердить необязательность), иначе — блокирующая.
+  const protectedSetting = <T extends { message: string }>(x: T) =>
+    ({
+      ...x,
+      message: withGatesPassed(x.message, fullGatesPassed),
+      severity: fullGatesPassed ? ('note' as const) : ('blocking' as const),
+    }) as T & { severity: 'note' | 'blocking' };
   // Находки controller этого раунда: явный ID (провал gate — по gate, пропуск
   // настройки — по переменной и месту), не по тексту: тот же провал с другим
   // выводом — та же находка.
@@ -1013,7 +1149,17 @@ export async function reviewBranch(
           },
         ] as const,
     ),
-    ...[...settings].map(([k, v]) => [k, { ...v, severity: 'blocking' }] as const),
+    // Защищённая конфигурация без настройки (alpha.86): прошли полные
+    // gates — заметка, не блокирующая.
+    ...[...settings].map(
+      ([k, v]) =>
+        [
+          k,
+          v.message.startsWith(PROTECTED_SETTING_TEXT)
+            ? protectedSetting(v)
+            : { ...v, severity: 'blocking' as const },
+        ] as const,
+    ),
   ]);
   const parsed = reviewResultSchema.safeParse(response.output);
   const issue = parsed.error?.issues[0];
@@ -1130,7 +1276,7 @@ export async function reviewBranch(
     path: execution.redact(x.path).slice(0, 500),
     ...(x.heldBack?.length ? { heldBack: x.heldBack.slice(0, 50) } : {}),
   });
-  const findings: CodeReviewRecord['findings'] = [
+  const listed: CodeReviewRecord['findings'] = [
     ...lastFindings.map((f) => {
       // Находки controller (alpha.84) — по его же проверке этого раунда, при
       // любом ответе reviewer: снова найдена — открыта с новым текстом; провал
@@ -1176,7 +1322,16 @@ export async function reviewBranch(
         const basis = f.rule!.startsWith(GATE_RULE_PREFIX)
           ? `controller: gate passed in the full gates run on ${head.slice(0, 12)}`
           : settingsClosed.get(f.id);
-        return basis ? { ...f, status: 'closed' as const, changedIn: round, basis } : f;
+        if (basis) return { ...f, status: 'closed' as const, changedIn: round, basis };
+        // Находка защищённой конфигурации держится; её вес — по полному
+        // прогону gates этого head: прошёл — заметка, нет — блокирующая.
+        if (f.message.startsWith(PROTECTED_SETTING_TEXT)) {
+          const now = protectedSetting(f);
+          return now.severity === f.severity && now.message === f.message
+            ? f
+            : { ...now, changedIn: round };
+        }
+        return f;
       }
       const t = transitions.get(f.id);
       // Заметка, выданная снова (R5), открыта, что бы ни сказал переход.
@@ -1222,6 +1377,21 @@ export async function reviewBranch(
         changedIn: round,
       })),
   ];
+  // Одна причина — одна находка (alpha.86): только поток agent
+  // (договор из файлов); pair и lead — как в alpha.85.
+  const findings = contract?.inputs?.length
+    ? await withRootCauses(path, mergeBase, head, names, diff, listed, lastFindings)
+    : listed;
+  /** Повторы шагов setup/ready — в запись раунда, в её пределах и с маской. */
+  const retriesRecord = (list: readonly SetupRetry[]) =>
+    list.slice(0, 20).map((r) => ({
+      stage: r.stage.slice(0, 40),
+      step: r.step.slice(0, 200),
+      mode: r.mode,
+      ...(r.services ? { services: r.services.slice(0, 50) } : {}),
+      ok: r.ok,
+      first: execution.redact(r.first).slice(0, 1000),
+    }));
   const record: CodeReviewRecord = codeReviewRecordSchema.parse({
     id,
     kind: release ? 'release' : 'code',
@@ -1282,6 +1452,9 @@ export async function reviewBranch(
             durationMs: gatesRun.run.durationMs,
             reviewMs,
             wallMs: Date.now() - Math.min(gatesRun.startedAt, reviewStarted),
+            ...(gatesRun.setupRetries?.length
+              ? { setupRetries: retriesRecord(gatesRun.setupRetries) }
+              : {}),
           },
         }
       : {}),
@@ -1301,11 +1474,15 @@ export async function reviewBranch(
               ? { environment: cleanRun.cleanEnv.environment.slice(0, 50) }
               : {}),
             ...(cleanRun.unknown.length ? { unknown: cleanRun.unknown.slice(0, 50) } : {}),
+            ...(cleanRun.cleanEnv?.setupRetries?.length
+              ? { setupRetries: retriesRecord(cleanRun.cleanEnv.setupRetries) }
+              : {}),
           },
         }
       : {}),
     ...(passes ? { passes } : {}),
     ...(independent ? { independent } : {}),
+    ...(stored ? { passesFrom: stored.id } : {}),
     ...(delta ? { delta: { from: delta.from, files: delta.files, digest: delta.digest } } : {}),
     ...(outside.size
       ? { outsideRelease: { count: outside.size, ids: [...outside].slice(0, 200) } }
@@ -1346,7 +1523,126 @@ export async function reviewBranch(
       );
     tx.putLocal('code-reviews', WORKSPACE_OWNER, saved.id, saved);
   });
+  // Раунд записан: итог проходов этого запроса больше не нужен.
+  if (passKey)
+    await rm(storedPassesFile(stateDir, passKey), { force: true }).catch(() => undefined);
   return saved;
+}
+
+/** Файл итога проходов ревью выпуска по ключу запроса (alpha.86, A3). */
+const storedPassesFile = (stateDir: string, key: string) =>
+  join(stateDir, 'review-release', 'passes', `${key}.json`);
+
+interface StoredPasses {
+  /** Вызов ревью, исполнивший проходы. */
+  id: string;
+  /** Предмет вызова (ID цикла agent), head и репозиторий — для уборки. */
+  loop?: string;
+  head?: string;
+  repositoryPath?: string;
+  response: Awaited<ReturnType<typeof measuredInvoke>>;
+  passes?: ReviewPassesRecord | undefined;
+  independent?: CodeReviewRecord['independent'];
+}
+
+async function storePasses(stateDir: string, key: string, value: StoredPasses) {
+  const file = storedPassesFile(stateDir, key);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, JSON.stringify({ version: 1, at: new Date().toISOString(), ...value }), {
+    mode: 0o600,
+  }).catch(() => undefined);
+}
+
+/** Итог проходов старше этого срока убирается при старте `agent drive`. */
+export const STORED_PASSES_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Уборка итогов проходов ревью выпуска (`<state>/review-release/passes`) при
+ * старте `agent drive`: файл старше `STORED_PASSES_MAX_MS`, файл цикла,
+ * которого больше нет (`loopExists`), и файл, чьего head нет в его
+ * репозитории (ветку переписали, репозиторий убрали), — снимаются. Повтор
+ * такого запроса не придёт; без уборки файлы копились бы. Возвращает число
+ * снятых файлов.
+ */
+export async function pruneStoredPasses(
+  stateDir: string,
+  options: { loopExists: (id: string) => boolean; now?: number },
+): Promise<number> {
+  const dir = join(stateDir, 'review-release', 'passes');
+  const now = options.now ?? Date.now();
+  let names: string[];
+  try {
+    names = (await readdir(dir)).filter((n) => n.endsWith('.json'));
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    const file = join(dir, name);
+    const stale = await (async () => {
+      const info = await stat(file).catch(() => undefined);
+      if (!info?.isFile()) return false;
+      if (now - info.mtimeMs > STORED_PASSES_MAX_MS) return true;
+      const value = await readFile(file, 'utf8')
+        .then((t) => JSON.parse(t) as Partial<StoredPasses> | null)
+        .catch(() => null);
+      if (!value) return false;
+      if (typeof value.loop === 'string' && !options.loopExists(value.loop)) return true;
+      if (typeof value.head === 'string' && typeof value.repositoryPath === 'string')
+        return !(await git(value.repositoryPath, 'cat-file', '-e', `${value.head}^{commit}`).then(
+          () => true,
+          () => false,
+        ));
+      return false;
+    })();
+    if (!stale) continue;
+    // Ровно этот файл итога в каталоге итогов.
+    await rm(file, { force: true }).then(
+      () => removed++,
+      () => undefined,
+    );
+  }
+  return removed;
+}
+
+/**
+ * Итог проходов того же запроса; нет — `undefined` (проходы исполняются).
+ * Файл проверяется по схемам записи раунда: не читается или
+ * не проходит проверку — убирается и не берётся, иначе каждый повтор того
+ * же head падал бы на нём при записи раунда.
+ */
+async function readStoredPasses(stateDir: string, key: string): Promise<StoredPasses | undefined> {
+  const file = storedPassesFile(stateDir, key);
+  let text: string;
+  try {
+    text = await readFile(file, 'utf8');
+  } catch {
+    return undefined;
+  }
+  const value = (() => {
+    try {
+      return JSON.parse(text) as (StoredPasses & { version?: unknown }) | null;
+    } catch {
+      return null;
+    }
+  })();
+  const valid =
+    !!value &&
+    value.version === 1 &&
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    value.response?.status === 'ok' &&
+    !!value.response.diagnostics &&
+    reviewResultSchema.safeParse(value.response.output).success &&
+    (value.passes === undefined || reviewPassesRecordSchema.safeParse(value.passes).success) &&
+    (value.independent === undefined ||
+      codeReviewRecordSchema.shape.independent.safeParse(value.independent).success);
+  if (!valid) {
+    // Ровно этот файл ключа.
+    await rm(file, { force: true }).catch(() => undefined);
+    return undefined;
+  }
+  return value;
 }
 
 /** Предел раздела «изменения с прошлого раунда» в запросе ревью выпуска. */
@@ -1423,7 +1719,9 @@ export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): st
  * (поток pair, исправления выпуска) их ищет каждый проход ревью выпуска.
  */
 export const RELEASE_DEFECT_CLASSES_TEXT =
-  'Defect classes to search in every release round, in all the code this release adds or changes (the diff base..head): tests weakened so that they pass without proving the behaviour — skipped, made conditional, or silently passing when the environment, a service or a setting is missing (a missing test environment must fail the run, not skip it); environment or config lookups that fall back to standard ports, default hosts or default services instead of failing when the setting is missing; untrusted input accepted without decoding or validating its content (for example an upload accepted by its container type or extension without a decodable image, a payload stored without validation). Each instance in the release diff is a blocking finding with path, line and evidence; the same class in code the release did not touch is a note that starts with "existing, outside the release".';
+  'Defect classes to search in every release round, in all the code this release adds or changes (the diff base..head): tests weakened so that they pass without proving the behaviour — skipped, made conditional, or silently passing when the environment, a service or a setting is missing (a missing test environment must fail the run, not skip it); environment or config lookups that fall back to standard ports, default hosts or default services instead of failing when the setting is missing (the safe default defined below is not this class); untrusted input accepted without decoding or validating its content (for example an upload accepted by its container type or extension without a decodable image, a payload stored without validation). Each instance in the release diff is a blocking finding with path, line and evidence; the same class in code the release did not touch is a note that starts with "existing, outside the release".' +
+  ' ' +
+  SAFE_DEFAULT_TEXT;
 
 /** Начало заметки о дефекте вне выпуска (alpha.85): в поручения исправлений не попадает. */
 export const OUTSIDE_RELEASE_NOTE = 'existing, outside the release';
@@ -1601,9 +1899,70 @@ export const RELEASE_SCOPE_TEXT = [
 export const SECOND_FIRST_PASS_TEXT = [
   'Your angle in this independent pass: a checklist, not a read-through. Another reviewer reads the same release independently; do not repeat a general read.',
   '1. Contract checklist: before reading the diff, write down every item of the RELEASE CONTRACT above — each acceptance criterion of each order, each requirement of the briefs and each owner answer — and check each item against the code at head (where it is implemented, which path a user takes, what happens on its failure path). An item that is not met at head is a blocking finding that names the item.',
-  '2. Known defect classes: search all the code this release adds or changes for each of these: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives (environment examples, compose and deploy files, config schema and validation, docs, tests); a defect fixed at one line but not by class — when you find one instance, look for the same class in every other changed file and place of the release (in code the release did not touch it is a note "existing, outside the release").',
+  '2. Known defect classes: search all the code this release adds or changes for each of these: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives that the release may change (environment examples, config schema and validation, docs, tests, and compose and deploy files where the briefs allow changing them) — a place the briefs forbid and a protected path such as the harness configuration (.harness/) are not places to update: there a new setting is a finding only if the release does not work without it (it must work without it or be optional with a safe default, as defined below), and the finding is anchored at the changed file that reads it; a defect fixed at one line but not by class — when you find one instance, look for the same class in every other changed file and place of the release (in code the release did not touch it is a note "existing, outside the release").',
+  SAFE_DEFAULT_TEXT,
   'Report every instance as its own finding with path, line, rule and evidence.',
 ].join('\n');
+
+/**
+ * Защищённые пути политики в запросе reviewer ревью выпуска (alpha.86):
+ * правило настроек и второй проход их исключают из мест обновления, но без
+ * списка reviewer их не знал. Пусто — пустая строка.
+ */
+export function reviewerProtectedPathsText(paths: readonly string[] | undefined): string {
+  const list = [...new Set(paths ?? [])].slice(0, 100);
+  return list.length
+    ? 'Protected paths of this repository (policy): the release never edits them, so they are not places to update for a setting; a setting such a path lacks is a finding only if the release does not work without it, anchored at the changed file that reads it:\n' +
+        list.map((p) => `- ${p}`.slice(0, 500)).join('\n')
+    : '';
+}
+
+/**
+ * Одна причина — одна находка (alpha.86; только поток agent):
+ * новые в этом раунде открытые блокирующие находки (не открытые
+ * блокирующие в прежнем раунде), которые называют одну настройку,
+ * введённую выпуском (`releaseSettingKeys`, и её нет в дереве merge-base),
+ * получают общий `rootCause` (root-cause.ts); у прочих новых он снят.
+ * Прежние открытые и закрытые находки свой `rootCause` хранят: оставшаяся
+ * в группе одна находка — та же причина. Отказ git — без новых групп.
+ */
+export async function withRootCauses(
+  repo: string,
+  mergeBase: string,
+  head: string,
+  files: readonly string[],
+  diff: string,
+  findings: CodeReviewRecord['findings'],
+  previous: CodeReviewRecord['findings'],
+): Promise<CodeReviewRecord['findings']> {
+  const before = new Set(
+    previous.filter((f) => f.status === 'open' && f.severity === 'blocking').map((f) => f.id),
+  );
+  const fresh = findings.filter(
+    (f) => f.status === 'open' && f.severity === 'blocking' && !before.has(f.id),
+  );
+  const freshIds = new Set(fresh.map((f) => f.id));
+  const introduced = await releaseSettingKeys(repo, mergeBase, head, files)
+    .then((settings) =>
+      introducedIdentifiers(
+        repo,
+        mergeBase,
+        fresh.flatMap((f) => [...findingIdentifiers(f)]).filter((k) => settings.has(k)),
+        addedTokens(diff),
+      ),
+    )
+    .catch(() => new Set<string>());
+  const groups = rootCauseGroups(fresh, introduced);
+  return findings.map((f) => {
+    if (!freshIds.has(f.id)) return f;
+    const cause = groups.get(f.id);
+    if (cause) return { ...f, rootCause: cause };
+    if (!f.rootCause) return f;
+    const rest = { ...f };
+    delete rest.rootCause;
+    return rest;
+  });
+}
 
 /** Слова сообщения находки для сравнения похожести (длиной от 3 символов). */
 const words = (message: string) =>

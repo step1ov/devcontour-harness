@@ -1972,10 +1972,14 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
       }).catch(() => undefined);
     // Выход драйвера тонкого режима (alpha.85): стеки docker попыток этого
     // состояния сняты, если ничего не идёт; сбой уборки выход не меняет.
+    // С alpha.86 — и стеки и образы прогонов проверок состояния (gates,
+    // чистое окружение, smoke): намеренно и для ведущего, не только для agent.
+    // Идущий прогон (живой процесс метки) не трогается.
     if (harnessModeOf(input.policy) === 'thin') {
       const scope = readState(input.stateDir, (view) =>
         stateStackScope(view, resolve(input.stateDir), {
           repositories: policyRepositoryPaths(input.policy, input.baseDir),
+          repositoryIds: input.policy.repositories.map((r) => r.id),
         }),
       );
       if (scope)

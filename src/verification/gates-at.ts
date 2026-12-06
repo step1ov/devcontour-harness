@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm, rmdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   HarnessError,
@@ -30,12 +30,14 @@ import {
   preparesTree,
   runSteps,
   withEnvironment,
+  type SetupRetryOptions,
   type StepOutcome,
 } from '../environment/lifecycle.ts';
 import { defaultResourceDatabase, withResources } from '../environment/resources.ts';
 import { removeSnapshots, snapshotDependencies, type DependencySnapshot } from './dependencies.ts';
 import { GATE_SILENT_FAILURE, reapedFailure, runGate, type Boundary } from './gates.ts';
 import { checkoutPath, chooseCheckoutRoot } from '../environment/checkout-root.ts';
+import { RUN_PID_MARKER } from '../environment/controller-temp.ts';
 import {
   dependencyStoreRoot,
   materializeStore,
@@ -136,6 +138,17 @@ export interface GatesAtInput {
    * compose) убираются перед gates. Подготовка и lifecycle — как обычно.
    */
   cleanEnvironment?: boolean;
+  /**
+   * Повтор упавшего шага lifecycle `setup`/`ready` (alpha.86, A2; ревью
+   * выпуска): один повтор после паузы, сборка compose — по одной службе.
+   */
+  setupRetry?: SetupRetryOptions;
+  /**
+   * Окружение прогона поднято: lifecycle `setup`/`ready`
+   * прошёл, дальше — хранилище, prepare и gates. Проход в чистом окружении
+   * ревью выпуска начинает свой setup только после этого.
+   */
+  onEnvironmentReady?: () => void;
 }
 
 /** Локаль хоста — и в чистом окружении gates (alpha.85). */
@@ -439,8 +452,13 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
     ...(ctx.retryStoreNetworkFailure ? { retryNetworkFailure: true } : {}),
   };
   await mkdir(root, { recursive: true });
-  await mkdir(dirname(cwd), { recursive: true });
+  // Метка процесса прогона: pid и время начала; уборка стеков состояния не
+  // снимает стек прогона, пока этот процесс жив (и метка не старше
+  // `RUN_PID_MAX_MS`); снимается в конце.
+  const pidMarker = join(root, RUN_PID_MARKER);
   try {
+    await mkdir(dirname(cwd), { recursive: true });
+    await writeFile(pidMarker, `${process.pid} ${Date.now()}\n`).catch(() => undefined);
     await withResources(
       {
         resources: ctx.policy.resources,
@@ -537,6 +555,7 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
         const project = variables.COMPOSE_PROJECT_NAME ?? cleanProject;
         if (project) compose = { project, env: execution.env };
         if (input.onStep) execution.onStep = (step) => input.onStep!(step);
+        if (input.setupRetry) execution.setupRetry = input.setupRetry;
         const boundary = ctx.boundary();
         const prepared = preparation.guard(
           strictSandbox(ctx.policy),
@@ -550,6 +569,7 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
           execution,
           signal,
           async () => {
+            input.onEnvironmentReady?.();
             if (repo.dependencyStore)
               // Промах хранилища — не отказ: установка идёт обычным путём
               // (`prepare`, gates); исход и причина видны в шаге.
@@ -774,6 +794,8 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
     if (trees !== root)
       for (const dir of [join(trees, 'dependencies'), trees])
         await rmdir(dir).catch(() => undefined);
+    // Ровно файл метки этого прогона.
+    await unlink(pidMarker).catch(() => undefined);
   }
   return {
     id,

@@ -69,8 +69,10 @@ import {
   readLoop,
 } from '../src/control/agent.ts';
 import { teardownStacks } from '../src/control/stack-teardown.ts';
-import { GATE_ENVIRONMENT_TEXT } from '../src/control/review-code.ts';
+import { GATE_ENVIRONMENT_TEXT, releaseReviewSubjects } from '../src/control/review-code.ts';
 import type { DockerRun } from '../src/environment/compose-env.ts';
+import { composeProjectName } from '../src/environment/attempt-ports.ts';
+import { CONTROLLER_TEMP_MARKER, controllerTemp } from '../src/environment/controller-temp.ts';
 import { harnessView } from '../src/control/operator-view.ts';
 import { RELEASE_FRAME_FIX_TEXT } from '../src/thin/prompt.ts';
 import { statusText } from '../src/control/status.ts';
@@ -1403,4 +1405,319 @@ test('alpha.85 review A-N3, N5: новые ответы владельца ух�
   assert.match(f.call(1).prompt, /answers to questions about the brief changed/);
   assert.match(f.call(1).prompt, /use WebP thumbnails/);
   assert.equal(loop.answersSent, sha256('Q1: use WebP thumbnails.\n'));
+});
+
+test('alpha.86 A1: без --base и без цели — база цикла текущая ветка репозитория (журнал называет выбор), выпуск создаёт цель; явная --base, которой нет, — NOT_FOUND', async () => {
+  const f = fixture();
+  f.git('update-ref', '-d', f.targetRef);
+  f.git('checkout', '-q', '-b', 'harness-setup');
+  writeFileSync(join(f.app, 'setup.txt'), 'setup\n');
+  f.git('add', '-A');
+  f.git('commit', '-qm', 'setup');
+  const setup = f.git('rev-parse', 'HEAD');
+  const data = await f.drive();
+  assert.equal(data.outcome, 'release-done', data.message);
+  const loop = loopOf(f);
+  assert.equal(loop.base, setup);
+  assert.equal(loop.baseRef, 'refs/heads/harness-setup');
+  assert.ok(
+    f.logs.some((l) => /^база цикла: refs\/heads\/harness-setup \(текущая ветка/.test(l)),
+    f.logs.join('\n'),
+  );
+  assert.equal(f.git('rev-parse', f.targetRef), f.git('rev-parse', loop.branch), 'цель создана');
+
+  // Цель есть — база по-прежнему цель, выбор в журнале.
+  const g = fixture();
+  await g.drive();
+  assert.equal(loopOf(g).baseRef, g.targetRef);
+  assert.ok(g.logs.some((l) => l.includes(`база цикла: ${g.targetRef} (цель репозитория)`)));
+
+  // Явная база, которой нет, — отказ, как прежде.
+  const h = fixture();
+  await assert.rejects(
+    h.drive({ base: 'no-such-branch' }),
+    (e: unknown) =>
+      e instanceof HarnessError && e.code === 'NOT_FOUND' && /no-such-branch/.test(e.message),
+  );
+});
+
+test('alpha.86 A5: приросты ходов продолженной сессии — накопленный итог вычитается (эталонный случай: 5 ходов одной нити codex)', async () => {
+  const { turnUsageIncrements, argvModel } = await import('../src/control/agent.ts');
+  const u = (input: number, cached: number, output: number) => ({
+    inputTokens: input,
+    outputTokens: output,
+    cacheReadTokens: cached,
+    cacheWriteTokens: 0,
+    reportedUsd: null,
+    complete: true,
+    source: 'codex-turn-events' as const,
+  });
+  const thread = 'thread-1';
+  const turns = [
+    { resumed: false, sessionId: thread, usage: u(18740881, 18535040, 70921) },
+    { resumed: true, sessionId: thread, usage: u(32084530, 31827968, 129876) },
+    { resumed: true, sessionId: thread, usage: u(33968923, 33643136, 141183) },
+    { resumed: true, sessionId: thread, usage: u(36289618, 35934976, 157946) },
+    { resumed: true, sessionId: thread, usage: u(38518818, 38150272, 170415) },
+  ];
+  const inc = turnUsageIncrements(turns);
+  const sum = (k: 'inputTokens' | 'outputTokens' | 'cacheReadTokens') =>
+    inc.reduce((s, x) => s + (x?.[k] ?? 0), 0);
+  assert.equal(sum('inputTokens'), 38518818, 'итог — последний накопленный, не сумма');
+  assert.equal(sum('outputTokens'), 170415);
+  assert.equal(sum('cacheReadTokens'), 38150272);
+  assert.equal(inc[1]!.inputTokens, 32084530 - 18740881);
+  // Новая сессия (замена утраченной) и не накопленный итог — как есть.
+  const other = turnUsageIncrements([
+    { resumed: false, sessionId: 'a', usage: u(100, 0, 10) },
+    { resumed: false, sessionId: 'b', usage: u(50, 0, 5) },
+    { resumed: true, sessionId: 'b', usage: u(40, 0, 7) },
+    { resumed: true, sessionId: 'a', usage: u(130, 0, 12) },
+  ]);
+  assert.deepEqual(
+    other.map((x) => [x?.inputTokens, x?.outputTokens]),
+    [
+      [100, 10],
+      [50, 5],
+      [40, 7],
+      [30, 2],
+    ],
+  );
+  // Claude: итог хода — расход вызова, без вычитания, даже
+  // если все счётчики растут.
+  const claude = turnUsageIncrements(
+    [
+      { resumed: false, sessionId: 's', usage: { ...u(1200, 1000, 10), reportedUsd: 0.2 } },
+      { resumed: true, sessionId: 's', usage: { ...u(1400, 1300, 12), reportedUsd: 0.3 } },
+    ].map((t) => ({ ...t, usage: { ...t.usage, source: 'claude-result' as const } })),
+  );
+  assert.deepEqual(
+    claude.map((x) => [x?.inputTokens, x?.outputTokens, x?.reportedUsd]),
+    [
+      [1200, 10, 0.2],
+      [1400, 12, 0.3],
+    ],
+  );
+  // Модель из команды хода.
+  assert.equal(argvModel(['codex', 'exec', '--json', '--model', 'gpt-x', '-']), 'gpt-x');
+  assert.equal(argvModel(['codex', 'exec', '-m', 'gpt-y', '-']), 'gpt-y');
+  assert.equal(argvModel(['codex', 'exec', '-c', 'model="gpt-z"', '-']), 'gpt-z');
+  assert.equal(argvModel(['claude', '--print', '--model=opus']), 'opus');
+  assert.equal(argvModel(['codex', 'exec', '-c', 'model_reasoning_effort="high"', '-']), null);
+});
+
+test('alpha.86 A5: замеры цикла — токены агента приростами (продолжение codex и claude), turns[].model заполнен', async () => {
+  const f = fixture((p) => {
+    p.roles.developer.writer = { runtime: 'codex' };
+    p.review.code.reviewer = { runtime: 'claude' };
+  });
+  f.rounds.reviewer = (round, open) =>
+    round === 1
+      ? {
+          reviewer: [verdict(false, { findings: [finding('Фото без alt-текста')] }), verdict(true)],
+        }
+      : { reviewer: closing(open) };
+  f.steps([
+    { files: { 'src/photos.js': 'export const photos = [];\n' } },
+    { files: { 'src/photos.js': 'export const photos = [{ alt: "item" }];\n' } },
+  ]);
+  const data = await f.drive({
+    agent: [process.execPath, fakeAgent, 'exec', '--json', '--model', 'gpt-fixture', '-'],
+  });
+  assert.equal(data.outcome, 'release-done', data.message);
+  const loop = loopOf(f);
+  assert.deepEqual(
+    loop.turns.map((t) => [t.resumed, t.usage?.inputTokens, t.model]),
+    [
+      [false, 1000, 'gpt-fixture'],
+      [true, 2000, 'gpt-fixture'],
+    ],
+    'в записи хода — то, что сообщил runtime',
+  );
+  assert.equal(data.timings.tokens.agent.inputTokens, 2000, 'приросты: 1000 + (2000 − 1000)');
+  assert.equal(data.timings.tokens.agent.outputTokens, 400);
+  assert.equal(data.timings.tokens.agent.calls, 2);
+  assert.equal(data.timings.tokens.reviewerRefused, undefined);
+
+  // claude: модель из потока; расход вызова берётся как есть (fixture claude
+  // сообщает расход вызова; вычитание дало бы 1400 и 0.05).
+  const g = fixture();
+  g.rounds.reviewer = (round, open) =>
+    round === 1
+      ? { reviewer: verdict(false, { findings: [finding('Фото без alt-текста')] }) }
+      : { reviewer: closing(open) };
+  g.steps([
+    { files: { 'src/photos.js': 'export const photos = [];\n' } },
+    { files: { 'src/photos.js': 'export const photos = [{ alt: "item" }];\n' } },
+  ]);
+  const d2 = await g.drive();
+  assert.equal(d2.outcome, 'release-done', d2.message);
+  assert.deepEqual(
+    loopOf(g).turns.map((t) => t.model),
+    ['fixture-model', 'fixture-model'],
+  );
+  assert.equal(d2.timings.tokens.agent.inputTokens, 2800);
+  assert.equal(d2.timings.tokens.agent.usd, 0.1);
+});
+
+test('alpha.86 A2, A3, A5: setup прогона gates упал и после повтора — no-progress (21), попытка записана с расходом reviewer; повтор берёт её проходы, итог reviewer включает отказ и называет его отдельно', async () => {
+  const f = fixture((p) => {
+    const marker = `require('path').join(require('path').dirname(process.env.FIXTURE_SCENARIO), 'setup-ok')`;
+    p.repositories[0].lifecycle = {
+      setup: [
+        {
+          id: 'compose-build',
+          command: [
+            process.execPath,
+            '-e',
+            `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200); if (!require('fs').existsSync(${marker})) { console.error('registry timeout'); process.exit(1); }`,
+          ],
+          timeoutMs: 60_000,
+        },
+      ],
+      ready: [],
+      teardown: [{ id: 'down', command: [process.execPath, '-e', '0'], timeoutMs: 60_000 }],
+    };
+  });
+  (f.ctx as { setupRetryBackoffMs?: number }).setupRetryBackoffMs = 10;
+  const first = await f.drive();
+  assert.equal(first.outcome, 'no-progress', first.message);
+  assert.equal(AGENT_DRIVE_EXIT_CODES[first.outcome], 21);
+  assert.match(first.message, /ревью выпуска не дало раунда: .*compose-build\.retry/s);
+  let loop = loopOf(f);
+  assert.equal(agentLoopSchema.safeParse(loop).success, true);
+  assert.equal(loop.rounds.length, 0);
+  assert.equal(loop.refused?.length, 1);
+  const refused = (loop.refused ?? [])[0];
+  assert.ok(refused);
+  assert.ok((refused.reviewer?.calls ?? 0) >= 1, JSON.stringify(refused));
+  assert.equal(first.timings.tokens.reviewerRefused?.calls, refused.reviewer!.calls);
+  assert.equal(first.timings.tokens.reviewer.calls, refused.reviewer!.calls);
+
+  writeFileSync(join(dirname(f.scenarioPath), 'setup-ok'), '');
+  const second = await f.drive();
+  assert.equal(second.outcome, 'release-done', second.message);
+  loop = loopOf(f);
+  assert.equal(loop.rounds.length, 1);
+  const record = f.engine.read((v) =>
+    v
+      .locals('code-reviews', WORKSPACE_OWNER)
+      .map((r) => r.value)
+      .find((r) => r.id === loop.rounds[0]!.recordId),
+  )!;
+  assert.match(record.passesFrom ?? '', /^RR-/, 'проходы взяты из отказанной попытки');
+  assert.equal(loop.rounds[0]!.reviewer, undefined, 'раунду проходы не засчитаны второй раз');
+  assert.equal(second.timings.tokens.reviewer.calls, refused.reviewer!.calls);
+  assert.equal(second.timings.tokens.reviewerRefused?.calls, refused.reviewer!.calls);
+});
+
+test('alpha.86 C1, C2: release done снимает образы прогонов gates этого состояния (по ссылке), чужой тег того же образа цел; корни controller этого состояния убраны при старте и на выходе, другого — целы', async () => {
+  const f = fixture();
+  const uid = process.getuid?.() ?? 0;
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'a86-drive-temp-')));
+  const marker = (stateDir: string) =>
+    JSON.stringify({ owner: 'devcontour-harness', kind: 'controller-temp', stateDir });
+  // Корень сессии настройки этого состояния (процессов нет) и корень другого состояния.
+  const setupRoot = join(base, `hx-${'1'.repeat(12)}-${uid}`);
+  const otherRoot = join(base, `hx-${'2'.repeat(12)}-${uid}`);
+  for (const [dir, state] of [
+    [setupRoot, f.state],
+    [otherRoot, f.root],
+  ] as const) {
+    mkdirSync(dir, { mode: 0o700 });
+    writeFileSync(join(dir, CONTROLLER_TEMP_MARKER), marker(state));
+  }
+  // Прогон gates этого состояния, закончившийся до драйвера (настройка), и его образ.
+  const run = 'GA-00000001-1111-2222-3333-444444444444';
+  mkdirSync(join(f.state, 'gates-at', run), { recursive: true });
+  writeFileSync(
+    join(f.state, 'gates-at', run, 'result.json'),
+    JSON.stringify({ at: new Date().toISOString(), data: { repositoryId: 'app' } }),
+  );
+  const ours = `${composeProjectName(run, 'app')}-web`;
+  const theirs = `${composeProjectName(run, 'other-repo')}-web`;
+  const calls: string[][] = [];
+  const docker: DockerRun = (args) => {
+    calls.push(args);
+    const stdout =
+      args[0] === 'image' && args[1] === 'ls' && !args.includes('-q')
+        ? `abcdef012345\t${ours}\tlatest\nabcdef012345\t${theirs}\tlatest\n`
+        : '';
+    return Promise.resolve({ code: 0, stdout, stderr: '' });
+  };
+  // Процесс драйвера открыл корень своего состояния (порт ревью строит Runner в процессе).
+  const ownRoot = join(base, `hx-${'3'.repeat(12)}-${uid}`);
+  controllerTemp.useDir(ownRoot, f.state);
+  try {
+    const data = await f.drive({ docker, tempBase: base });
+    assert.equal(data.outcome, 'release-done', data.message);
+  } finally {
+    controllerTemp.useDir(undefined);
+  }
+  const rm = calls.filter((c) => c[0] === 'image' && c[1] === 'rm').flatMap((c) => c.slice(2));
+  assert.deepEqual(rm, [`${ours}:latest`], 'только образ прогона этого состояния, по ссылке');
+  assert.equal(existsSync(setupRoot), false, 'корень сессии настройки убран при старте');
+  assert.equal(existsSync(ownRoot), false, 'свой корень драйвера убран на выходе');
+  assert.equal(existsSync(otherRoot), true, 'корень другого состояния цел');
+  assert.ok(
+    f.logs.some((l) => /корни controller этого состояния/.test(l)),
+    f.logs.join('\n'),
+  );
+});
+
+/** Порт ревью, чьё ревью выпуска раунда не даёт; расход reviewer — по 1 вызову на предмет. */
+const refusingPort = (onReview: () => void) => {
+  const asked: string[] = [];
+  const port: AgentDriveInput['review'] = {
+    review: () => {
+      onReview();
+      return Promise.reject(new HarnessError('CANCELLED', 'ревью выпуска прервано'));
+    },
+    rounds: () => [],
+    reviewerUsage: (subject) => {
+      asked.push(subject);
+      return {
+        inputTokens: 100,
+        outputTokens: 10,
+        cacheReadTokens: 0,
+        usd: 0.01,
+        calls: 1,
+        complete: true,
+      };
+    },
+  };
+  return { port, asked };
+};
+
+test('попытка ревью, прерванная человеком, записана с расходом reviewer; при нескольких ролях репозитория расход — сумма предметов всех ролей', async () => {
+  const f = fixture((p) => {
+    const roles = p.roles as Record<string, unknown>;
+    roles.second = structuredClone(roles[Object.keys(roles)[0]!]);
+  });
+  const abort = new AbortController();
+  const { port, asked } = refusingPort(() => abort.abort());
+  const data = await f.drive({ review: port, signal: abort.signal });
+  assert.equal(data.outcome, 'aborted', data.message);
+  const loop = loopOf(f);
+  assert.equal(agentLoopSchema.safeParse(loop).success, true);
+  const subjects = releaseReviewSubjects(f.policy, loop.repositoryId, loop.base, loop.id);
+  assert.equal(subjects.length, 2);
+  assert.deepEqual([...new Set(asked)].sort(), [...subjects].sort());
+  assert.equal(loop.refused?.length, 1, JSON.stringify(loop.refused));
+  const [refused] = loop.refused ?? [];
+  assert.match(refused!.reason, /^прервано: /);
+  assert.deepEqual(
+    refused!.reviewer && [refused!.reviewer.calls, refused!.reviewer.inputTokens],
+    [2, 200],
+  );
+});
+
+test('попытка ревью, прерванная человеком до вызовов reviewer, не записывается', async () => {
+  const f = fixture();
+  const abort = new AbortController();
+  const { port } = refusingPort(() => abort.abort());
+  port.reviewerUsage = () => undefined;
+  const data = await f.drive({ review: port, signal: abort.signal });
+  assert.equal(data.outcome, 'aborted', data.message);
+  assert.equal(loopOf(f).refused, undefined);
 });

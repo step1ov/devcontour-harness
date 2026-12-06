@@ -155,6 +155,14 @@ export const controllerTemp = {
   },
 };
 
+/**
+ * Метка процесса прогона проверок (`<состояние>/gates-at/<id>`):
+ * `<pid> <время начала, мс>` процесса, который исполняет прогон; пишется
+ * при начале, снимается в конце. Уборка стеков считает прогон идущим, пока
+ * этот процесс жив и метка не старше `RUN_PID_MAX_MS` (`stack-teardown.ts`).
+ */
+export const RUN_PID_MARKER = '.hx-run.pid';
+
 /** Жив ли процесс: сигнал 0 (EPERM — процесс есть, но чужой). */
 export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -397,6 +405,54 @@ export async function sweepControllerTemp(
     );
   }
   return out;
+}
+
+/**
+ * Отпустить корень этого процесса для `stateDir` (alpha.86): своя метка
+ * процесса убирается, корень забывается. Драйвер на выходе открывал корень
+ * своего состояния сам (порт ревью выпуска строит Runner в процессе
+ * драйвера), и уборка того же состояния видела его как `current` с живой
+ * меткой — корень оставался. Корень другого состояния не отпускается.
+ */
+// Состояние модуля сбрасывается для всего процесса: после
+// release любой дальнейший код того же процесса (библиотека, тесты, CLI,
+// работающий дальше) получает умолчания `/tmp`, а прежний корень уборка уже
+// могла убрать. Сейчас это безопасно: release зовёт только драйвер на выходе.
+// Если корень станут держать другие пользователи процесса, release должен
+// сначала проверять, что их нет.
+export function releaseControllerTemp(stateDir: string): boolean {
+  if (!root || !rootState || resolve(rootState) !== resolve(stateDir)) return false;
+  for (const file of [...ownMarks])
+    if (dirname(file) === root) {
+      try {
+        unlinkSync(file);
+      } catch {
+        /* Корень уже убран: метки нет. */
+      }
+      ownMarks.delete(file);
+    }
+  root = undefined;
+  rootState = undefined;
+  return true;
+}
+
+/**
+ * Уборка корней controller этого состояния драйвером (alpha.86, `agent
+ * drive`): при старте — остатки сессии настройки и прежних процессов того
+ * же состояния; на выходе (`release`) — и корень, который открывал сам
+ * драйвер. Корни с меткой живого процесса не трогаются. `base` — каталог
+ * корней (тесты); без него уборка выключена `HARNESS_TEMP_SWEEP=off`.
+ */
+export async function sweepStateControllerTemp(
+  stateDir: string,
+  options: { base?: string; release?: boolean } = {},
+): Promise<ControllerTempSweep | undefined> {
+  if (options.base === undefined && controllerTempSweepDisabled()) return undefined;
+  if (options.release) releaseControllerTemp(stateDir);
+  return sweepControllerTemp({
+    ...(options.base !== undefined ? { base: options.base } : {}),
+    stateDir: resolve(stateDir),
+  }).catch(() => undefined);
 }
 
 /**

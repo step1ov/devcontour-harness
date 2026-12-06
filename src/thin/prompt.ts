@@ -9,6 +9,7 @@ import { findingsText } from '../engine/prompt.ts';
 import { scopePathList } from '../engine/scope.ts';
 import type { CodeReviewHistory, WorkOrder } from '../contracts/index.ts';
 import { droppedOutputsWriterText } from '../verification/gate-outputs.ts';
+import { SAFE_DEFAULT_TEXT } from '../control/safe-default.ts';
 
 /** Правило тонкого режима в запросе новой сессии. */
 export const THIN_WRITER_TEXT =
@@ -16,10 +17,16 @@ export const THIN_WRITER_TEXT =
 
 /**
  * Исправление выпуска добавило настройку не везде (alpha.83): писатель
- * обновляет каждое место, где она живёт.
+ * обновляет каждое место, где она живёт. С alpha.86 — только места,
+ * которые выпуск вправе менять: compose и файлы выкладки — лишь там, где
+ * постановка это разрешает; запретные постановкой места и защищённые пути
+ * (конфигурация harness в том числе) не правятся — об этом последнее
+ * сообщение хода или вопрос; безопасное умолчание — `SAFE_DEFAULT_TEXT`.
  */
 export const RELEASE_FIX_SETTING_TEXT =
-  'When your fix adds or changes a setting (an environment variable, a config key, a flag or a default), update every place it lives in the same handover: the environment example, the compose and deploy files, the config schema and its validation, the docs and the tests; the release review checks every such place.';
+  'When your fix adds or changes a setting (an environment variable, a config key, a flag or a default), update in the same handover every place it lives that this release may change: the environment example, the config schema and its validation, the docs and the tests, and compose or deploy files only where the brief allows changes to them. Never edit a place that the brief forbids (for example the deploy infrastructure) or a protected path (the harness configuration under .harness/ included): if a setting would need such a place, prefer a fix without the new setting, or make it optional with a safe default so that the release works without it there, and say so in your final message (or ask the owner if it is a product question). ' +
+  SAFE_DEFAULT_TEXT +
+  ' The release review checks every place the release may change.';
 
 /**
  * Правило потока solo (alpha.79) в запросе новой сессии вместо
@@ -89,7 +96,7 @@ export function pairWriterText(
     thread
       ? 'Pair flow: you own the whole release in this repository. This is the one writer session for it: it is resumed with the findings of every release review round, in this same worktree.'
       : 'Pair flow: this is the one writer session for this work order; it is resumed with the reason if a handover is rejected.',
-    'Your attempt environment has real services: ports, the compose project and test secrets (read HARNESS_ATTEMPT_ENV_FILE). Work like a developer in this worktree: run the gates listed above yourself (the exact commands), and before you hand back also run the heavy suites that your change touches (end-to-end, browser, full integration) yourself and fix what fails. The harness does not rerun any gate at the handover and does not review it: it commits your worktree and merges it into the current target on a clean checkout (untracked and ignored files such as build output do not travel). The full gates and the independent release review run once, on the merged target, and their findings come back to this session. A test you weaken, skip or bypass with a fallback, a setting that silently falls back to a standard port or value, and untrusted input that is not decoded and validated are blocking findings there.' +
+    'Your attempt environment has real services: ports, the compose project and test secrets (read HARNESS_ATTEMPT_ENV_FILE). Work like a developer in this worktree: run the gates listed above yourself (the exact commands), and before you hand back also run the heavy suites that your change touches (end-to-end, browser, full integration) yourself and fix what fails. The harness does not rerun any gate at the handover and does not review it: it commits your worktree and merges it into the current target on a clean checkout (untracked and ignored files such as build output do not travel). The full gates and the independent release review run once, on the merged target, and their findings come back to this session. A test you weaken, skip or bypass with a fallback, a setting that silently falls back to a standard port, a default host or a default service, and untrusted input that is not decoded and validated are blocking findings there.' +
       (settingNote ? ' ' + RELEASE_FIX_SETTING_TEXT : '') +
       ' Hand back (completed=true) only when your gates and the heavy suites you ran pass. Do not switch branches or rewrite history.',
     heavy.length

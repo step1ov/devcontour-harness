@@ -3,7 +3,15 @@
 // 127.0.0.1 недоступны, smoke падает на готовности без явной причины.
 // `doctor` находит файлы compose, которые называют шаги lifecycle политики
 // (`docker|podman compose -f <file>`, `docker-compose -f`, мост
-// `compose-bridge.mjs --compose <file>` с его умолчанием), и проверяет их.
+// `compose-bridge.mjs --compose <file>` с его умолчанием, `harness
+// env-up|env-down --file <file>`), и проверяет их.
+//
+// Сборка образов на каждый прогон (alpha.86): у каждой попытки и каждого
+// прогона gates своё имя проекта compose, поэтому сервис с `build:` без
+// `image:` собирается заново при каждом подъёме, а шаг `compose build` или
+// `up --build` в setup/ready — тем более. Это минуты на прогон, зависимость
+// от реестра пакетов и образы `hx-*` на диске. `doctor` предупреждает
+// (`compose-build-per-run`), отказа нет: файл compose — файл проекта.
 //
 // Зависимости YAML в пакете нет: файл читается консервативным разбором
 // блочного подмножества YAML (отображения, последовательности, скаляры,
@@ -322,23 +330,157 @@ function flagValues(args: readonly string[], names: readonly string[]): string[]
   return out;
 }
 
-/** Файлы compose, которые называет команда шага (относительно `cwd`). */
-function composeFilesOfCommand(command: readonly string[], cwd: string): string[] {
+/**
+ * Позиция вызова harness в команде шага: `harness`, путь к
+ * его исполняемому файлу (`…/.bin/harness`), `npx harness`, `npx
+ * devcontour-harness[@версия]` или `node …/devcontour-harness/…/cli.js`;
+ * нет — -1.
+ */
+function harnessAt(command: readonly string[]): number {
+  return command.findIndex(
+    (a) =>
+      /^(?:devcontour-)?harness(?:@[^\s/]*)?$/.test(basename(a)) ||
+      /(?:^|[/\\])devcontour-harness(?:[/\\].*)?[/\\]cli\.(?:m?js|ts)$/.test(a),
+  );
+}
+
+/** Команда — вызов compose: `docker|podman compose …` или `docker-compose|podman-compose …`; хвост после него. */
+function composeArgs(command: readonly string[]): readonly string[] | undefined {
+  const head = basename(command[0] ?? '');
+  if (head === 'docker-compose' || head === 'podman-compose') return command.slice(1);
+  if (head === 'docker' || head === 'podman') {
+    const at = command.indexOf('compose');
+    return at > 0 ? command.slice(at + 1) : undefined;
+  }
+  return undefined;
+}
+
+/** Флаги compose со значением перед подкомандой. */
+const COMPOSE_VALUE_FLAGS = new Set([
+  '-f',
+  '--file',
+  '-p',
+  '--project-name',
+  '--profile',
+  '--env-file',
+  '--project-directory',
+  '--ansi',
+  '--progress',
+  '--parallel',
+]);
+
+/** Подкоманда compose (`build`, `up`, …) и её аргументы; глобальные флаги пропускаются. */
+function composeSubcommand(args: readonly string[]): { name: string; rest: readonly string[] } {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (COMPOSE_VALUE_FLAGS.has(a)) {
+      i++;
+      continue;
+    }
+    if (a.startsWith('-')) continue;
+    return { name: a, rest: args.slice(i + 1) };
+  }
+  return { name: '', rest: [] };
+}
+
+/**
+ * Файлы compose, которые называет команда шага (относительно `cwd`).
+ * `exists` — есть ли файл (умолчания compose); по умолчанию — на диске.
+ */
+export function composeFilesOfCommand(
+  command: readonly string[],
+  cwd: string,
+  exists: (path: string) => boolean = existsSync,
+): string[] {
   const head = basename(command[0] ?? '');
   const at = (f: string) => (isAbsolute(f) ? f : resolve(cwd, f));
+  const defaults = () => {
+    const found = COMPOSE_DEFAULTS.map(at).find((f) => exists(f));
+    return found ? [found] : [];
+  };
+  // `harness env-up|env-down [--file <file>]` (alpha.70): один файл или
+  // умолчание compose; harness — любым путём к его исполняемому файлу.
+  const h = harnessAt(command);
+  if (h >= 0 && command.slice(h + 1).some((a) => a === 'env-up' || a === 'env-down')) {
+    const named = flagValues(command.slice(h + 1), ['--file']);
+    return named.length ? named.map(at) : defaults();
+  }
   if (head === 'node' && command.slice(1).some((a) => BRIDGE.test(a))) {
     const named = flagValues(command, ['--compose']);
     return (named.length ? named : [BRIDGE_DEFAULT]).map(at);
   }
-  const compose =
-    head === 'docker-compose' ||
-    head === 'podman-compose' ||
-    ((head === 'docker' || head === 'podman') && command.includes('compose'));
-  if (!compose) return [];
-  const named = flagValues(command, ['-f', '--file']);
+  const args = composeArgs(command);
+  if (!args) return [];
+  const named = flagValues(args, ['-f', '--file']);
   if (named.length) return named.map(at);
-  const found = COMPOSE_DEFAULTS.map(at).find((f) => existsSync(f));
-  return found ? [found] : [];
+  return defaults();
+}
+
+/**
+ * Шаг compose сам собирает образы: подкоманда `build` или `up --build`
+ * (по подкоманде, не по подстроке — `--profile build up` не
+ * сборка).
+ */
+function buildsImages(command: readonly string[]): boolean {
+  const args = composeArgs(command);
+  if (!args) return false;
+  const { name, rest } = composeSubcommand(args);
+  return name === 'build' || (name === 'up' && rest.includes('--build'));
+}
+
+/** Сервисы файла compose, которые собираются из исходников без своего образа (`build:` без `image:`). */
+export function buildOnlyServices(path: string): string[] {
+  try {
+    if (statSync(path).size > MAX_BYTES) return [];
+    const doc = parseComposeYaml(readFileSync(path, 'utf8'));
+    if (!isMap(doc) || !isMap(doc.services)) return [];
+    return Object.entries(doc.services)
+      .filter(([, s]) => isMap(s) && s.build !== undefined && s.build !== null && !s.image)
+      .map(([name]) => name);
+  } catch {
+    return [];
+  }
+}
+
+/** Совет `compose-build-per-run`: как обойтись без сборки образов на каждый прогон. */
+export const COMPOSE_BUILD_PER_RUN_ADVICE =
+  'у каждой попытки и каждого прогона gates своё имя проекта compose, поэтому образы собираются заново при каждом прогоне (минуты на прогон, зависимость от реестра пакетов, образы hx-* на диске). Предпочтительно: продукт запускается из сборки дерева проверки на хосте (gates сборки уже её делают), а compose поднимает только внешние сервисы из готовых образов (image: с тегом, скачанных или собранных один раз при настройке); собирать образы продукта — только в одном gate, когда выпуск меняет сами образы (Dockerfile, файлы выкладки)';
+
+/**
+ * Шаги setup/ready lifecycle, которые собирают образы на каждый прогон:
+ * шаг `compose build` / `up --build` или файл compose шага с сервисами
+ * `build:` без `image:`. Строки предупреждений `doctor`, без повторов.
+ */
+export function composeBuildWarnings(policy: ExecutionPolicy, baseDir: string): string[] {
+  const out = new Set<string>();
+  const shown = (path: string) => {
+    const rel = relative(baseDir, path);
+    return rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : path;
+  };
+  const scan = (cwd: string, l: ExecutionPolicy['lifecycle']) => {
+    for (const step of l ? [...(l.setup ?? []), ...(l.ready ?? [])] : []) {
+      const files = composeFilesOfCommand(step.command, cwd).filter(
+        (f) => !/\$\{|\$[A-Za-z_]/.test(f) && existsSync(f),
+      );
+      if (buildsImages(step.command))
+        out.add(
+          `compose-build-per-run шаг ${step.id}: ${step.command.join(' ').slice(0, 200)} собирает образы при каждом подъёме стека — ${COMPOSE_BUILD_PER_RUN_ADVICE}`,
+        );
+      for (const f of files) {
+        const services = buildOnlyServices(f);
+        if (services.length)
+          out.add(
+            `compose-build-per-run ${shown(f)}: сервисы ${services.join(', ')} собираются из исходников (build: без image:) — ${COMPOSE_BUILD_PER_RUN_ADVICE}`,
+          );
+      }
+    }
+  };
+  // Шаги lifecycle репозитория (свой или общий lifecycle политики) идут в
+  // его checkout; рабочего пространства — от каталога политики.
+  scan(baseDir, policy.workspaceLifecycle);
+  for (const r of policy.repositories)
+    scan(isAbsolute(r.path) ? r.path : resolve(baseDir, r.path), r.lifecycle ?? policy.lifecycle);
+  return [...out];
 }
 
 /**
@@ -355,10 +497,12 @@ export function composeFilesOf(policy: ExecutionPolicy, baseDir: string): string
       for (const f of composeFilesOfCommand(s.command, cwd))
         if (!/\$\{|\$[A-Za-z_]/.test(f) && existsSync(f)) out.add(f);
   };
+  // Общий lifecycle политики — и от каталога политики (как прежде), и в
+  // checkout каждого репозитория без своего lifecycle: там его шаги идут.
   add(baseDir, policy.lifecycle);
   add(baseDir, policy.workspaceLifecycle);
   for (const r of policy.repositories)
-    add(isAbsolute(r.path) ? r.path : resolve(baseDir, r.path), r.lifecycle);
+    add(isAbsolute(r.path) ? r.path : resolve(baseDir, r.path), r.lifecycle ?? policy.lifecycle);
   return [...out];
 }
 
@@ -397,4 +541,74 @@ export function composeChecks(
       );
   }
   return { problems, notes };
+}
+
+/** Файлы compose по умолчанию и их дополнения (`override`), которые compose читает сам. */
+export const COMPOSE_DEFAULT_FILES = [
+  ...COMPOSE_DEFAULTS,
+  'compose.override.yaml',
+  'compose.override.yml',
+  'docker-compose.override.yml',
+  'docker-compose.override.yaml',
+];
+
+/** Шаг называет имя проекта compose сам (`-p`, `--project-name`): стек общий у всех прогонов. */
+export function composeFixedProject(command: readonly string[]): boolean {
+  const args = composeArgs(command);
+  return (
+    !!args &&
+    args.some((a) => a === '-p' || a === '--project-name' || a.startsWith('--project-name='))
+  );
+}
+
+/**
+ * Что в файле compose делит стек или порты хоста между одновременными
+ * прогонами: имя проекта верхнего уровня (`name:`),
+ * `container_name:` службы, порт хоста числом (или переменной вне `ports` —
+ * переменных портов попытки, которые harness выделяет на прогон). Файл вне
+ * разбираемого подмножества YAML — тоже причина: судить не по чему.
+ */
+export function composeSharedParts(
+  shown: string,
+  text: string,
+  ports: ReadonlySet<string>,
+): string[] {
+  let doc: Yaml;
+  try {
+    doc = parseComposeYaml(text);
+  } catch (error) {
+    return [`${shown}: не разобран (${(error as Error).message.slice(0, 200)})`];
+  }
+  if (!isMap(doc)) return [];
+  const out: string[] = [];
+  if (typeof doc.name === 'string' && doc.name.trim()) out.push(`${shown}: name: ${doc.name}`);
+  /** Порт хоста: пусто — эфемерный; переменная порта попытки — свой у прогона. */
+  const fixed = (host: string) => {
+    const h = host.trim();
+    if (!h) return false;
+    const v = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)/.exec(h);
+    if (v) return !ports.has(v[1]!);
+    return true;
+  };
+  if (isMap(doc.services))
+    for (const [name, service] of Object.entries(doc.services)) {
+      if (!isMap(service)) continue;
+      if (service.container_name !== undefined && service.container_name !== null)
+        out.push(`${shown}: services.${name}.container_name`);
+      if (!Array.isArray(service.ports)) continue;
+      for (const p of service.ports) {
+        let host = '';
+        if (typeof p === 'string') {
+          // `[ip:]host:container[/proto]`; одно число — порт контейнера, хост эфемерный.
+          const spec = p.replace(/\/[a-z]+$/i, '');
+          const parts = spec.split(/:(?![^{]*\})/);
+          host = parts.length === 2 ? parts[0]! : parts.length >= 3 ? parts[1]! : '';
+        } else if (isMap(p) && typeof p.published === 'string') host = p.published;
+        if (fixed(host)) {
+          out.push(`${shown}: services.${name}.ports ${typeof p === 'string' ? p : host}`);
+          break;
+        }
+      }
+    }
+  return out;
 }

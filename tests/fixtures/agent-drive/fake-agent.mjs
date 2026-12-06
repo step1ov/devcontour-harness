@@ -38,7 +38,12 @@ if (resumed && !existsSync(join(sessions, resumed))) {
   process.exit(1);
 }
 const session = resumed ?? arg('--session-id') ?? `thread-${randomUUID()}`;
-writeFileSync(join(sessions, session), '');
+// Вызовов в этой сессии (с этим): продолжение codex сообщает накопленный
+// расход сессии, как codex `exec resume` (alpha.86, A5); claude — расход вызова.
+const sessionFile = join(sessions, session);
+const inSession =
+  (existsSync(sessionFile) ? Number(readFileSync(sessionFile, 'utf8') || '0') : 0) + 1;
+writeFileSync(sessionFile, String(inSession));
 const counter = `${scenarioPath}.count`;
 const n = existsSync(counter) ? Number(readFileSync(counter, 'utf8')) : 0;
 writeFileSync(counter, String(n + 1));
@@ -90,7 +95,11 @@ if (codex) {
   out({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text } });
   out({
     type: 'turn.completed',
-    usage: { input_tokens: 1000, cached_input_tokens: 400, output_tokens: 200 },
+    usage: {
+      input_tokens: 1000 * inSession,
+      cached_input_tokens: 400 * inSession,
+      output_tokens: 200 * inSession,
+    },
   });
 } else {
   out({ type: 'system', subtype: 'init', session_id: session, model: 'fixture-model' });
@@ -100,6 +109,8 @@ if (codex) {
     is_error: false,
     result: text,
     session_id: session,
+    // Claude: расход одного вызова, не накопленный итог сессии
+    // — controller не должен вычитать прежний ход.
     usage: {
       input_tokens: 1000,
       cache_read_input_tokens: 400,

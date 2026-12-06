@@ -46,6 +46,8 @@ import {
   RELEASE_FRAME_FIX_TEXT,
 } from '../thin/prompt.ts';
 import { briefFrameConditions, openBlocking, roundBalance } from './pair.ts';
+import { groupedBlocking } from './root-cause.ts';
+import { SAFE_DEFAULT_TEXT } from './safe-default.ts';
 import { CLEAN_ENV_RULE_PREFIX, GATE_RULE_PREFIX, environmentGateFinding } from './review-code.ts';
 
 /** Каталог циклов agent в каталоге состояния. */
@@ -269,8 +271,13 @@ export function frameExcerptBeyond(brief: string, conditions: readonly string[])
  * `briefFrameConditions` выписывает из постановки. `excerpt` — ещё то, что
  * разделы рамок постановки добавляют к этому списку (в сообщениях, где
  * постановки целиком нет; в первом запросе она есть целиком).
+ * `protectedPaths` (alpha.86) — защищённые пути политики рядом с
+ * рамками: их не правят и ради настройки.
  */
-export function frameText(brief: string, options: { excerpt?: boolean } = {}): string {
+export function frameText(
+  brief: string,
+  options: { excerpt?: boolean; protectedPaths?: readonly string[] } = {},
+): string {
   const conditions = briefFrameConditions(brief);
   const more = options.excerpt ? frameExcerptBeyond(brief, conditions) : '';
   return [
@@ -281,9 +288,24 @@ export function frameText(brief: string, options: { excerpt?: boolean } = {}): s
       ? 'Frame conditions found in the brief:\n' + conditions.map((x) => `- ${x}`).join('\n')
       : '',
     more ? 'More from the frame sections of the brief:\n' + more : '',
+    protectedPathsText(options.protectedPaths),
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+/**
+ * Защищённые пути политики (alpha.86): не правятся ни ради
+ * исправления, ни ради новой настройки; пусто — пустая строка.
+ */
+export function protectedPathsText(paths: readonly string[] | undefined): string {
+  const list = [...new Set(paths ?? [])].slice(0, 100);
+  return list.length
+    ? 'Protected paths of this repository (policy): never edit them, not even to add a setting; if your change would need one of them, change your approach (for example a setting that is optional with a safe default) and say so in your final message. ' +
+        SAFE_DEFAULT_TEXT +
+        '\n' +
+        list.map((p) => `- ${p}`.slice(0, 500)).join('\n')
+    : '';
 }
 
 /** Ограждение блока вопроса владельцу в последнем сообщении хода. */
@@ -335,7 +357,7 @@ export function firstPrompt(input: {
     input.answers?.trim()
       ? `## Owner's answers to questions about the brief\n\n${input.answers.trim()}`
       : "## Owner's answers\n\nNone yet.",
-    '## ' + frameText(input.brief),
+    '## ' + frameText(input.brief, { protectedPaths: input.repo.protectedPaths }),
     `## Checks\nWhen you end your turn, an independent release review checks your branch (base..HEAD) against the brief, and the full run of these gates of the repository runs on your HEAD at the same time; a failing gate is a blocking finding. Run them yourself before you finish:\n${gatesText(input.repo) || '- (the policy names no gates)'}`,
     [
       '## How to finish',
@@ -346,8 +368,21 @@ export function firstPrompt(input: {
   ].join('\n\n');
 }
 
-const findingLine = (f: CodeReviewRecord['findings'][number], i: number) =>
-  `${i + 1}. [${f.id.slice(0, 8)}]${f.rule ? ` (${f.rule})` : ''}${f.path ? ` ${f.path}${f.line ? `:${f.line}` : ''}` : ''} — ${f.message.trim()}`;
+const findingText = (f: CodeReviewRecord['findings'][number]) =>
+  `[${f.id.slice(0, 8)}]${f.rule ? ` (${f.rule})` : ''}${f.path ? ` ${f.path}${f.line ? `:${f.line}` : ''}` : ''} — ${f.message.trim()}`;
+
+/**
+ * Пункт списка исправлений: находка или группа одной причины (alpha.86,
+ * поток agent) — одна находка со всеми связанными местами.
+ */
+const groupLine = (
+  g: { rootCause?: string; members: CodeReviewRecord['findings'] },
+  i: number,
+): string =>
+  g.rootCause && g.members.length > 1
+    ? `${i + 1}. One root cause: ${g.rootCause}, introduced by this release, is named by ${g.members.length} findings of this round (checks and gates below). Fix the cause once (often by changing the approach that introduced ${g.rootCause}), then make sure every related place below is resolved:\n` +
+      g.members.map((f) => `   - ${findingText(f)}`).join('\n')
+    : `${i + 1}. ${findingText(g.members[0]!)}`;
 
 /** Предел списка находок в сообщении исправлений. */
 const FIX_LIMIT = 120_000;
@@ -360,11 +395,11 @@ const FIX_LIMIT = 120_000;
 export function fixMessage(
   record: CodeReviewRecord,
   brief: string,
-  options: { continued?: boolean } = {},
+  options: { continued?: boolean; protectedPaths?: readonly string[] } = {},
 ): string {
-  const findings = openBlocking(record);
+  const findings = groupedBlocking(openBlocking(record));
   const list = findings.length
-    ? findings.map(findingLine).join('\n')
+    ? findings.map(groupLine).join('\n')
     : `1. The round was not approved: ${record.summary.trim()}`;
   return [
     options.continued
@@ -373,7 +408,7 @@ export function fixMessage(
     `Release review round ${record.round} (on ${record.head.slice(0, 12)}) found ${findings.length || 1} blocking defect${(findings.length || 1) === 1 ? '' : 's'} in your branch. Fix each of them on this branch and commit; the next round checks every one of them again, with the full gates.`,
     RELEASE_FIX_SETTING_TEXT,
     PAIR_SAME_CLASS_TEXT,
-    frameText(brief, { excerpt: true }),
+    frameText(brief, { excerpt: true, protectedPaths: options.protectedPaths }),
     'Findings:\n' + (list.length > FIX_LIMIT ? list.slice(0, FIX_LIMIT) + '\n[list cut]' : list),
     QUESTION_RULE,
   ]
@@ -382,11 +417,16 @@ export function fixMessage(
 }
 
 /** Сообщение с ответом владельца на вопрос агента (Z5). */
-export function answerMessage(question: string, answer: string, brief: string): string {
+export function answerMessage(
+  question: string,
+  answer: string,
+  brief: string,
+  protectedPaths?: readonly string[],
+): string {
   return [
     `The owner answered your question.\nQuestion: ${question.trim()}\nAnswer: ${answer.trim()}`,
     'Continue the brief with this answer and commit when you consider it done.',
-    frameText(brief, { excerpt: true }),
+    frameText(brief, { excerpt: true, protectedPaths }),
     QUESTION_RULE,
   ].join('\n\n');
 }
@@ -504,9 +544,9 @@ export function agentRoundDecision(
     return {
       kind: 'owner',
       stop: 'round-cap',
-      reason: `предел раундов ревью выпуска исчерпан: раунд ${record.round} из ${cap} (release.maxRounds) оставил ${open.length} блокирующих находок — решите: ещё один раунд исправлений — тот же harness agent drive с флагом --continue-round; больше раундов — поднять release.maxRounds; или принять ограничения, или изменить постановку`,
+      reason: `предел раундов ревью выпуска исчерпан: раунд ${record.round} из ${cap} (release.maxRounds) оставил ${groupedBlocking(open).length} блокирующих находок — решите: ещё один раунд исправлений — тот же harness agent drive с флагом --continue-round; больше раундов — поднять release.maxRounds; или принять ограничения, или изменить постановку`,
     };
-  const balance = roundBalance(record, previous);
+  const balance = roundBalance(record, previous, { rootCauses: true });
   if (record.round > 1 && balance.added > balance.closed)
     return {
       kind: 'owner',
@@ -609,6 +649,75 @@ export function addTokens(a: AgentTokens, b: AgentTokens): AgentTokens {
   };
 }
 
+/**
+ * Расход каждого хода сверх прежнего хода той же сессии (alpha.86, A5):
+ * продолжение сессии codex (`exec resume`) сообщает накопленный итог сессии,
+ * а не расход хода — сумма ходов считала первый ход столько раз, сколько
+ * было продолжений. Вычитается последний итог той же сессии; итог меньше
+ * прежнего хотя бы по одному счётчику — не накопленный, берётся как есть.
+ * Ход без числа токенов прежний итог не меняет.
+ *
+ * Только codex (`source: 'codex-turn-events'`): накопление
+ * подтверждено реальными потоками codex. Итог claude (`result.usage`) считается
+ * расходом одного вызова и берётся как есть, пока поток `claude -p --resume`
+ * не записан и не проверен тестом.
+ */
+export function turnUsageIncrements(
+  turns: readonly Pick<AgentLoop['turns'][number], 'resumed' | 'sessionId' | 'usage'>[],
+): (Usage | undefined)[] {
+  const last = new Map<string, Usage>();
+  const keys = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const;
+  return turns.map((t) => {
+    const usage = t.usage;
+    if (!usage) return undefined;
+    if (usage.source !== 'codex-turn-events') return usage;
+    const prev = t.resumed && t.sessionId ? last.get(t.sessionId) : undefined;
+    if (t.sessionId && usage.inputTokens !== null) last.set(t.sessionId, usage);
+    if (!prev) return usage;
+    const grows = keys.every((k) => {
+      const a = prev[k];
+      const b = usage[k];
+      return a === null || b === null || b >= a;
+    });
+    const usdGrows =
+      prev.reportedUsd === null ||
+      usage.reportedUsd === null ||
+      usage.reportedUsd >= prev.reportedUsd;
+    if (!grows || !usdGrows) return usage;
+    const minus = (a: number | null, b: number | null) => (a === null || b === null ? a : a - b);
+    return {
+      ...usage,
+      inputTokens: minus(usage.inputTokens, prev.inputTokens),
+      outputTokens: minus(usage.outputTokens, prev.outputTokens),
+      cacheReadTokens: minus(usage.cacheReadTokens, prev.cacheReadTokens),
+      cacheWriteTokens: minus(usage.cacheWriteTokens, prev.cacheWriteTokens),
+      reportedUsd:
+        usage.reportedUsd === null || prev.reportedUsd === null
+          ? usage.reportedUsd
+          : Math.max(0, Math.round((usage.reportedUsd - prev.reportedUsd) * 1e9) / 1e9),
+    };
+  });
+}
+
+/**
+ * Модель из команды хода (alpha.86, A5): `--model X`, `--model=X`, `-m X`
+ * или настройка codex `-c model="X"`; нет — `null`. Поток codex `--json`
+ * модель не называет, и без этого `turns[].model` оставался пустым.
+ */
+export function argvModel(argv: readonly string[]): string | null {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    const next = argv[i + 1];
+    if ((a === '--model' || a === '-m') && next && !next.startsWith('-')) return next.slice(0, 200);
+    if (a.startsWith('--model=') && a.length > 8) return a.slice(8, 208);
+    if (a === '-c' && next) {
+      const m = /^model\s*=\s*"?([^"]+)"?$/.exec(next.trim());
+      if (m) return m[1]!.slice(0, 200);
+    }
+  }
+  return null;
+}
+
 /** Замеры цикла (Z8): минуты ходов агента, раундов ревью и gates, ожидания владельца, токены. */
 export function agentTimings(loop: AgentLoop, now = Date.now()): AgentTimings {
   const turnMs = (t: AgentLoop['turns'][number]) =>
@@ -632,13 +741,23 @@ export function agentTimings(loop: AgentLoop, now = Date.now()): AgentTimings {
     reviewMinutes: minutes(reviewMs),
     ownerWaitMinutes: minutes(Math.max(0, waitMs)),
     wallMinutes: minutes(Math.max(0, end - Date.parse(loop.createdAt))),
-    tokens: {
-      agent: loop.turns.reduce((s, t) => (t.usage ? addUsage(s, t.usage) : s), emptyTokens()),
-      reviewer: loop.rounds.reduce(
+    tokens: (() => {
+      const refused = (loop.refused ?? []).reduce(
         (s, r) => (r.reviewer ? addTokens(s, r.reviewer) : s),
         emptyTokens(),
-      ),
-    },
+      );
+      return {
+        agent: turnUsageIncrements(loop.turns).reduce(
+          (s, u) => (u ? addUsage(s, u) : s),
+          emptyTokens(),
+        ),
+        reviewer: loop.rounds.reduce(
+          (s, r) => (r.reviewer ? addTokens(s, r.reviewer) : s),
+          refused,
+        ),
+        ...(loop.refused?.length ? { reviewerRefused: refused } : {}),
+      };
+    })(),
   };
 }
 
