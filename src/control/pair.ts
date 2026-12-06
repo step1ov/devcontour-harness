@@ -234,6 +234,11 @@ export const openBlocking = (record: CodeReviewRecord) =>
  * закрытый этим раундом корень каскада (`heldBack`), и закрытые им — блокирующие, открытые в
  * прежнем раунде и закрытые или снятые (`withdrawn`) этим. Без прежнего
  * раунда — по `openedIn` и `changedIn` записи.
+ *
+ * Одна причина — одна находка (alpha.86, P20b-3): находки с общим
+ * `rootCause` считаются одной. Группа новая, только если ни одна её открытая
+ * находка не была открыта прежде; закрыта, только если открытых находок с
+ * этой причиной не осталось.
  */
 export function roundBalance(
   record: CodeReviewRecord,
@@ -251,19 +256,31 @@ export function roundBalance(
   );
   const surfaced = (f: { rule?: string | undefined }) =>
     !!f.rule?.startsWith(GATE_RULE_PREFIX) && released.has(f.rule.slice(GATE_RULE_PREFIX.length));
+  const unit = (f: { id: string; rootCause?: string | undefined }) =>
+    f.rootCause ? 'cause:' + f.rootCause : f.id;
+  const open = blocking.filter((f) => f.status === 'open');
+  const fresh = (f: (typeof blocking)[number]) =>
+    before ? !before.has(f.id) : f.openedIn === record.round;
+  const old = new Set(open.filter((f) => !fresh(f)).map(unit));
+  const openUnits = new Set(open.map(unit));
   return {
-    added: blocking.filter(
-      (f) =>
-        f.status === 'open' &&
-        (before ? !before.has(f.id) : f.openedIn === record.round) &&
-        !surfaced(f),
-    ).length,
-    closed: blocking.filter(
-      (f) =>
-        f.status !== 'open' &&
-        f.changedIn === record.round &&
-        (before ? before.has(f.id) : f.openedIn < record.round),
-    ).length,
+    added: new Set(
+      open
+        .filter((f) => fresh(f) && !surfaced(f))
+        .map(unit)
+        .filter((u) => !old.has(u)),
+    ).size,
+    closed: new Set(
+      blocking
+        .filter(
+          (f) =>
+            f.status !== 'open' &&
+            f.changedIn === record.round &&
+            (before ? before.has(f.id) : f.openedIn < record.round),
+        )
+        .map(unit)
+        .filter((u) => !openUnits.has(u)),
+    ).size,
   };
 }
 

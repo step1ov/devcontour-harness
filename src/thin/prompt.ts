@@ -16,10 +16,13 @@ export const THIN_WRITER_TEXT =
 
 /**
  * Исправление выпуска добавило настройку не везде (alpha.83): писатель
- * обновляет каждое место, где она живёт.
+ * обновляет каждое место, где она живёт. С alpha.86 (P20b-2) — только места,
+ * которые выпуск вправе менять: compose и файлы выкладки — лишь там, где
+ * постановка это разрешает; запретные постановкой места и защищённые пути
+ * (конфигурация harness в том числе) не правятся — об этом заметка или вопрос.
  */
 export const RELEASE_FIX_SETTING_TEXT =
-  'When your fix adds or changes a setting (an environment variable, a config key, a flag or a default), update every place it lives in the same handover: the environment example, the compose and deploy files, the config schema and its validation, the docs and the tests; the release review checks every such place.';
+  'When your fix adds or changes a setting (an environment variable, a config key, a flag or a default), update in the same handover every place it lives that this release may change: the environment example, the config schema and its validation, the docs and the tests, and compose or deploy files only where the brief allows changes to them. Never edit a place that the brief forbids (for example the deploy infrastructure) or a protected path (the harness configuration under .harness/ included): if a setting would need such a place, prefer a fix without the new setting, or make it optional with a safe default so that the release works without it there, and say so in a note (or ask the owner if it is a product question). The release review checks every place the release may change.';
 
 /**
  * Правило потока solo (alpha.79) в запросе новой сессии вместо

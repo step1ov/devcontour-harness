@@ -50,9 +50,12 @@ import type { Engine } from '../engine/engine.ts';
 import { TaskFailure } from '../engine/failure.ts';
 import { measuredInvoke } from '../engine/measured.ts';
 import { GATES_RESULT_FILE } from './gates-check.ts';
+import { findingIdentifiers, introducedIdentifiers, rootCauseGroups } from './root-cause.ts';
 import {
+  GATES_ENVIRONMENT_TEXT,
   SETTING_RULE_PREFIX,
   settingMissMessage,
+  settingMissEnvironment,
   settingMissOpen,
   settingMissSource,
   settingMisses,
@@ -551,7 +554,10 @@ export async function reviewBranch(
   // пересверяются на head: закрывает их controller.
   const settings = new Map<string, { message: string; rule: string; path: string }>();
   if (delta)
-    for (const m of await settingMisses(path, delta.from, head).catch(() => []))
+    for (const m of await settingMisses(path, delta.from, head, {
+      protectedPaths: repo.protectedPaths,
+      releaseFiles: names,
+    }).catch(() => []))
       settings.set(settingFindingId(subject, m.key, m.place), {
         message: settingMissMessage(m),
         rule: SETTING_RULE_PREFIX + m.key,
@@ -568,7 +574,11 @@ export async function reviewBranch(
       ) {
         const key = f.rule.slice(SETTING_RULE_PREFIX.length);
         if (settings.has(settingFindingId(subject, key, f.path))) continue;
-        const state = await settingMissOpen(path, head, key, f.path, settingMissSource(f.message));
+        const environment = settingMissEnvironment(f.message);
+        const state = await settingMissOpen(path, head, key, f.path, settingMissSource(f.message), {
+          protectedPaths: repo.protectedPaths,
+          ...(environment ? { environment } : {}),
+        });
         if (!state.open) settingsClosed.set(f.id, 'controller: ' + state.basis);
       }
 
@@ -1013,7 +1023,11 @@ export async function reviewBranch(
           },
         ] as const,
     ),
-    ...[...settings].map(([k, v]) => [k, { ...v, severity: 'blocking' }] as const),
+    // Окружение gates без настройки (alpha.86): полный прогон gates прошёл —
+    // выпуск работает без неё, находки нет.
+    ...[...settings]
+      .filter(([, v]) => !(gatesRun?.run.passed && v.message.startsWith(GATES_ENVIRONMENT_TEXT)))
+      .map(([k, v]) => [k, { ...v, severity: 'blocking' }] as const),
   ]);
   const parsed = reviewResultSchema.safeParse(response.output);
   const issue = parsed.error?.issues[0];
@@ -1130,7 +1144,7 @@ export async function reviewBranch(
     path: execution.redact(x.path).slice(0, 500),
     ...(x.heldBack?.length ? { heldBack: x.heldBack.slice(0, 50) } : {}),
   });
-  const findings: CodeReviewRecord['findings'] = [
+  const listed: CodeReviewRecord['findings'] = [
     ...lastFindings.map((f) => {
       // Находки controller (alpha.84) — по его же проверке этого раунда, при
       // любом ответе reviewer: снова найдена — открыта с новым текстом; провал
@@ -1175,7 +1189,10 @@ export async function reviewBranch(
         }
         const basis = f.rule!.startsWith(GATE_RULE_PREFIX)
           ? `controller: gate passed in the full gates run on ${head.slice(0, 12)}`
-          : settingsClosed.get(f.id);
+          : (settingsClosed.get(f.id) ??
+            (gatesRun?.run.passed && f.message.startsWith(GATES_ENVIRONMENT_TEXT)
+              ? `controller: the full gates passed on ${head.slice(0, 12)} without it in the gates environment`
+              : undefined));
         return basis ? { ...f, status: 'closed' as const, changedIn: round, basis } : f;
       }
       const t = transitions.get(f.id);
@@ -1222,6 +1239,7 @@ export async function reviewBranch(
         changedIn: round,
       })),
   ];
+  const findings = release ? await withRootCauses(path, mergeBase, diff, listed) : listed;
   const record: CodeReviewRecord = codeReviewRecordSchema.parse({
     id,
     kind: release ? 'release' : 'code',
@@ -1601,9 +1619,40 @@ export const RELEASE_SCOPE_TEXT = [
 export const SECOND_FIRST_PASS_TEXT = [
   'Your angle in this independent pass: a checklist, not a read-through. Another reviewer reads the same release independently; do not repeat a general read.',
   '1. Contract checklist: before reading the diff, write down every item of the RELEASE CONTRACT above — each acceptance criterion of each order, each requirement of the briefs and each owner answer — and check each item against the code at head (where it is implemented, which path a user takes, what happens on its failure path). An item that is not met at head is a blocking finding that names the item.',
-  '2. Known defect classes: search all the code this release adds or changes for each of these: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives (environment examples, compose and deploy files, config schema and validation, docs, tests); a defect fixed at one line but not by class — when you find one instance, look for the same class in every other changed file and place of the release (in code the release did not touch it is a note "existing, outside the release").',
+  '2. Known defect classes: search all the code this release adds or changes for each of these: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives that the release may change (environment examples, config schema and validation, docs, tests, and compose and deploy files where the briefs allow changing them) — a place the briefs forbid and a protected path such as the harness configuration (.harness/) are not places to update: there a new setting is a finding only if the release does not work without it (it must work without it or be optional with a safe default), and the finding is anchored at the changed file that reads it; a defect fixed at one line but not by class — when you find one instance, look for the same class in every other changed file and place of the release (in code the release did not touch it is a note "existing, outside the release").',
   'Report every instance as its own finding with path, line, rule and evidence.',
 ].join('\n');
+
+/**
+ * Одна причина — одна находка (alpha.86, P20b-3): открытые блокирующие
+ * находки раунда, которые называют один идентификатор, введённый выпуском,
+ * получают общий `rootCause` (root-cause.ts); у прочих открытых он снят,
+ * у закрытых — прежний. Отказ git — без групп.
+ */
+async function withRootCauses(
+  repo: string,
+  mergeBase: string,
+  diff: string,
+  findings: CodeReviewRecord['findings'],
+): Promise<CodeReviewRecord['findings']> {
+  const open = findings.filter((f) => f.status === 'open' && f.severity === 'blocking');
+  const introduced = await introducedIdentifiers(
+    repo,
+    mergeBase,
+    open.flatMap((f) => [...findingIdentifiers(f)]),
+    addedTokens(diff),
+  ).catch(() => new Set<string>());
+  const groups = rootCauseGroups(open, introduced);
+  return findings.map((f) => {
+    if (f.status !== 'open') return f;
+    const cause = groups.get(f.id);
+    if (cause) return { ...f, rootCause: cause };
+    if (!f.rootCause) return f;
+    const rest = { ...f };
+    delete rest.rootCause;
+    return rest;
+  });
+}
 
 /** Слова сообщения находки для сравнения похожести (длиной от 3 символов). */
 const words = (message: string) =>

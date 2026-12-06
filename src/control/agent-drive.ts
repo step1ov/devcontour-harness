@@ -661,7 +661,12 @@ async function driveLoop(input: AgentDriveInput, c: LoopCtx): Promise<AgentDrive
         waits: closeWait(loop.waits, c.now()),
         pending: {
           kind: 'answer',
-          message: answerMessage(q.question, text, input.brief.text),
+          message: answerMessage(
+            q.question,
+            text,
+            input.brief.text,
+            input.policy.repositories[0]!.protectedPaths,
+          ),
         },
       });
       c.log(`ответ владельца на вопрос ${q.id} записан — продолжаю ту же сессию агента`);
@@ -713,7 +718,10 @@ async function driveLoop(input: AgentDriveInput, c: LoopCtx): Promise<AgentDrive
           : {
               pending: {
                 kind: 'continue' as const,
-                message: fixMessage(record, input.brief.text, { continued: true }),
+                message: fixMessage(record, input.brief.text, {
+                  continued: true,
+                  protectedPaths: input.policy.repositories[0]!.protectedPaths,
+                }),
               },
             }),
       });
@@ -1109,7 +1117,12 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
       ...loop,
       rounds,
       phase: 'agent',
-      pending: { kind: 'fix', message: fixMessage(record, input.brief.text) },
+      pending: {
+        kind: 'fix',
+        message: fixMessage(record, input.brief.text, {
+          protectedPaths: input.policy.repositories[0]!.protectedPaths,
+        }),
+      },
     });
     c.log(
       `раунд ${record.round}: ${entry.blocking} блокирующих находок (новых ${entry.added}, закрыто ${entry.closed}; замечаний ${entry.notes}) — уходят той же сессии агента`,
