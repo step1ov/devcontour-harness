@@ -25,11 +25,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { WORKSPACE_OWNER, codeReviewRecordSchema } from '../src/contracts/index.ts';
 import { cliAdapter } from '../src/agents/cli-adapter.ts';
+import { RUN_PID_MARKER } from '../src/environment/controller-temp.ts';
 import { reviewRelease, type ReleaseReviewInput } from '../src/control/review-release.ts';
 import { engineOf, policyOf } from './engine-fixture.ts';
 import { bin } from './runner-fixture.ts';
 import { junit } from './git-fixture.ts';
-import { fixtureCalls, verdict } from './review-fixture.ts';
+import { close, finding, fixtureCalls, verdict } from './review-fixture.ts';
 
 const BRIEF = '# Photos\n\nAdd photos.\n';
 const NOOP_TEARDOWN = { id: 'down', command: [process.execPath, '-e', '0'], timeoutMs: 60_000 };
@@ -232,20 +233,53 @@ test('alpha.86 A3: setup упал раньше конца проходов — �
   assert.equal(existsSync(passesDir) ? readdirSync(passesDir).length : 0, 0);
 });
 
-test('alpha.86 A4: проход в чистом окружении начинается рядом с полным прогоном, а не после него', async () => {
-  const f = fixture((p, root) => {
-    p.release.cleanEnvGates = ['unit'];
-    p.repositories[0].gates[0].command = [
-      process.execPath,
-      '-e',
-      `const fs = require('fs'), path = require('path');
+/** Gate, который пишет начало и конец (полный прогон или чистый проход) в `gate.log`. */
+const loggedGate = (root: string) => [
+  process.execPath,
+  '-e',
+  `const fs = require('fs'), path = require('path');
 const kind = process.env.DEVCONTOUR_RUN_ID ? 'full' : 'clean';
 const log = path.join(${JSON.stringify(root)}, 'gate.log');
 fs.appendFileSync(log, JSON.stringify({ kind, at: 'start', t: Date.now() }) + '\\n');
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
 fs.appendFileSync(log, JSON.stringify({ kind, at: 'end', t: Date.now() }) + '\\n');
 ${junit('<testcase classname="app" name="ok"/>')}`,
-    ];
+];
+/** Шаг setup, который пишет начало и конец в `setup.log` (два прогона — две пары). */
+const loggedSetup = (root: string) => ({
+  id: 'stack-up',
+  command: [
+    process.execPath,
+    '-e',
+    `const fs = require('fs'), path = require('path');
+const log = path.join(${JSON.stringify(root)}, 'setup.log');
+fs.appendFileSync(log, JSON.stringify({ at: 'start', t: Date.now() }) + '\\n');
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);
+fs.appendFileSync(log, JSON.stringify({ at: 'end', t: Date.now() }) + '\\n');`,
+  ],
+  timeoutMs: 60_000,
+});
+const events = (file: string) =>
+  readFileSync(file, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l) as { kind?: string; at: string; t: number });
+/** Облегчённый режим с портами прогона: проход рядом с полным прогоном безопасен по портам. */
+const lightPorts = (p: Record<string, any>) => {
+  p.harnessMode = 'light';
+  p.attemptEnv = { ports: ['API_PORT'], portRange: { from: 33000, to: 33999 } };
+};
+
+test('alpha.86 A4: проход в чистом окружении идёт рядом с полным прогоном, когда это безопасно (свои порты прогона, compose без общих имён); его setup — после setup полного прогона', async () => {
+  const f = fixture((p, root) => {
+    lightPorts(p);
+    p.release.cleanEnvGates = ['unit'];
+    p.repositories[0].gates[0].command = loggedGate(root);
+    p.repositories[0].lifecycle = {
+      setup: [loggedSetup(root)],
+      ready: [],
+      teardown: [NOOP_TEARDOWN],
+    };
   });
   const r = await f.review();
   assert.equal(r.approved, true, r.summary);
@@ -253,26 +287,220 @@ ${junit('<testcase classname="app" name="ok"/>')}`,
     gates: ['unit'],
     passed: true,
   });
-  const events = readFileSync(join(f.root, 'gate.log'), 'utf8')
-    .trim()
-    .split('\n')
-    .map((l) => JSON.parse(l) as { kind: string; at: string; t: number });
-  const at = (kind: string, a: string) => events.find((e) => e.kind === kind && e.at === a)!.t;
+  const gate = events(join(f.root, 'gate.log'));
+  const at = (kind: string, a: string) => gate.find((e) => e.kind === kind && e.at === a)!.t;
   assert.ok(
     at('clean', 'start') < at('full', 'end'),
-    `чистый проход начат до конца полного прогона: ${JSON.stringify(events)}`,
+    `чистый проход начат до конца полного прогона: ${JSON.stringify(gate)}`,
+  );
+  // Два подъёма стека не идут разом: второй setup — после конца первого.
+  const setup = events(join(f.root, 'setup.log'));
+  const starts = setup.filter((e) => e.at === 'start').map((e) => e.t);
+  const ends = setup.filter((e) => e.at === 'end').map((e) => e.t);
+  assert.equal(starts.length, 2, JSON.stringify(setup));
+  assert.ok(starts[1]! >= ends[0]!, `setup прохода после setup прогона: ${JSON.stringify(setup)}`);
+});
+
+for (const [what, patch, compose] of [
+  ['не облегчённый режим (порты хоста не свои у прогона)', () => {}, undefined],
+  [
+    'compose с container_name',
+    lightPorts,
+    'services:\n  db:\n    image: postgres:16\n    container_name: app-db\n',
+  ],
+  [
+    'compose с портом хоста числом',
+    lightPorts,
+    'services:\n  db:\n    image: postgres:16\n    ports:\n      - "5432:5432"\n',
+  ],
+  ['compose с именем проекта', lightPorts, 'name: app\nservices:\n  db:\n    image: postgres:16\n'],
+] as [string, (p: Record<string, any>) => void, string | undefined][])
+  test(`alpha.86 A4: ${what} — проход в чистом окружении после полного прогона, как в alpha.85`, async () => {
+    const f = fixture((p, root) => {
+      patch(p);
+      p.release.cleanEnvGates = ['unit'];
+      p.repositories[0].gates[0].command = loggedGate(root);
+    });
+    const head = compose
+      ? (() => {
+          writeFileSync(join(f.app, 'compose.yaml'), compose);
+          f.git('add', '-A');
+          f.git('commit', '-qm', 'compose');
+          return f.git('rev-parse', 'HEAD');
+        })()
+      : f.head;
+    const r = await f.review({ head });
+    assert.equal(r.approved, true, r.summary);
+    assert.equal(r.cleanEnv?.passed, true);
+    const gate = events(join(f.root, 'gate.log'));
+    const at = (kind: string, a: string) => gate.find((e) => e.kind === kind && e.at === a)!.t;
+    assert.ok(
+      at('clean', 'start') >= at('full', 'end'),
+      `чистый проход после полного прогона: ${JSON.stringify(gate)}`,
+    );
+  });
+
+test('ревью a86 B1: проход, прерванный отказом setup (медленный второй независимый проход), не хранится — повтор того же head исполняет проходы снова', async () => {
+  const f = fixture((p) => {
+    p.repositories[0].lifecycle = {
+      setup: [setupStep(1500)],
+      ready: [],
+      teardown: [NOOP_TEARDOWN],
+    };
+  });
+  // Два независимых первых прохода: один быстрый, другой идёт до отмены.
+  f.scenario({ reviewer: [verdict(true), { ...verdict(true), sleepMs: 20_000 }, verdict(true)] });
+  await assert.rejects(f.review(), /Шаг compose-build\.retry: exit=1/);
+  const passesDir = join(f.state, 'review-release', 'passes');
+  assert.equal(
+    existsSync(passesDir) ? readdirSync(passesDir).length : 0,
+    0,
+    'неполный набор проходов не хранится',
+  );
+  const calls = f.reviewerCalls();
+  assert.equal(calls, 2);
+  writeFileSync(join(f.root, 'ok'), '');
+  const r = await f.review();
+  assert.equal(r.approved, true, r.summary);
+  assert.equal(r.passesFrom, undefined);
+  assert.equal(r.independent?.used, 2, JSON.stringify(r.independent));
+  assert.ok(f.reviewerCalls() > calls, 'проходы исполнены снова');
+});
+
+test('ревью a86 B1: второй проход (опровержение), прерванный отказом setup при passes.release: always, не хранится — повтор исполняет его снова', async () => {
+  const f = fixture((p) => {
+    p.review.passes = { release: 'always', releaseFirstPasses: 1 };
+    p.repositories[0].lifecycle = {
+      setup: [setupStep(1500)],
+      ready: [],
+      teardown: [NOOP_TEARDOWN],
+    };
+  });
+  f.scenario({
+    reviewer: verdict(true),
+    refuter: [
+      { result: { summary: 'slow', verdicts: [], missed: [] }, sleepMs: 20_000 },
+      { result: { summary: 'fixture: all confirmed', verdicts: [], missed: [] } },
+    ],
+  });
+  const started = Date.now();
+  await assert.rejects(f.review(), /Шаг compose-build\.retry: exit=1/);
+  assert.ok(Date.now() - started < 15_000, `второй проход остановлен: ${Date.now() - started} мс`);
+  assert.equal(
+    fixtureCalls(f.scenarioPath, 'codex', 'refuter') +
+      fixtureCalls(f.scenarioPath, 'claude', 'refuter'),
+    1,
+  );
+  const passesDir = join(f.state, 'review-release', 'passes');
+  assert.equal(existsSync(passesDir) ? readdirSync(passesDir).length : 0, 0);
+  writeFileSync(join(f.root, 'ok'), '');
+  const r = await f.review();
+  assert.equal(r.approved, true, r.summary);
+  assert.equal(r.passesFrom, undefined);
+  assert.equal(r.passes?.status, 'ran', JSON.stringify(r.passes));
+  assert.equal(
+    fixtureCalls(f.scenarioPath, 'codex', 'refuter') +
+      fixtureCalls(f.scenarioPath, 'claude', 'refuter'),
+    2,
   );
 });
 
-test('alpha.86 A2–A4 только в потоке agent: ревью выпуска без договора из файлов (pair, lead) шаг setup не повторяет и проходы не хранит', async () => {
+test('ревью a86 N1: файл итога проходов вне схемы не берётся и убирается — проходы исполняются', async () => {
   const f = fixture((p) => {
-    p.repositories[0].lifecycle = { setup: [setupStep(800)], ready: [], teardown: [NOOP_TEARDOWN] };
+    p.repositories[0].lifecycle = {
+      setup: [setupStep(1500)],
+      ready: [],
+      teardown: [NOOP_TEARDOWN],
+    };
   });
-  await assert.rejects(
-    f.review({ inputs: undefined, subject: undefined }),
-    (e: unknown) => e instanceof Error && !/повтор после паузы/.test(e.message),
-  );
-  assert.equal(setupRuns(f.root), 1, 'без повтора');
+  await assert.rejects(f.review(), /Шаг compose-build\.retry: exit=1/);
   const passesDir = join(f.state, 'review-release', 'passes');
-  assert.equal(existsSync(passesDir) ? readdirSync(passesDir).length : 0, 0);
+  const [file] = readdirSync(passesDir);
+  assert.ok(file);
+  const stored = JSON.parse(readFileSync(join(passesDir, file), 'utf8')) as Record<string, unknown>;
+  stored.independent = { count: 3, used: 9 };
+  writeFileSync(join(passesDir, file), JSON.stringify(stored));
+  const calls = f.reviewerCalls();
+  writeFileSync(join(f.root, 'ok'), '');
+  const r = await f.review();
+  assert.equal(r.approved, true, r.summary);
+  assert.equal(r.passesFrom, undefined);
+  assert.ok(f.reviewerCalls() > calls);
+  assert.equal(readdirSync(passesDir).length, 0);
+});
+
+test('ревью a86 N7: тот же head и предмет с другой постановкой, ответами или прежними находками проходы не берёт; с теми же — берёт', async () => {
+  const f = fixture((p) => {
+    p.repositories[0].lifecycle = {
+      setup: [setupStep(300)],
+      ready: [],
+      teardown: [NOOP_TEARDOWN],
+    };
+  });
+  f.scenario({ reviewer: verdict(false, { findings: [finding('Фото без alt-текста')] }) });
+  const brief = (text: string) => ({ brief: { path: join(f.root, 'brief.md'), text } });
+  /** Попытка отказана setup; `reused` — проходы взяты из хранимого итога (reviewer не вызывался). */
+  const refusedAttempt = async (inputs: ReleaseReviewInput['inputs'], reused: boolean) => {
+    const calls = f.reviewerCalls();
+    await assert.rejects(f.review({ inputs }), /Шаг compose-build\.retry: exit=1/);
+    if (reused) assert.equal(f.reviewerCalls(), calls, 'проходы взяты из итога');
+    else assert.ok(f.reviewerCalls() > calls, 'проходы исполнены снова');
+  };
+  await refusedAttempt(brief(BRIEF), false);
+  // Тот же запрос — итог берётся (проверка чувствительности теста).
+  await refusedAttempt(brief(BRIEF), true);
+  await refusedAttempt(brief(BRIEF + '\nAlso captions.\n'), false);
+  await refusedAttempt(
+    { ...brief(BRIEF), answers: { path: join(f.root, 'answers.md'), text: '# Answers\n\nYes.\n' } },
+    false,
+  );
+  // Прежние находки: раунд 1 записан с блокирующей находкой; раунд 2 на том же head — свой запрос.
+  writeFileSync(join(f.root, 'ok'), '');
+  const r1 = await f.review();
+  assert.equal(r1.round, 1);
+  assert.equal(r1.approved, false);
+  assert.match(r1.passesFrom ?? '', /^RR-/, 'раунд 1 — из итога первой попытки');
+  const calls = f.reviewerCalls();
+  f.scenario({ reviewer: verdict(true, { previous: [close(0)] }) });
+  const r2 = await f.review();
+  assert.equal(r2.round, 2);
+  assert.equal(r2.passesFrom, undefined);
+  assert.ok(f.reviewerCalls() > calls);
+});
+
+test('ревью a86 N2: повтор упавшего шага setup прохода в чистом окружении — в записи раунда (cleanEnv.setupRetries)', async () => {
+  const f = fixture((p) => {
+    p.release.cleanEnvGates = ['unit'];
+    // Каждый прогон (полный и чистый) падает на первом запуске шага; повтор проходит.
+    p.repositories[0].lifecycle = {
+      setup: [
+        {
+          id: 'flaky-build',
+          command: [
+            process.execPath,
+            '-e',
+            `const fs = require('fs'), path = require('path');
+try { fs.mkdirSync(path.join(process.env.FIXTURE_ROOT, 'first-' + process.env.DEVCONTOUR_RUN_ID)); console.error('registry timeout'); process.exit(1); } catch {}`,
+          ],
+          timeoutMs: 60_000,
+        },
+      ],
+      ready: [],
+      teardown: [NOOP_TEARDOWN],
+    };
+  });
+  const r = await f.review();
+  assert.equal(r.approved, true, r.summary);
+  assert.equal(codeReviewRecordSchema.safeParse(r).success, true);
+  assert.equal(r.cleanEnv?.passed, true, JSON.stringify(r.cleanEnv));
+  assert.deepEqual(
+    r.cleanEnv?.setupRetries?.map((x) => [x.stage, x.step, x.mode, x.ok]),
+    [['setup', 'flaky-build', 'repeat', true]],
+  );
+  assert.equal(r.gatesRun?.setupRetries?.length, 1);
+  // Метка процесса прогона (ревью a86 S3) снята в конце каждого прогона.
+  const runs = readdirSync(join(f.state, 'gates-at')).filter((n) => /^GA-/.test(n));
+  assert.ok(runs.length >= 2, runs.join(', '));
+  for (const run of runs)
+    assert.equal(existsSync(join(f.state, 'gates-at', run, RUN_PID_MARKER)), false);
 });

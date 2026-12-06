@@ -35,6 +35,25 @@ export const codeReviewGatesSchema = z.strictObject({
 export type CodeReviewGates = z.infer<typeof codeReviewGatesSchema>;
 
 /**
+ * Повторы упавших шагов lifecycle setup/ready прогона (alpha.86, A2): шаг,
+ * режим (`per-service` — сборка compose по одной службе), службы, прошёл ли
+ * повтор и причина первого провала.
+ */
+const setupRetriesSchema = z
+  .array(
+    z.strictObject({
+      stage: z.string().min(1).max(40),
+      step: z.string().min(1).max(200),
+      mode: z.enum(['repeat', 'per-service']),
+      services: z.array(z.string().min(1).max(200)).max(50).optional(),
+      ok: z.boolean(),
+      first: z.string().max(1000),
+    }),
+  )
+  .max(20)
+  .optional();
+
+/**
  * Технический обзор уже написанной ветки (`harness review-code`): reviewer
  * читает diff `mergeBase..head` в отдельном рабочем дереве на `head`, только
  * чтение. Запись — наблюдение, а не приёмка: `acceptance` всегда `false`,
@@ -123,19 +142,7 @@ export const codeReviewRecordSchema = z.strictObject({
        * шаг, режим (`per-service` — сборка compose по одной службе), службы,
        * прошёл ли повтор и причина первого провала.
        */
-      setupRetries: z
-        .array(
-          z.strictObject({
-            stage: z.string().min(1).max(40),
-            step: z.string().min(1).max(200),
-            mode: z.enum(['repeat', 'per-service']),
-            services: z.array(z.string().min(1).max(200)).max(50).optional(),
-            ok: z.boolean(),
-            first: z.string().max(1000),
-          }),
-        )
-        .max(20)
-        .optional(),
+      setupRetries: setupRetriesSchema,
     })
     .optional(),
   /**
@@ -153,6 +160,8 @@ export const codeReviewRecordSchema = z.strictObject({
       preexisting: z.array(z.string().min(1).max(200)).max(50).optional(),
       environment: z.array(z.string().min(1).max(200)).max(50).optional(),
       unknown: z.array(z.string().min(1).max(200)).max(50).optional(),
+      /** Повторы упавших шагов setup/ready прохода (ревью a86 N2). */
+      setupRetries: setupRetriesSchema,
     })
     .optional(),
   /** Второй проход (0.1.0-alpha.70; приёмка выпуска — умолчание `always`). */
