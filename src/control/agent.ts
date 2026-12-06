@@ -648,11 +648,16 @@ export function addTokens(a: AgentTokens, b: AgentTokens): AgentTokens {
 
 /**
  * Расход каждого хода сверх прежнего хода той же сессии (alpha.86, A5):
- * продолжение сессии (`exec resume` codex, `--resume` claude) сообщает
- * накопленный итог сессии, а не расход хода — сумма ходов считала первый ход
- * столько раз, сколько было продолжений. Вычитается последний итог той же
- * сессии; итог меньше прежнего хотя бы по одному счётчику — не накопленный,
- * берётся как есть. Ход без числа токенов прежний итог не меняет.
+ * продолжение сессии codex (`exec resume`) сообщает накопленный итог сессии,
+ * а не расход хода — сумма ходов считала первый ход столько раз, сколько
+ * было продолжений. Вычитается последний итог той же сессии; итог меньше
+ * прежнего хотя бы по одному счётчику — не накопленный, берётся как есть.
+ * Ход без числа токенов прежний итог не меняет.
+ *
+ * Только codex (`source: 'codex-turn-events'`, ревью a86 S2): накопление
+ * подтверждено потоками пилота. Итог claude (`result.usage`) считается
+ * расходом одного вызова и берётся как есть, пока поток `claude -p --resume`
+ * не записан и не проверен тестом.
  */
 export function turnUsageIncrements(
   turns: readonly Pick<AgentLoop['turns'][number], 'resumed' | 'sessionId' | 'usage'>[],
@@ -662,6 +667,7 @@ export function turnUsageIncrements(
   return turns.map((t) => {
     const usage = t.usage;
     if (!usage) return undefined;
+    if (usage.source !== 'codex-turn-events') return usage;
     const prev = t.resumed && t.sessionId ? last.get(t.sessionId) : undefined;
     if (t.sessionId && usage.inputTokens !== null) last.set(t.sessionId, usage);
     if (!prev) return usage;

@@ -2154,6 +2154,9 @@ async function run(
         // убраны; сбой уборки итог не меняет (её доделает cleanup --run).
         if (command === 'release-done') await h.runner.closeSoloThreads().catch(() => undefined);
         // Стеки docker попыток выпуска (alpha.85): сняты; сбой уборки итог не меняет.
+        // С alpha.86 в область входят и прогоны проверок состояния (gates,
+        // чистое окружение, smoke) с их образами — во всех потоках (agent,
+        // pair, ведущий): это намеренно, образы прогонов копятся в любом потоке.
         if (command === 'release-done') {
           const state = resolve(need('state'));
           const repositories = policyRepositoryPaths(h.policy, binding(state).baseDir);

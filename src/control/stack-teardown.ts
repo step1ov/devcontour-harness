@@ -33,14 +33,16 @@
 // `<состояние>/gates-at/<id>` и входят в область: при уборке снимаются их
 // образы (по ссылке `<репозиторий>:<тег>` — образ с тем же содержимым у
 // чужого проекта остаётся под своим тегом; кэш сборки не трогается).
-// Прогон без итога, изменённый недавно, или прогон при идущем драйвере
-// другого цикла считается идущим и не трогается.
+// Прогон с меткой процесса (`.hx-run.pid`), чей процесс жив, считается
+// идущим и не трогается. Прогон без метки (прежние версии): без итога и
+// изменённый недавно, или при идущем драйвере другого цикла — идущий.
 
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { type ExecutionView } from '../contracts/index.ts';
 import { composeProjectName } from '../environment/attempt-ports.ts';
 import { checkoutCacheBase, realish, stateHash } from '../environment/checkout-root.ts';
+import { RUN_PID_MARKER, pidAlive } from '../environment/controller-temp.ts';
 import { dockerRun, type DockerRun } from '../environment/compose-env.ts';
 import { agentProjectName, agentRoot, driveRunning, listLoops } from './agent.ts';
 
@@ -115,9 +117,16 @@ export const RUN_LIVE_MS = 15 * 60 * 1000;
  */
 export function stateRunProjects(
   stateDir: string,
-  options: { repositoryIds?: readonly string[]; busy?: boolean; now?: number } = {},
+  options: {
+    repositoryIds?: readonly string[];
+    busy?: boolean;
+    now?: number;
+    /** Жив ли процесс метки прогона (тест подменяет). */
+    alive?: (pid: number) => boolean;
+  } = {},
 ): { projects: string[]; live: string[] } {
   const root = join(stateDir, 'gates-at');
+  const alive = options.alive ?? pidAlive;
   const now = options.now ?? Date.now();
   const out = { projects: new Set<string>(), live: new Set<string>() };
   let names: string[];
@@ -156,12 +165,27 @@ export function stateRunProjects(
           /* Итог есть, но не разобран: репозитории — из политики. */
         }
       }
+    // Метка процесса прогона (ревью a86 S3): прогон идёт, пока жив процесс,
+    // который его исполняет, — и в долгом gate, когда каталоги не меняются.
+    // Без метки (прогон прежней версии) — по давности изменения каталогов.
+    const marked = (() => {
+      try {
+        const pid = Number(readFileSync(join(dir, RUN_PID_MARKER), 'utf8').trim());
+        // Метка не разобрана — как без метки.
+        return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+      } catch {
+        return undefined;
+      }
+    })();
     const changed = Math.max(
       mtime(dir),
       mtime(join(dir, 'artifacts')),
       mtime(join(dir, 'artifacts', 'environment')),
     );
-    const live = !finished && (options.busy || now - changed < RUN_LIVE_MS);
+    const live =
+      marked !== undefined
+        ? alive(marked)
+        : !finished && (options.busy || now - changed < RUN_LIVE_MS);
     for (const id of ids) (live ? out.live : out.projects).add(composeProjectName(name, id));
   }
   return { projects: [...out.projects], live: [...out.live] };
@@ -370,6 +394,28 @@ export async function teardownStacks(
         else fail(`docker volume rm (${project})`, r.stderr);
       }
       const ids = new Set<string>();
+      const refs = new Set<string>();
+      const validId = (id: string) => /^[0-9a-f]{6,64}$/.test(id);
+      const sameId = (a: string, b: string) => a.startsWith(b) || b.startsWith(a);
+      const projectRepo = (repo: string) => repo === project || repo.startsWith(project + '-');
+      const realRepo = (repo: string) => !!repo && repo !== '<none>';
+      const validTag = (tag: string) =>
+        !!tag && tag !== '<none>' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(tag);
+      /**
+       * Образ `id` снимается только по ссылкам `<проект>[-…]:<тег>`; по id —
+       * только когда у него нет ссылок другого репозитория (ревью a86 S4):
+       * образ с явным `image: app:ready`, собранный внутри прогона, несёт
+       * метку проекта прогона, но тег `app:ready` — не его, и `image rm <id>`
+       * снял бы общий образ.
+       */
+      const take = (id: string, rows: string[][]) => {
+        let untagged = false;
+        for (const [, repo = '', tag = ''] of rows)
+          if (projectRepo(repo) && validTag(tag)) refs.add(`${repo}:${tag}`);
+          else if (!realRepo(repo) || projectRepo(repo)) untagged = true;
+        const foreign = rows.some(([, repo = '']) => realRepo(repo) && !projectRepo(repo));
+        if (untagged && !foreign) ids.add(id);
+      };
       const tagged = await run([
         'image',
         'ls',
@@ -377,20 +423,26 @@ export async function teardownStacks(
         '--filter',
         `label=${PROJECT_LABEL}=${project}`,
       ]);
+      // Образы с меткой проекта — только по ссылке своего проекта; без
+      // строки в списке образов (список не прочитан) — не трогаются.
       if (tagged.code === 0)
-        for (const id of tagged.stdout.split('\n').map((l) => l.trim()))
-          if (/^[0-9a-f]{6,64}$/.test(id)) ids.add(id);
+        for (const id of new Set(tagged.stdout.split('\n').map((l) => l.trim())))
+          if (validId(id)) {
+            const rows = images.filter(([i = '']) => validId(i) && sameId(i, id));
+            if (rows.length) take(id, rows);
+          }
       // Имя harness уникально (хэш попытки): образы `<проект>-<сервис>` — его.
       // Снимается ссылка `<репозиторий>:<тег>`, а не id: прогоны с одинаковым
       // содержимым делят id образа, и `image rm <id>` с чужим тегом — отказ
-      // (или, с -f, удаление чужого тега). Без тега — id.
-      const refs = new Set<string>();
+      // (или, с -f, удаление чужого тега). Без тега — id, если у него нет
+      // чужих ссылок.
       if (/^hx-[a-z0-9_-]+$/.test(project))
-        for (const [id = '', repo = '', tag = ''] of images)
-          if (/^[0-9a-f]{6,64}$/.test(id) && (repo === project || repo.startsWith(project + '-')))
-            if (tag && tag !== '<none>' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(tag))
-              refs.add(`${repo}:${tag}`);
-            else ids.add(id);
+        for (const [id = ''] of images)
+          if (validId(id) && images.some(([i = '', repo = '']) => i === id && projectRepo(repo)))
+            take(
+              id,
+              images.filter(([i = '']) => i === id),
+            );
       if (ids.size || refs.size) {
         const r = await run(['image', 'rm', ...refs, ...ids], 120_000);
         if (r.code === 0) entry.images = ids.size + refs.size;

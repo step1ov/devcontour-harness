@@ -56,6 +56,8 @@ export interface GateCheckInput {
   cleanEnvironment?: boolean;
   /** Повтор упавшего шага setup/ready (alpha.86, A2; `runGatesAt` `setupRetry`). */
   setupRetry?: SetupRetryOptions;
+  /** Окружение прогона поднято: lifecycle setup/ready прошёл (см. `GatesAtInput`). */
+  onEnvironmentReady?: () => void;
 }
 
 /** Файл итога прохода в чистом окружении в каталоге `gates-at/<id>`. */
@@ -158,6 +160,7 @@ export async function checkGates(input: GateCheckInput) {
       ...(covered.length ? { covered } : {}),
       ...(input.cleanEnvironment ? { cleanEnvironment: true } : {}),
       ...(input.setupRetry ? { setupRetry: input.setupRetry } : {}),
+      ...(input.onEnvironmentReady ? { onEnvironmentReady: input.onEnvironmentReady } : {}),
     },
   );
   const coveredRun = new Set((result.covered ?? []).map((c) => c.gate));

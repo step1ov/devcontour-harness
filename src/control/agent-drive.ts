@@ -61,6 +61,7 @@ import {
   agentTurnArgv,
   argvModel,
   answerMessage,
+  addTokens,
   addUsage,
   defaultAgentArgv,
   emptyTokens,
@@ -91,7 +92,7 @@ import {
 } from './stack-teardown.ts';
 import type { DockerRun } from '../environment/compose-env.ts';
 import { briefSetupProblem, openBlocking, pairRole, roundBalance } from './pair.ts';
-import { defaultReleaseSubject } from './review-code.ts';
+import { releaseReviewSubjects } from './review-code.ts';
 import type { ReleaseInputs, ReleaseReviewInput } from './review-release.ts';
 import type { Engine } from '../engine/engine.ts';
 import { callRecords } from '../engine/usage.ts';
@@ -1099,8 +1100,50 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
       ...(input.signal ? { signal: input.signal } : {}),
     });
   } catch (error) {
-    if (input.signal?.aborted) return { kind: 'aborted' };
     const message = error instanceof Error ? error.message : String(error);
+    /**
+     * Попытка без раунда (A5): её расход reviewer — в итоге reviewer замеров.
+     * Предмет — раунда цикла, иначе любой роли репозитория (ревью a86 N4:
+     * при нескольких ролях умолчания нет — берутся предметы всех ролей).
+     */
+    const recordRefused = (reason: string, onlySpent = false) => {
+      loop = c.get();
+      const subjects = loop.rounds[0]
+        ? [loop.rounds[0].subject]
+        : releaseReviewSubjects(input.policy, loop.repositoryId, loop.base, loop.id);
+      const reviewer = [...new Set(subjects)]
+        .map((s) => input.review.reviewerUsage(s, iso(started)))
+        .reduce<AgentTokens | undefined>(
+          (sum, u) => (!u ? sum : !sum ? u : addTokens(sum, u)),
+          undefined,
+        );
+      if (onlySpent && !reviewer?.calls) return;
+      const ended = c.now();
+      c.save({
+        ...loop,
+        refused: [
+          ...(loop.refused ?? []),
+          {
+            head,
+            startedAt: iso(started),
+            endedAt: iso(ended),
+            ms: Math.max(0, ended - started),
+            reason: reason.slice(0, 2000),
+            ...(reviewer ? { reviewer } : {}),
+          },
+        ].slice(-200),
+      });
+    };
+    // Прервано человеком: раунда нет, но вызовы reviewer до отмены оплачены
+    // (ревью a86 N4) — попытка записывается, если расход есть.
+    if (input.signal?.aborted) {
+      try {
+        recordRefused('прервано: ' + message, true);
+      } catch {
+        /* запись расхода не мешает выходу по отмене */
+      }
+      return { kind: 'aborted' };
+    }
     // Предел раундов исчерпан (ревью нового HEAD после последнего раунда):
     // повтор не поможет — решение владельца (`--continue-round` по последнему раунду).
     if (error instanceof HarnessError && error.code === 'ATTEMPTS_EXHAUSTED') {
@@ -1120,27 +1163,7 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
       });
       return { kind: 'owner', message: reason };
     }
-    // Попытка без раунда (A5): её расход reviewer — в итоге reviewer замеров.
-    loop = c.get();
-    const subject =
-      loop.rounds[0]?.subject ??
-      defaultReleaseSubject(input.policy, loop.repositoryId, loop.base, loop.id);
-    const reviewer = subject ? input.review.reviewerUsage(subject, iso(started)) : undefined;
-    const ended = c.now();
-    c.save({
-      ...loop,
-      refused: [
-        ...(loop.refused ?? []),
-        {
-          head,
-          startedAt: iso(started),
-          endedAt: iso(ended),
-          ms: Math.max(0, ended - started),
-          reason: message.slice(0, 2000),
-          ...(reviewer ? { reviewer } : {}),
-        },
-      ].slice(-200),
-    });
+    recordRefused(message);
     return {
       kind: 'refused',
       message:

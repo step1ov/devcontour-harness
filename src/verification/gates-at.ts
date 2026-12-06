@@ -1,6 +1,6 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { mkdir, rm, rmdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   HarnessError,
@@ -37,6 +37,7 @@ import { defaultResourceDatabase, withResources } from '../environment/resources
 import { removeSnapshots, snapshotDependencies, type DependencySnapshot } from './dependencies.ts';
 import { GATE_SILENT_FAILURE, reapedFailure, runGate, type Boundary } from './gates.ts';
 import { checkoutPath, chooseCheckoutRoot } from '../environment/checkout-root.ts';
+import { RUN_PID_MARKER } from '../environment/controller-temp.ts';
 import {
   dependencyStoreRoot,
   materializeStore,
@@ -142,6 +143,12 @@ export interface GatesAtInput {
    * выпуска): один повтор после паузы, сборка compose — по одной службе.
    */
   setupRetry?: SetupRetryOptions;
+  /**
+   * Окружение прогона поднято (ревью a86 S1): lifecycle `setup`/`ready`
+   * прошёл, дальше — хранилище, prepare и gates. Проход в чистом окружении
+   * ревью выпуска начинает свой setup только после этого.
+   */
+  onEnvironmentReady?: () => void;
 }
 
 /** Локаль хоста — и в чистом окружении gates (alpha.85). */
@@ -445,6 +452,10 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
     ...(ctx.retryStoreNetworkFailure ? { retryNetworkFailure: true } : {}),
   };
   await mkdir(root, { recursive: true });
+  // Метка процесса прогона (ревью a86 S3): уборка стеков состояния не
+  // снимает стек прогона, пока этот процесс жив; снимается в конце.
+  const pidMarker = join(root, RUN_PID_MARKER);
+  await writeFile(pidMarker, String(process.pid) + '\n').catch(() => undefined);
   await mkdir(dirname(cwd), { recursive: true });
   try {
     await withResources(
@@ -557,6 +568,7 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
           execution,
           signal,
           async () => {
+            input.onEnvironmentReady?.();
             if (repo.dependencyStore)
               // Промах хранилища — не отказ: установка идёт обычным путём
               // (`prepare`, gates); исход и причина видны в шаге.
@@ -781,6 +793,8 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
     if (trees !== root)
       for (const dir of [join(trees, 'dependencies'), trees])
         await rmdir(dir).catch(() => undefined);
+    // Ровно файл метки этого прогона.
+    await unlink(pidMarker).catch(() => undefined);
   }
   return {
     id,

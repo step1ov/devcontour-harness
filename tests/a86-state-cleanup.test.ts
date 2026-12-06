@@ -32,6 +32,7 @@ import {
 } from '../src/control/stack-teardown.ts';
 import {
   CONTROLLER_TEMP_MARKER,
+  RUN_PID_MARKER,
   controllerTemp,
   releaseControllerTemp,
   sweepStateControllerTemp,
@@ -248,4 +249,87 @@ test('alpha.86 C2: корень controller этого состояния, отк
   writeFileSync(join(kept, `.hx-pid-${process.ppid}`), '');
   await sweepStateControllerTemp(state, { base, release: true });
   assert.ok(existsSync(kept), 'живой процесс того же состояния');
+});
+
+test('ревью a86 S3: прогон с меткой процесса — идущий, пока процесс жив (и в долгом gate без изменений каталогов); метка умершего процесса — остаток; без метки — по давности', () => {
+  const state = realpathSync(mkdtempSync(join(tmpdir(), 'a86-run-pid-')));
+  const p = (id: string) => composeProjectName(id, 'app');
+  // Долгий gate: каталоги не менялись дольше RUN_LIVE_MS, процесс жив.
+  const long = run(state, `GA-${uuid(21)}`, { ageMs: RUN_LIVE_MS + 60_000 });
+  writeFileSync(join(state, 'gates-at', long, RUN_PID_MARKER), '4242\n');
+  // Процесс прогона умер (метка осталась), каталоги менялись недавно.
+  const dead = run(state, `GA-${uuid(22)}`);
+  writeFileSync(join(state, 'gates-at', dead, RUN_PID_MARKER), '4343\n');
+  // Прогон прежней версии без метки: давний — остаток, недавний — идущий.
+  const legacyOld = run(state, `GA-${uuid(23)}`, { ageMs: RUN_LIVE_MS + 60_000 });
+  const legacyNew = run(state, `GA-${uuid(24)}`);
+  const alive = (pid: number) => pid === 4242;
+  const found = stateRunProjects(state, { repositoryIds: ['app'], alive });
+  assert.deepEqual(found.live.sort(), [p(long), p(legacyNew)].sort());
+  assert.deepEqual(found.projects.sort(), [p(dead), p(legacyOld)].sort());
+  // Метка живого процесса держит прогон и при идущем соседнем драйвере; метка
+  // умершего — нет (без метки при соседнем драйвере — все без итога идущие).
+  const busy = stateRunProjects(state, { repositoryIds: ['app'], alive, busy: true });
+  assert.deepEqual(busy.live.sort(), [p(long), p(legacyOld), p(legacyNew)].sort());
+  // Своя метка процесса теста — живой процесс по умолчанию.
+  writeFileSync(join(state, 'gates-at', dead, RUN_PID_MARKER), `${process.pid}\n`);
+  assert.ok(stateRunProjects(state, { repositoryIds: ['app'] }).live.includes(p(dead)));
+});
+
+test('ревью a86 S4: образы с меткой проекта прогона снимаются только по ссылке `<проект>[-…]:<тег>`; общий тег (image: app:ready) не снимается ни по ссылке, ни по id', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'a86-label-images-')));
+  const state = join(root, 'state');
+  const gates = run(state, `GA-${uuid(31)}`, { result: 'result.json', repositoryId: 'app' });
+  const project = composeProjectName(gates, 'app');
+  const images: (Image & { label?: string })[] = [
+    // Собран внутри прогона с явным image: app:ready — метка прогона, тег общий.
+    { id: '111111111111', repo: 'app', tag: 'ready', label: project },
+    // Тот же образ ещё и под тегом проекта: снимается только этот тег.
+    { id: '222222222222', repo: 'app', tag: 'base', label: project },
+    { id: '222222222222', repo: `${project}-web`, tag: 'latest', label: project },
+    // Висячий образ с меткой прогона (без тега) — по id.
+    { id: '333333333333', repo: '<none>', tag: '<none>', label: project },
+    // Чужой образ без метки.
+    { id: '444444444444', repo: 'postgres', tag: '16' },
+  ];
+  const calls: string[][] = [];
+  const docker: DockerRun = (args) => {
+    calls.push(args);
+    const ok = (stdout = '') => Promise.resolve({ code: 0, stdout, stderr: '' });
+    const [a, b] = args;
+    if (a === 'ps' || (a === 'network' && b === 'ls') || (a === 'volume' && b === 'ls'))
+      return ok();
+    if (a === 'image' && b === 'ls' && args.includes('-q')) {
+      const label = args[args.indexOf('--filter') + 1]!.split('=').at(-1);
+      return ok([...new Set(images.filter((i) => i.label === label).map((i) => i.id))].join('\n'));
+    }
+    if (a === 'image' && b === 'ls')
+      return ok(images.map((i) => `${i.id}\t${i.repo}\t${i.tag}`).join('\n'));
+    if (a === 'image' && b === 'rm') {
+      for (const ref of args.slice(2)) {
+        const byRef = images.findIndex((i) => `${i.repo}:${i.tag}` === ref);
+        if (byRef >= 0) images.splice(byRef, 1);
+        else if (images.filter((i) => i.id === ref).length === 1)
+          images.splice(
+            images.findIndex((i) => i.id === ref),
+            1,
+          );
+        else return Promise.resolve({ code: 1, stdout: '', stderr: 'conflict: ' + ref });
+      }
+      return ok();
+    }
+    return Promise.resolve({ code: 1, stdout: '', stderr: 'unexpected ' + args.join(' ') });
+  };
+  const report = await teardownStateStacks(
+    stateStackScope({ attempts: () => [] }, state, { repositoryIds: ['app'] }),
+    { docker },
+  );
+  assert.ok(report);
+  assert.equal(report.ok, true, report.errors.join('; '));
+  assert.deepEqual(
+    images.map((i) => `${i.repo}:${i.tag}`).sort(),
+    ['app:base', 'app:ready', 'postgres:16'].sort(),
+  );
+  const removed = calls.filter((c) => c[0] === 'image' && c[1] === 'rm').flatMap((c) => c.slice(2));
+  assert.deepEqual(removed.sort(), [`${project}-web:latest`, '333333333333'].sort());
 });
