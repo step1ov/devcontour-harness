@@ -131,7 +131,7 @@ export interface AgentDriveInput {
   brief: { path: string; text: string };
   /** Ответы владельца (`--owner-answers`). */
   answers?: { path: string; text: string };
-  /** База выпуска (`--base`); нет — target ref репозитория. Только при создании цикла. */
+  /** База выпуска (`--base`); нет — target ref репозитория, а без него — текущая ветка репозитория. Только при создании цикла. */
   base?: string;
   /** Решение владельца продолжить после остановки (`--continue-round`). */
   continueRound?: boolean;
@@ -496,6 +496,46 @@ async function agentTeardown(
   };
 }
 
+/**
+ * База нового цикла (alpha.86, A1): явная `--base` — только она (нет —
+ * `NOT_FOUND`); без неё — target ref репозитория, если он есть, иначе
+ * текущая ветка репозитория (HEAD корня, ветка настройки S1): до первого
+ * выпуска цели ещё нет. Выбор пишется в журнал драйвера.
+ */
+async function defaultBase(
+  input: AgentDriveInput,
+  repo: ExecutionPolicy['repositories'][number],
+  repoPath: string,
+): Promise<{ ref: string; sha: string }> {
+  const commit = (ref: string) =>
+    git(repoPath, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`).catch(
+      () => undefined,
+    );
+  const missing = (ref: string) =>
+    new HarnessError('NOT_FOUND', `agent drive: база ${ref} не найдена в ${repo.id}`, [
+      { path: ['--base'], message: ref },
+    ]);
+  if (input.base) {
+    const sha = await commit(input.base);
+    if (!sha) throw missing(input.base);
+    return { ref: input.base, sha };
+  }
+  const target = await commit(repo.targetRef);
+  if (target) {
+    input.onLog?.(`база цикла: ${repo.targetRef} (цель репозитория)`);
+    return { ref: repo.targetRef, sha: target };
+  }
+  const branch = await git(repoPath, 'symbolic-ref', '-q', 'HEAD').catch(() => '');
+  const ref = branch || 'HEAD';
+  const sha = await commit(ref);
+  if (!sha) throw missing(repo.targetRef);
+  input.onLog?.(
+    `база цикла: ${ref} (текущая ветка репозитория ${repo.id}${branch ? '' : ', HEAD отсоединён'}) — цели ${repo.targetRef} ещё нет`,
+  );
+  // Отсоединённый HEAD записывается SHA: имя `HEAD` позже значило бы другое.
+  return { ref: branch || sha, sha };
+}
+
 /** Создать цикл: ветка от базы в отдельном дереве под каталогом состояния. */
 async function createLoop(
   input: AgentDriveInput,
@@ -507,21 +547,7 @@ async function createLoop(
   },
 ): Promise<AgentLoop> {
   const repo = input.policy.repositories[0]!;
-  const baseRef = input.base ?? repo.targetRef;
-  let base: string;
-  try {
-    base = await git(
-      c.repoPath,
-      'rev-parse',
-      '--verify',
-      '--end-of-options',
-      `${baseRef}^{commit}`,
-    );
-  } catch {
-    throw new HarnessError('NOT_FOUND', `agent drive: база ${baseRef} не найдена в ${repo.id}`, [
-      { path: ['--base'], message: baseRef },
-    ]);
-  }
+  const { ref: baseRef, sha: base } = await defaultBase(input, repo, c.repoPath);
   const branch = agentBranch(c.id);
   const exists = await git(c.repoPath, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)
     .then(() => true)

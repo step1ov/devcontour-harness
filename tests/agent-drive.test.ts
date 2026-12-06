@@ -1404,3 +1404,37 @@ test('alpha.85 review A-N3, N5: новые ответы владельца ух�
   assert.match(f.call(1).prompt, /use WebP thumbnails/);
   assert.equal(loop.answersSent, sha256('Q1: use WebP thumbnails.\n'));
 });
+
+test('alpha.86 A1: без --base и без цели — база цикла текущая ветка репозитория (журнал называет выбор), выпуск создаёт цель; явная --base, которой нет, — NOT_FOUND', async () => {
+  const f = fixture();
+  f.git('update-ref', '-d', f.targetRef);
+  f.git('checkout', '-q', '-b', 'harness-setup');
+  writeFileSync(join(f.app, 'setup.txt'), 'setup\n');
+  f.git('add', '-A');
+  f.git('commit', '-qm', 'setup');
+  const setup = f.git('rev-parse', 'HEAD');
+  const data = await f.drive();
+  assert.equal(data.outcome, 'release-done', data.message);
+  const loop = loopOf(f);
+  assert.equal(loop.base, setup);
+  assert.equal(loop.baseRef, 'refs/heads/harness-setup');
+  assert.ok(
+    f.logs.some((l) => /^база цикла: refs\/heads\/harness-setup \(текущая ветка/.test(l)),
+    f.logs.join('\n'),
+  );
+  assert.equal(f.git('rev-parse', f.targetRef), f.git('rev-parse', loop.branch), 'цель создана');
+
+  // Цель есть — база по-прежнему цель, выбор в журнале.
+  const g = fixture();
+  await g.drive();
+  assert.equal(loopOf(g).baseRef, g.targetRef);
+  assert.ok(g.logs.some((l) => l.includes(`база цикла: ${g.targetRef} (цель репозитория)`)));
+
+  // Явная база, которой нет, — отказ, как прежде.
+  const h = fixture();
+  await assert.rejects(
+    h.drive({ base: 'no-such-branch' }),
+    (e: unknown) =>
+      e instanceof HarnessError && e.code === 'NOT_FOUND' && /no-such-branch/.test(e.message),
+  );
+});
