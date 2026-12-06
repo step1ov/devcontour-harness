@@ -373,8 +373,8 @@ export async function reviewRelease(
   const gates = problem() ? releaseGates(ctx, repo, sha, input.signal, stop) : undefined;
   // Обещание ждёт обзор; отказ до ожидания — не «необработанный».
   gates?.catch(() => undefined);
-  // Проход в чистом окружении (alpha.85, R3): после полного прогона (или
-  // сразу, если годный прогон уже есть), параллельно с проходами reviewer.
+  // Проход в чистом окружении (alpha.85, R3): с alpha.86 (A4) — сразу,
+  // параллельно и с полным прогоном, и с проходами reviewer.
   // Начинает его обзор — только после сверки с прежним одобренным раундом
   // (ревью R2-S1): возвращённый прежний раунд прохода не запускает, и в
   // фоне после выхода ничего не остаётся.
@@ -610,9 +610,9 @@ type CleanRun = { sha: string; gates: CleanGateResult[] } | { error: string };
  * чистого набора (`release.cleanEnvGates`, умолчание или запасные сценарии
  * корневого package.json) ещё раз — без переменных harness, DevContour,
  * попытки и портов и без файлов `.env`, но с окружением, объявленным
- * политикой. Идёт после полного прогона (`full`; нет — годный прогон уже
- * есть, тогда сразу), под своим именем проекта compose, параллельно с
- * проходами reviewer. Красный в чистом окружении gate (зелёный в полном
+ * политикой. Идёт сразу (alpha.86, A4), параллельно с полным прогоном
+ * (`full`) и проходами reviewer, под своим именем проекта compose; судится
+ * после полного прогона — только gates, зелёные в нём (или запасные). Красный в чистом окружении gate (зелёный в полном
  * прогоне или запасной) — блокирующая находка, только если тот же gate
  * проходит в чистом окружении на merge-base выпуска (или его там нет);
  * красный и там — заметка «existing, outside the release»; провал по
@@ -634,25 +634,46 @@ async function cleanPass(
     process.stderr.write(
       `harness: release.cleanEnvGates называет gates, которых нет в репозитории ${repo.id}: ${unknown.join(', ')} — проход в чистом окружении их не исполняет\n`,
     );
-  // Полный прогон отказал — раунда не будет, проход не нужен.
-  const full = o.full ? await o.full.catch(() => undefined) : undefined;
-  if (o.full && !full) return { set: [], findings: [], unknown };
   const fallback = await cleanEnvFallbackAt(ctx, repo, o.sha);
   const ids = fallback.length ? fallback.map((g) => g.id) : cleanEnvGatesOf(ctx.policy, repo);
-  if (!ids.length) return { set: [], findings: [], unknown };
+  if (!ids.length) {
+    await o.full?.catch(() => undefined);
+    return { set: [], findings: [], unknown };
+  }
   const started = Date.now();
+  // Предел прохода — от его начала: голова и merge-base, по пределу полного
+  // прогона на каждый; идущий рядом полный прогон может держать ресурсы
+  // аренды — ещё один предел.
+  const signal = withTimeout(o.signal, fullGatesBudgetMs(ctx.policy, repo) * (o.full ? 3 : 2));
+  // Проход на голове начинается сразу, рядом с полным прогоном (alpha.86,
+  // A4), а не после него: его стена больше не на критическом пути раунда.
+  const pending = cleanRun(ctx, repo, fallback, o.sha, ids, signal).catch(
+    (e: unknown): CleanRun => ({ error: e instanceof Error ? e.message : String(e) }),
+  );
+  // Полный прогон отказал — раунда не будет, итог прохода не нужен (его
+  // сигнал уже снят остановкой проходов).
+  const full = o.full ? await o.full.catch(() => undefined) : undefined;
+  if (o.full && !full) {
+    await pending;
+    return { set: [], findings: [], unknown };
+  }
   // Полный прогон этого раунда — его зелёные; годный прежний — все gates.
-  // Красный в полном прогоне gate — уже находка полного прогона: в чистом
-  // окружении он не исполняется (ревью R2-S5), его прежняя находка прохода
+  // Красный в полном прогоне gate — уже находка полного прогона: его итог в
+  // чистом окружении не судится (ревью R2-S5), прежняя находка прохода
   // остаётся как была.
   const green = new Set(full ? full.green : repo.gates.map((g) => g.id));
   const fallbackIds = new Set(fallback.map((g) => g.id));
   const runIds = ids.filter((id) => green.has(id) || fallbackIds.has(id));
+  const ran = await pending;
   if (!runIds.length) return { set: ids, findings: [], unknown };
-  // Предел прохода — от его начала (после полного прогона): голова и
-  // merge-base, по пределу полного прогона на каждый.
-  const signal = withTimeout(o.signal, fullGatesBudgetMs(ctx.policy, repo) * 2);
-  const head = await cleanRun(ctx, repo, fallback, o.sha, runIds, signal);
+  // Итоги gates набора, красных в полном прогоне, — не этого прохода.
+  const head: CleanRun =
+    'error' in ran
+      ? ran
+      : {
+          sha: ran.sha,
+          gates: ran.gates.filter((g) => runIds.includes(g.gate) || !ids.includes(g.gate)),
+        };
   if ('error' in head)
     return {
       set: ids,

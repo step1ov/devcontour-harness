@@ -661,7 +661,7 @@ test('ревью R2-S3: на merge-base gate не исполнен (не про�
     assert.equal(conclusiveFailure({ status }), false, status);
 });
 
-test('ревью R2-S5: итоги прохода в чистом окружении — в кэше по репозиторию, SHA и основанию gate: повтор на том же head и merge-base следующих раундов не исполняются снова; красный в полном прогоне gate в проходе не исполняется', async () => {
+test('ревью R2-S5: итоги прохода в чистом окружении — в кэше по репозиторию, SHA и основанию gate: повтор на том же head и merge-base следующих раундов не исполняются снова; красный в полном прогоне gate в проходе не судится', async () => {
   const f = cleanFixture(false);
   const runs = () => readdirSync(join(f.dir, 'gates-at')).filter((n) => n.startsWith('GA-')).length;
   f.scenario({ reviewer: verdict(true) });
@@ -706,8 +706,13 @@ test('ревью R2-S5: итоги прохода в чистом окружен
   const red = await g.review();
   assert.deepEqual(gateRules(red), ['controller-gate:unit']);
   assert.ok(!red.findings.some((x) => x.rule === 'controller-clean-env:unit'));
-  assert.equal(red.cleanEnv, undefined, 'проход ничего не исполнил');
-  assert.equal(readdirSync(join(g.dir, 'gates-at')).filter((n) => n.startsWith('GA-')).length, 1);
+  assert.equal(
+    red.cleanEnv,
+    undefined,
+    'итог прохода по красному в полном прогоне gate не судится',
+  );
+  // alpha.86 (A4): проход идёт рядом с полным прогоном — исполнен, но не судится.
+  assert.equal(readdirSync(join(g.dir, 'gates-at')).filter((n) => n.startsWith('GA-')).length, 2);
 });
 
 test('ревью R2-S1: одобренный прежний раунд возвращается без прохода в чистом окружении — ни прогона в фоне, ни дерева', async () => {
