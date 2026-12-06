@@ -32,11 +32,19 @@
 //   Dockerfile, документации, тестов и сборки. Переменная только для compose
 //   (её читает entrypoint образа, например пользователь брокера) — не находка.
 //
+// - конфигурация harness (`.harness/**`) и защищённые пути политики — не
+//   места (alpha.86, P20b-1): исправление их не правит. Место семейства в
+//   `.harness/` (стек приёмки, окружение политики), где добавленной
+//   переменной нет, — одна находка на переменную «окружение gates её не
+//   даёт: выпуск работает без неё или она необязательна с безопасным
+//   умолчанием», привязанная к файлу выпуска, который её читает.
+//
 // Выход из ложной находки — тот же, что закрывает настоящую: упомянуть
 // переменную целым словом в месте (хотя бы комментарием, что здесь она не
 // нужна) или убрать её из источника. Отозвать находку controller reviewer
 // не может.
 
+import { HARNESS_PROJECT_DIR } from '../contracts/project.ts';
 import { rawGit } from './review-code.ts';
 
 /** Доля существующих переменных семейства, с которой файл — место семейства. */
@@ -153,12 +161,37 @@ export interface SettingMiss {
   key: string;
   /** Файл-источник, куда переменную добавили. */
   source: string;
-  /** Место семейства, где её нет. */
+  /**
+   * Место семейства, где её нет; у находки окружения gates
+   * (`environment`) — файл выпуска, который её читает.
+   */
   place: string;
   /** Переменных семейства в месте на прошлом head и всего в семействе. */
   matched: number;
   family: number;
+  /**
+   * Находка окружения gates (alpha.86): места семейства в конфигурации
+   * harness (`.harness/**`), где переменной нет.
+   */
+  environment?: string[];
 }
+
+/** Путь внутри одного из путей `paths` (каталог — с `/` на конце или без). */
+const within = (path: string, paths: readonly string[]) =>
+  paths.some((p) => {
+    const dir = p.replace(/^\.\//, '').replace(/\/+$/, '');
+    return !!dir && dir !== '.' && (path === dir || path.startsWith(dir + '/'));
+  });
+
+/** Конфигурация harness (`.harness/**`): окружение gates, не место выпуска. */
+export const harnessConfigPath = (path: string) => within(path, [HARNESS_PROJECT_DIR]);
+
+/**
+ * Не место для исправления выпуска (alpha.86, P20b-1): конфигурация harness
+ * или защищённый путь политики.
+ */
+export const guardedSettingPlace = (path: string, protectedPaths: readonly string[] = []) =>
+  harnessConfigPath(path) || within(path, protectedPaths);
 
 const show = (repo: string, rev: string, path: string) =>
   rawGit(repo, ['show', `${rev}:${path}`]).then(
@@ -247,6 +280,15 @@ async function productReadKeys(
   rev: string,
   keys: readonly string[],
 ): Promise<Set<string>> {
+  return new Set((await productReaders(repo, rev, keys)).keys());
+}
+
+/** Файлы кода продукта на `rev`, которые читают переменные `keys` (по переменной, по порядку). */
+async function productReaders(
+  repo: string,
+  rev: string,
+  keys: readonly string[],
+): Promise<Map<string, string[]>> {
   // Вариант с `_` — без учёта регистра (ключ — нижний регистр), из одного
   // слова — точно.
   const mapped = new Map<string, string[]>();
@@ -256,20 +298,22 @@ async function productReadKeys(
       const [map, key] = v.includes('_') ? [mapped, v.toLowerCase()] : [exact, v];
       map.set(key, [...(map.get(key) ?? []), k]);
     }
-  const read = new Set<string>();
+  const read = new Map<string, Set<string>>();
   const collect = (
     found: Map<string, Set<string>>,
     lookup: (m: string) => string[] | undefined,
   ) => {
     for (const [path, set] of found)
-      if (productCodeFile(path)) for (const m of set) for (const k of lookup(m) ?? []) read.add(k);
+      if (productCodeFile(path))
+        for (const m of set)
+          for (const k of lookup(m) ?? []) read.set(k, (read.get(k) ?? new Set()).add(path));
   };
   if (mapped.size)
     collect(await grepKeys(repo, rev, [...mapped.keys()], [], true), (m) =>
       mapped.get(m.toLowerCase()),
     );
   if (exact.size) collect(await grepKeys(repo, rev, [...exact.keys()]), (m) => exact.get(m));
-  return read;
+  return new Map([...read].map(([k, paths]) => [k, [...paths].sort()]));
 }
 
 /**
@@ -281,26 +325,35 @@ export async function settingMisses(
   repo: string,
   from: string,
   head: string,
+  options: {
+    /** Защищённые пути политики: не места (alpha.86). */
+    protectedPaths?: readonly string[];
+    /** Файлы выпуска: файл-читатель находки окружения gates — сперва из них. */
+    releaseFiles?: readonly string[];
+  } = {},
 ): Promise<SettingMiss[]> {
-  let changed: string[];
+  let delta: string[];
   try {
-    changed = (await rawGit(repo, ['diff', '--name-only', '-z', '--no-renames', from, head]))
+    delta = (await rawGit(repo, ['diff', '--name-only', '-z', '--no-renames', from, head]))
       .toString('utf8')
       .split('\0')
-      .filter((n) => n && (isEnvExample(n) || isComposeFile(n)));
+      .filter(Boolean);
   } catch {
     return [];
   }
+  const changed = delta.filter((n) => isEnvExample(n) || isComposeFile(n));
   const misses: SettingMiss[] = [];
-  /** Переменные, которые читает код продукта на head (alpha.85), по запросу. */
-  const readCache = new Map<string, boolean>();
+  /** Окружение gates без переменной (alpha.86): переменная → источник и места harness. */
+  const environment = new Map<string, { source: string; places: Set<string> }>();
+  /** Файлы кода продукта, которые читают переменную на head (alpha.85), по запросу. */
+  const readCache = new Map<string, string[]>();
   const productReads = async (keys: string[]) => {
     const unknown = keys.filter((k) => !readCache.has(k));
     if (unknown.length) {
-      const read = await productReadKeys(repo, head, unknown);
-      for (const k of unknown) readCache.set(k, read.has(k));
+      const read = await productReaders(repo, head, unknown);
+      for (const k of unknown) readCache.set(k, read.get(k) ?? []);
     }
-    return keys.filter((k) => readCache.get(k));
+    return keys.filter((k) => readCache.get(k)?.length);
   };
   for (const source of changed) {
     const [before, after] = await Promise.all([show(repo, from, source), show(repo, head, source)]);
@@ -336,7 +389,16 @@ export async function settingMisses(
       // Место удалено на head — пропуск.
       if ((await show(repo, head, place.path)) === undefined) continue;
       for (const key of added)
-        if (!present.get(place.path)?.has(key))
+        if (!present.get(place.path)?.has(key)) {
+          // Конфигурация harness — окружение gates (alpha.86): одна находка
+          // на переменную, у файла выпуска; прочий защищённый путь — не место.
+          if (harnessConfigPath(place.path)) {
+            const env = environment.get(key) ?? { source, places: new Set<string>() };
+            env.places.add(place.path);
+            environment.set(key, env);
+            continue;
+          }
+          if (guardedSettingPlace(place.path, options.protectedPaths)) continue;
           misses.push({
             key,
             source,
@@ -344,18 +406,54 @@ export async function settingMisses(
             matched: place.matched,
             family: old.size,
           });
+        }
     }
+  }
+  const release = new Set([...(options.releaseFiles ?? []), ...delta]);
+  for (const [key, env] of [...environment].sort(([a], [b]) => a.localeCompare(b))) {
+    const readers = (readCache.get(key) ?? []).filter(
+      (p) => !guardedSettingPlace(p, options.protectedPaths),
+    );
+    // Файл выпуска, который читает переменную; иначе — первый читатель.
+    const reader = readers.find((p) => release.has(p)) ?? readers[0];
+    if (!reader) continue;
+    const places = [...env.places].sort();
+    misses.push({
+      key,
+      source: env.source,
+      place: reader,
+      matched: 0,
+      family: 0,
+      environment: places,
+    });
   }
   return misses;
 }
 
+/** Начало текста находки окружения gates (alpha.86). */
+export const GATES_ENVIRONMENT_TEXT = 'The gates environment does not provide';
+
 /** Текст находки пропуска; источник читает `settingMissSource` при пересверке. */
 export const settingMissMessage = (m: SettingMiss) =>
-  `Setting ${m.key} was added since the previous release round to ${m.source}, but ${m.place} does not mention it, although that file lists ${m.matched} of the ${m.family} settings ${m.source} had before (a place of the same settings family: environment example, config schema, environment generator or setup doc). Add ${m.key} to ${m.place} too, or drop it from ${m.source}. (Mechanical check by the controller, no model call.)`;
+  m.environment
+    ? `${GATES_ENVIRONMENT_TEXT} ${m.key}: the harness configuration ${m.environment.join(', ')} does not set it. ${m.place} reads ${m.key}, which was added since the previous release round to ${m.source}. The release must work without it, or make it optional with a safe default; the harness configuration and protected paths are not places this release updates. (Mechanical check by the controller, no model call.)`
+    : `Setting ${m.key} was added since the previous release round to ${m.source}, but ${m.place} does not mention it, although that file lists ${m.matched} of the ${m.family} settings ${m.source} had before (a place of the same settings family: environment example, config schema, environment generator or setup doc). Add ${m.key} to ${m.place} too, or drop it from ${m.source}. (Mechanical check by the controller, no model call.)`;
 
 /** Источник из текста находки пропуска (`settingMissMessage`). */
 export const settingMissSource = (message: string) =>
-  /was added since the previous release round to (.+?), but /.exec(message)?.[1];
+  (message.startsWith(GATES_ENVIRONMENT_TEXT)
+    ? /was added since the previous release round to (.+?)\. The release must /
+    : /was added since the previous release round to (.+?), but /
+  ).exec(message)?.[1];
+
+/** Места конфигурации harness из текста находки окружения gates; иная находка — undefined. */
+export const settingMissEnvironment = (message: string) =>
+  message.startsWith(GATES_ENVIRONMENT_TEXT)
+    ? /: the harness configuration (.+?) does not set it\. /
+        .exec(message)?.[1]
+        ?.split(', ')
+        .filter(Boolean)
+    : undefined;
 
 /**
  * Прежняя находка пропуска ещё держится: переменная есть в источнике на head
@@ -369,11 +467,39 @@ export async function settingMissOpen(
   key: string,
   place: string,
   source: string | undefined,
+  options: {
+    /** Защищённые пути политики (alpha.86): находка о таком месте закрыта. */
+    protectedPaths?: readonly string[];
+    /** Места harness находки окружения gates (`settingMissEnvironment`). */
+    environment?: readonly string[];
+  } = {},
 ): Promise<{ open: true } | { open: false; basis: string }> {
+  const word = new RegExp(`(?<![A-Za-z0-9_])${key}(?![A-Za-z0-9_])`);
+  if (options.environment) {
+    // Находка окружения gates (alpha.86): закрыта, когда выпуск больше не
+    // добавляет или не читает переменную, или окружение gates её даёт.
+    if (source) {
+      const src = await show(repo, head, source);
+      const keys = src === undefined ? undefined : settingKeys(source, src);
+      if (!keys?.has(key)) return { open: false, basis: `${key} is no longer set in ${source}` };
+    }
+    if (!(await productReadKeys(repo, head, [key])).has(key))
+      return { open: false, basis: `${key} is not read by product code at head` };
+    const texts = await Promise.all(options.environment.map((p) => show(repo, head, p)));
+    if (texts.every((t) => t === undefined || word.test(t)))
+      return { open: false, basis: `the gates environment provides ${key} at head` };
+    return { open: true };
+  }
+  // Конфигурация harness и защищённый путь — не место (alpha.86, P20b-1):
+  // прежняя такая находка закрыта.
+  if (guardedSettingPlace(place, options.protectedPaths))
+    return {
+      open: false,
+      basis: `${place} is the harness configuration or a protected path, not a place this release updates`,
+    };
   const text = await show(repo, head, place);
   if (text === undefined) return { open: false, basis: `${place} no longer exists at head` };
-  if (new RegExp(`(?<![A-Za-z0-9_])${key}(?![A-Za-z0-9_])`).test(text))
-    return { open: false, basis: `${key} is present in ${place} at head` };
+  if (word.test(text)) return { open: false, basis: `${key} is present in ${place} at head` };
   if (source) {
     const src = await show(repo, head, source);
     const keys = src === undefined ? undefined : settingKeys(source, src);

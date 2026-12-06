@@ -574,6 +574,8 @@ test('H3-01: прежние команды и схемы их данных не 
       if ('works' in o && 'control' in o) delete o.agent;
       // Удержанные корнем gates у находки ревью (0.1.0-alpha.85).
       if ('openedIn' in o && 'changedIn' in o && 'basis' in o) delete o.heldBack;
+      // Общая причина находок ревью выпуска (0.1.0-alpha.86).
+      if ('openedIn' in o && 'changedIn' in o && 'basis' in o) delete o.rootCause;
       if ('state' in o && 'restartBy' in o && 'planReviews' in o) {
         delete o.ready;
         delete o.heldByQuestion;
