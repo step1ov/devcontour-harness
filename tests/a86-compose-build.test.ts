@@ -135,3 +135,41 @@ test('alpha.86 C3: doctor предупреждает о шаге compose build �
   );
   assert.ok(!(quiet.warnings ?? []).some((w) => w.startsWith('compose-build-per-run')));
 });
+
+test('ревью a86 N6: сборка — по подкоманде compose, не по подстроке; env-up — любым путём к harness; общий lifecycle политики — в checkout репозитория', () => {
+  // `--profile build up` — подъём, не сборка; `up --build` и `build` после глобальных флагов — сборка.
+  const profile = project(
+    { [file]: PREBUILT },
+    { setup: [['docker', 'compose', '--profile', 'build', '-f', file, 'up', '-d']] },
+  );
+  assert.deepEqual(composeBuildWarnings(profile.policy, profile.root), []);
+  const flagged = project(
+    { [file]: PREBUILT },
+    { setup: [['docker', 'compose', '-p', 'x', '--env-file', '.env', 'build']] },
+  );
+  assert.equal(composeBuildWarnings(flagged.policy, flagged.root).length, 1);
+  // env-up через npx, через node и путь к пакету — файл compose шага найден.
+  for (const command of [
+    ['npx', 'harness', 'env-up', '--file', file],
+    ['npx', 'devcontour-harness@0.1.0-alpha.86', 'env-up', '--file', file],
+    ['node', '/opt/node_modules/devcontour-harness/dist/cli.js', 'env-up', '--file', file],
+  ]) {
+    const p = project({ [file]: BUILT }, { ready: [command] });
+    assert.deepEqual(composeFilesOf(p.policy, p.root), [join(p.repo, file)], command.join(' '));
+    assert.equal(composeBuildWarnings(p.policy, p.root).length, 1, command.join(' '));
+  }
+  // Общий lifecycle политики: шаги идут в checkout репозитория, файл — там же.
+  const shared = project({ [file]: BUILT }, {});
+  const policy = {
+    ...shared.policy,
+    lifecycle: {
+      setup: [{ id: 'up', command: ['harness', 'env-up', '--file', file], timeoutMs: 60_000 }],
+      ready: [],
+      teardown: [],
+    },
+    repositories: shared.policy.repositories.map((r) => ({ ...r, lifecycle: undefined })),
+  } as typeof shared.policy;
+  const warnings = composeBuildWarnings(policy, shared.root);
+  assert.equal(warnings.length, 1, warnings.join('\n'));
+  assert.match(warnings[0]!, /^compose-build-per-run app\/\.harness\/compose\.acceptance\.yml/);
+});

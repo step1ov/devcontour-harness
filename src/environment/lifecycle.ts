@@ -388,12 +388,23 @@ export async function runSteps(
 ) {
   await mkdir(dir, { recursive: true });
   const stage = basename(dir);
+  /**
+   * Исход первого запуска шага, который может повториться (ревью a86 N3):
+   * выдаётся не сразу, а когда ясно, начался ли повтор, — помеченным
+   * `retried` перед повтором или без метки, если повтора не будет.
+   */
+  let held: StepOutcome | undefined;
+  const emitHeld = (retried: boolean) => {
+    const outcome = held;
+    held = undefined;
+    if (outcome) execution.onStep?.(retried ? { ...outcome, retried: true as const } : outcome);
+  };
   /** Один запуск шага: отказ — ошибка (не брошена); отказ запуска — бросок. */
   const once = async (
     step: Step,
     argv: string[],
     env: NodeJS.ProcessEnv,
-    retried: boolean,
+    hold: boolean,
   ): Promise<Error | undefined> => {
     const started = Date.now();
     let result: Awaited<ReturnType<typeof command>>;
@@ -433,7 +444,7 @@ export async function runSteps(
     const tail = failed
       ? maskedTail(result.stdout, result.stderr, execution.redact, STEP_TAIL_LIMIT)
       : '';
-    execution.onStep?.({
+    const outcome: StepOutcome = {
       stage,
       id: step.id,
       durationMs: Date.now() - started,
@@ -446,8 +457,9 @@ export async function runSteps(
       ...(tail ? { tail } : {}),
       ...(registry ? { registryFailure: execution.redact(registry) } : {}),
       ...(leftovers ? { warning: execution.redact(leftovers).slice(0, 2000) } : {}),
-      ...(failed && retried && !signal.aborted ? { retried: true as const } : {}),
-    });
+    };
+    if (failed && hold && !signal.aborted) held = outcome;
+    else execution.onStep?.(outcome);
     if (!failed) return undefined;
     const message =
       `Шаг ${step.id}: exit=${result.code}; timeout=${result.timedOut}` +
@@ -483,7 +495,10 @@ export async function runSteps(
         : undefined;
     const first = await once(step, step.command, execution.env, !!retry);
     if (!first) continue;
-    if (!retry || signal.aborted) throw first;
+    if (!retry || signal.aborted) {
+      emitHeld(false);
+      throw first;
+    }
     // Повтор (A2): пауза, затем та же команда или сборка по одной службе.
     await new Promise<void>((done) => {
       const timer = setTimeout(done, retry.backoffMs);
@@ -496,7 +511,12 @@ export async function runSteps(
         { once: true },
       );
     });
-    if (signal.aborted) throw first;
+    // Пауза прервана — повтора нет: первый провал выдаётся без метки и
+    // остаётся в упавших шагах и receipt.
+    if (signal.aborted) {
+      emitHeld(false);
+      throw first;
+    }
     const env = {
       ...execution.env,
       COMPOSE_PARALLEL_LIMIT: execution.env.COMPOSE_PARALLEL_LIMIT ?? '1',
@@ -505,8 +525,17 @@ export async function runSteps(
     const services = build
       ? build.services.length
         ? build.services
-        : await composeServices(build.head, cwd, env, signal)
+        : await composeServices(build.head, cwd, env, signal).catch((error: unknown) => {
+            emitHeld(false);
+            throw error;
+          })
       : undefined;
+    if (signal.aborted) {
+      emitHeld(false);
+      throw first;
+    }
+    // Повтор начинается: первый провал — повторённый.
+    emitHeld(true);
     let again: Error | undefined;
     if (build && services?.length) {
       for (const service of services) {

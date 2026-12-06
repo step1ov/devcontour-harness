@@ -204,9 +204,13 @@ test('alpha.86 A2: повтор тоже упал — отказ называе�
   );
   assert.equal(runs(), 4);
 
-  // Отмена во время паузы — без повтора, прежний провал.
+  // Отмена во время паузы — без повтора, прежний провал. Исход первого
+  // запуска (ревью a86 N3) не помечен повторённым: повтора не было, провал
+  // остаётся в упавших шагах.
   const abort = new AbortController();
   const slow = env();
+  const seen: StepOutcome[] = [];
+  slow.onStep = (step) => seen.push(step);
   slow.setupRetry = { backoffMs: 60_000 };
   const pending = runSteps([failing], dir, join(dir, 'setup'), slow, abort.signal);
   setTimeout(() => abort.abort(new Error('stop')), 300);
@@ -216,4 +220,24 @@ test('alpha.86 A2: повтор тоже упал — отказ называе�
   );
   assert.match(stopped.message, /^Шаг env-up: exit=3/);
   assert.equal(runs(), 5);
+  assert.deepEqual(
+    seen.map((x) => [x.id, x.ok, x.retried ?? false]),
+    [['env-up', false, false]],
+  );
+
+  // Повтор начался — первый провал помечен повторённым, повтор — нет.
+  const marked = env();
+  const steps: StepOutcome[] = [];
+  marked.onStep = (step) => steps.push(step);
+  marked.setupRetry = { backoffMs: 10 };
+  await assert.rejects(
+    runSteps([failing], dir, join(dir, 'setup'), marked, new AbortController().signal),
+  );
+  assert.deepEqual(
+    steps.map((x) => [x.id, x.ok, x.retried ?? false]),
+    [
+      ['env-up', false, true],
+      ['env-up.retry', false, false],
+    ],
+  );
 });
