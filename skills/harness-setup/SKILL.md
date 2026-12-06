@@ -59,7 +59,33 @@ In light mode:
 - when production routes through a gateway (Caddy, nginx), run gates
   through the project's gateway service (`repositories[].gateway`) and
   declare the production routing files in `release.topology`
-  (`<pkg>/docs/release-review.md`);
+  (`<pkg>/docs/release-review.md`). The gateway runs from a ready image
+  with the project's routing file mounted; this does not mean building the
+  production images of the product;
+- **the acceptance stack runs from ready images; the product runs from the
+  checkout.** Every attempt and every gates run (gates, the
+  clean-environment pass, smoke) gets its own compose project name. So a
+  compose service with `build:` and no `image:`, or a step
+  `docker compose build` or `docker compose up --build` in `setup`/`ready`,
+  rebuilds the product images on **every** run: minutes per run, a
+  dependency on the package registry (a lockfile change invalidates the
+  install layer of every image) and `hx-*` images on disk. Do not mirror the
+  production compose file with its `build:` services as the acceptance
+  stack; `doctor` warns `compose-build-per-run` for a lifecycle that builds
+  images on every run. Choose in this order and write the choice in the
+  setup report:
+  1. the project's development compose (backing services: database, object
+     storage, broker, image proxy, gateway) from pulled or local images
+     (`image:` with a tag; drop `build:` from the mirrored services), and
+     the product's own processes started by the gates and test helpers from
+     the checkout's build — the build gates already produce it;
+  2. an image the project builds once (a local base or tool image): build
+     it during setup and reference it by tag (`image:` with
+     `pull_policy: never`); never rebuild it in `lifecycle`;
+  3. product images built per run only when the release itself must be
+     verified as images (it changes a Dockerfile or deployment files) and
+     no host path exists: then in one gate, not in `setup`/`ready`, and
+     report the cost;
 - browser checks run as ordinary gates (`ui: {type: "browser"}`,
   `<pkg>/docs/ui-gates.md`); no external browser controller is needed;
 - infra tasks, `infra.paths` and `gateChanges` (below) are **not
@@ -83,8 +109,10 @@ In light mode:
   this version (`<pkg>/docs/ui-gates.md`);
 - **pre-warm tools during setup** so gates run offline and fast: install the
   pinned Playwright browser (`pnpm exec playwright install chromium`), pull
-  or build the compose images (`docker compose pull`/`build`), fill the
-  dependency store (`smoke`); report sizes and times in the setup report;
+  the compose images (`docker compose pull`) or build the once-built ones
+  by tag (above), fill the dependency store (`smoke`); report sizes and
+  times in the setup report. A pre-warm is a one-time setup command, not a
+  `lifecycle` step;
 - in the project's compose files: publish ports from `attemptEnv` variables
   (or `127.0.0.1::<port>`), give every service a real healthcheck, and guard
   a RabbitMQ `rabbitmq-diagnostics` healthcheck on the Erlang cookie file
@@ -452,7 +480,9 @@ check, when it fails.
 **Services.** When gates need a database or another service, ask before
 using Docker. With a yes, copy `<pkg>/examples/turbo-starter/harness/`
 (`compose-bridge.mjs`, `compose.acceptance.yml`, `env/`) into `.harness/`,
-adapt the compose model to the project and add `repositories[0].lifecycle`
+adapt the compose model to the project (backing services from ready images,
+the product from the checkout — see «the acceptance stack runs from ready
+images» above) and add `repositories[0].lifecycle`
 (setup, ready, teardown) and the secret names as in
 `<pkg>/docs/turbo-starter.md`; gates that need the service run through
 `node .harness/compose-bridge.mjs exec -- <command>`. Changes to the bridge

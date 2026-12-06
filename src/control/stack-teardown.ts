@@ -24,7 +24,19 @@
 // идущим драйвером и каталоги репозиториев политики не трогаются. Образы — только
 // с меткой проекта или, для имени harness (`hx-*`, уникально по хэшу),
 // с репозиторием `<проект>-…`. Отказ docker — в `errors`, без исключения.
+//
+// Прогоны проверок состояния (0.1.0-alpha.86): `gates-at` (gates выпуска,
+// проход чистого окружения) и smoke жизненного цикла (`LS-*`) поднимают
+// стек под своим проектом `composeProjectName(<id прогона>, <репозиторий>)`;
+// их env-down снимает контейнеры, сети и тома, но не образы, которые собрал
+// `compose build`. Имена этих проектов выводятся из каталогов прогонов
+// `<состояние>/gates-at/<id>` и входят в область: при уборке снимаются их
+// образы (по ссылке `<репозиторий>:<тег>` — образ с тем же содержимым у
+// чужого проекта остаётся под своим тегом; кэш сборки не трогается).
+// Прогон без итога, изменённый недавно, или прогон при идущем драйвере
+// другого цикла считается идущим и не трогается.
 
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { type ExecutionView } from '../contracts/index.ts';
 import { composeProjectName } from '../environment/attempt-ports.ts';
@@ -45,6 +57,11 @@ export interface StackTeardownScope {
   keepProjects?: string[];
   /** Рабочие деревья идущих попыток: стеки из них не трогаются. */
   keepDirs?: string[];
+  /**
+   * Проекты идущих прогонов проверок состояния (`gates-at`, smoke): не
+   * трогаются, но уборку остального не откладывают.
+   */
+  liveProjects?: string[];
 }
 
 export interface StackTeardownProject {
@@ -81,6 +98,75 @@ export const policyRepositoryPaths = (
 ): string[] =>
   policy.repositories.map((r) => (isAbsolute(r.path) ? r.path : resolve(baseDir, r.path)));
 
+/** Каталог прогона проверок: `GA-<uuid>`, `LS-<uuid>` и проходы smoke `LS-<uuid>-<суффикс>`. */
+const RUN_DIR =
+  /^(?:GA|LS)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:-[a-z0-9-]{1,40})?$/;
+/** Итоги прогона: `harness gates` / smoke (`result.json`), проход чистого окружения. */
+const RUN_RESULTS = ['result.json', 'clean-env.json'];
+/** Прогон без итога, менявшийся позже этого срока, считается идущим. */
+export const RUN_LIVE_MS = 15 * 60 * 1000;
+
+/**
+ * Проекты compose прогонов проверок этого состояния (`<состояние>/gates-at`):
+ * `composeProjectName(<id>, <репозиторий>)` для репозиториев политики
+ * (`repositoryIds`) и репозитория из итога прогона. `live` — проекты
+ * прогонов без итога, менявшихся за `RUN_LIVE_MS` (или всех без итога, если
+ * `busy`: идёт драйвер другого цикла этого состояния).
+ */
+export function stateRunProjects(
+  stateDir: string,
+  options: { repositoryIds?: readonly string[]; busy?: boolean; now?: number } = {},
+): { projects: string[]; live: string[] } {
+  const root = join(stateDir, 'gates-at');
+  const now = options.now ?? Date.now();
+  const out = { projects: new Set<string>(), live: new Set<string>() };
+  let names: string[];
+  try {
+    names = readdirSync(root).filter((n) => RUN_DIR.test(n));
+  } catch {
+    return { projects: [], live: [] };
+  }
+  const mtime = (path: string) => {
+    try {
+      return statSync(path).mtimeMs;
+    } catch {
+      return 0;
+    }
+  };
+  for (const name of names) {
+    const dir = join(root, name);
+    // Проход smoke (`LS-<uuid>-<суффикс>`) итога не пишет: итог — у его smoke.
+    const owner = /^LS-/.test(name) ? join(root, name.slice(0, 39)) : dir;
+    const ids = new Set(options.repositoryIds ?? []);
+    let finished = false;
+    for (const file of RUN_RESULTS)
+      for (const at of new Set([dir, owner])) {
+        let raw: string;
+        try {
+          raw = readFileSync(join(at, file), 'utf8');
+        } catch {
+          continue;
+        }
+        finished = true;
+        try {
+          const data = (JSON.parse(raw) as { data?: { repositoryId?: unknown } }).data;
+          if (typeof data?.repositoryId === 'string' && data.repositoryId)
+            ids.add(data.repositoryId);
+        } catch {
+          /* Итог есть, но не разобран: репозитории — из политики. */
+        }
+      }
+    const changed = Math.max(
+      mtime(dir),
+      mtime(join(dir, 'artifacts')),
+      mtime(join(dir, 'artifacts', 'environment')),
+    );
+    const live = !finished && (options.busy || now - changed < RUN_LIVE_MS);
+    for (const id of ids) (live ? out.live : out.projects).add(composeProjectName(name, id));
+  }
+  return { projects: [...out.projects], live: [...out.live] };
+}
+
 /**
  * Корни и имена проектов этого состояния по виду состояния. Не трогаются:
  * идущие попытки, деревья циклов agent с идущим драйвером (кроме `loop` —
@@ -94,7 +180,13 @@ export const policyRepositoryPaths = (
 export function stateStackScope(
   view: Pick<ExecutionView, 'attempts'>,
   stateDir: string,
-  options: { repositories?: readonly string[]; loop?: string } = {},
+  options: {
+    repositories?: readonly string[];
+    /** Id репозиториев политики: имена проектов прогонов проверок (alpha.86). */
+    repositoryIds?: readonly string[];
+    loop?: string;
+    now?: number;
+  } = {},
 ) {
   const attempts = view.attempts();
   const active = attempts.filter((a) => a.status === 'active');
@@ -103,6 +195,11 @@ export function stateStackScope(
   );
   const busy = loops.filter((l) => l.id !== options.loop && driveRunning(stateDir, l.id));
   const repoIsState = (options.repositories ?? []).some((r) => norm(r) === norm(stateDir));
+  const runs = stateRunProjects(stateDir, {
+    ...(options.repositoryIds ? { repositoryIds: options.repositoryIds } : {}),
+    busy: busy.length > 0,
+    ...(options.now !== undefined ? { now: options.now } : {}),
+  });
   return {
     roots: [
       repoIsState ? agentRoot(stateDir) : stateDir,
@@ -112,7 +209,9 @@ export function stateStackScope(
     projects: [
       ...attempts.map((a) => composeProjectName(a.id, a.repositoryId)),
       ...loops.filter((l) => !busy.includes(l)).map((l) => agentProjectName(stateDir, l.id)),
+      ...runs.projects,
     ],
+    liveProjects: runs.live,
     keepProjects: active.map((a) => composeProjectName(a.id, a.repositoryId)),
     keepDirs: [
       ...active.flatMap((a) => (a.worktree ? [a.worktree] : [])),
@@ -151,7 +250,7 @@ export async function teardownStacks(
   const roots = [...new Set(scope.roots.filter(Boolean).map(norm))];
   const keepDirs = (scope.keepDirs ?? []).map(norm);
   const known = new Set(scope.projects);
-  const keep = new Set(scope.keepProjects ?? []);
+  const keep = new Set([...(scope.keepProjects ?? []), ...(scope.liveProjects ?? [])]);
   // Самый вложенный каталог решает: каталог состояния внутри репозитория —
   // свой, дерево идущего цикла внутри каталога состояния — нетронутое.
   // Каталог keep, совпавший с корнем, держит только стек, запущенный ровно
@@ -220,7 +319,7 @@ export async function teardownStacks(
   };
   const networks = await labelled('network');
   const volumes = await labelled('volume');
-  const imageList = await run(['image', 'ls', '--format', '{{.ID}}\t{{.Repository}}']);
+  const imageList = await run(['image', 'ls', '--format', '{{.ID}}\t{{.Repository}}\t{{.Tag}}']);
   const images = imageList.code === 0 ? lines(imageList.stdout) : [];
   if (imageList.code !== 0) fail('docker image ls', imageList.stderr);
 
@@ -282,13 +381,19 @@ export async function teardownStacks(
         for (const id of tagged.stdout.split('\n').map((l) => l.trim()))
           if (/^[0-9a-f]{6,64}$/.test(id)) ids.add(id);
       // Имя harness уникально (хэш попытки): образы `<проект>-<сервис>` — его.
+      // Снимается ссылка `<репозиторий>:<тег>`, а не id: прогоны с одинаковым
+      // содержимым делят id образа, и `image rm <id>` с чужим тегом — отказ
+      // (или, с -f, удаление чужого тега). Без тега — id.
+      const refs = new Set<string>();
       if (/^hx-[a-z0-9_-]+$/.test(project))
-        for (const [id = '', repo = ''] of images)
+        for (const [id = '', repo = '', tag = ''] of images)
           if (/^[0-9a-f]{6,64}$/.test(id) && (repo === project || repo.startsWith(project + '-')))
-            ids.add(id);
-      if (ids.size) {
-        const r = await run(['image', 'rm', ...ids], 120_000);
-        if (r.code === 0) entry.images = ids.size;
+            if (tag && tag !== '<none>' && /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(tag))
+              refs.add(`${repo}:${tag}`);
+            else ids.add(id);
+      if (ids.size || refs.size) {
+        const r = await run(['image', 'rm', ...refs, ...ids], 120_000);
+        if (r.code === 0) entry.images = ids.size + refs.size;
         else fail(`docker image rm (${project})`, r.stderr);
       }
     }
