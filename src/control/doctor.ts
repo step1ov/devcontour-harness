@@ -37,7 +37,7 @@ import { securityProbe, securityTierOf } from '../environment/security-tier.ts';
 import { credentialPaths, isolationSupport } from '../environment/isolation.ts';
 import { chooseCheckoutRoot } from '../environment/checkout-root.ts';
 import { inspectPort, PORT_ADVICE } from '../environment/port-probe.ts';
-import { composeChecks } from '../environment/compose-check.ts';
+import { composeBuildWarnings, composeChecks } from '../environment/compose-check.ts';
 import { leadSandboxCheck, type LeadSandboxProbe } from '../environment/lead-sandbox.ts';
 import { defaultResourceDatabase, ResourcePool, resourceKey } from '../environment/resources.ts';
 import { HARNESS_VERSION } from '../package.ts';
@@ -358,6 +358,8 @@ export async function doctor(
     const compose = composeChecks(policy, composeBase);
     problems.push(...compose.problems);
     notes.push(...compose.notes);
+    // Сборка образов на каждый прогон gates и попытки (alpha.86) — предупреждение.
+    warnings.push(...composeBuildWarnings(policy, composeBase));
   }
   const models = policy ? policyModels(policy) : [];
   if (policy) warnings.push(...codexModelWarnings(models));
