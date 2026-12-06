@@ -155,6 +155,13 @@ export const controllerTemp = {
   },
 };
 
+/**
+ * Метка процесса прогона проверок (`<состояние>/gates-at/<id>`, ревью a86
+ * S3): pid процесса, который исполняет прогон; пишется при начале, снимается
+ * в конце. Уборка стеков считает прогон идущим, пока этот процесс жив.
+ */
+export const RUN_PID_MARKER = '.hx-run.pid';
+
 /** Жив ли процесс: сигнал 0 (EPERM — процесс есть, но чужой). */
 export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -406,6 +413,12 @@ export async function sweepControllerTemp(
  * драйвера), и уборка того же состояния видела его как `current` с живой
  * меткой — корень оставался. Корень другого состояния не отпускается.
  */
+// Состояние модуля сбрасывается для всего процесса (ревью a86 N5): после
+// release любой дальнейший код того же процесса (библиотека, тесты, CLI,
+// работающий дальше) получает умолчания `/tmp`, а прежний корень уборка уже
+// могла убрать. Сейчас это безопасно: release зовёт только драйвер на выходе.
+// Если корень станут держать другие пользователи процесса, release должен
+// сначала проверять, что их нет.
 export function releaseControllerTemp(stateDir: string): boolean {
   if (!root || !rootState || resolve(rootState) !== resolve(stateDir)) return false;
   for (const file of [...ownMarks])
