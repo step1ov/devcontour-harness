@@ -1441,7 +1441,7 @@ test('alpha.86 A1: без --base и без цели — база цикла те
   );
 });
 
-test('alpha.86 A5: приросты ходов продолженной сессии — накопленный итог вычитается (данные пилота: 5 ходов одной нити codex)', async () => {
+test('alpha.86 A5: приросты ходов продолженной сессии — накопленный итог вычитается (эталонный случай: 5 ходов одной нити codex)', async () => {
   const { turnUsageIncrements, argvModel } = await import('../src/control/agent.ts');
   const u = (input: number, cached: number, output: number) => ({
     inputTokens: input,
@@ -1504,7 +1504,7 @@ test('alpha.86 A5: замеры цикла — токены агента при�
       : { reviewer: closing(open) };
   f.steps([
     { files: { 'src/photos.js': 'export const photos = [];\n' } },
-    { files: { 'src/photos.js': 'export const photos = [{ alt: "tea" }];\n' } },
+    { files: { 'src/photos.js': 'export const photos = [{ alt: "item" }];\n' } },
   ]);
   const data = await f.drive({
     agent: [process.execPath, fakeAgent, 'exec', '--json', '--model', 'gpt-fixture', '-'],
@@ -1532,7 +1532,7 @@ test('alpha.86 A5: замеры цикла — токены агента при�
       : { reviewer: closing(open) };
   g.steps([
     { files: { 'src/photos.js': 'export const photos = [];\n' } },
-    { files: { 'src/photos.js': 'export const photos = [{ alt: "tea" }];\n' } },
+    { files: { 'src/photos.js': 'export const photos = [{ alt: "item" }];\n' } },
   ]);
   const d2 = await g.drive();
   assert.equal(d2.outcome, 'release-done', d2.message);
