@@ -1976,6 +1976,7 @@ export async function driveLead(input: DriveInput): Promise<DriveData> {
       const scope = readState(input.stateDir, (view) =>
         stateStackScope(view, resolve(input.stateDir), {
           repositories: policyRepositoryPaths(input.policy, input.baseDir),
+          repositoryIds: input.policy.repositories.map((r) => r.id),
         }),
       );
       if (scope)

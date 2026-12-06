@@ -71,6 +71,8 @@ import {
 import { teardownStacks } from '../src/control/stack-teardown.ts';
 import { GATE_ENVIRONMENT_TEXT } from '../src/control/review-code.ts';
 import type { DockerRun } from '../src/environment/compose-env.ts';
+import { composeProjectName } from '../src/environment/attempt-ports.ts';
+import { CONTROLLER_TEMP_MARKER, controllerTemp } from '../src/environment/controller-temp.ts';
 import { harnessView } from '../src/control/operator-view.ts';
 import { RELEASE_FRAME_FIX_TEXT } from '../src/thin/prompt.ts';
 import { statusText } from '../src/control/status.ts';
@@ -1403,4 +1405,58 @@ test('alpha.85 review A-N3, N5: новые ответы владельца ух�
   assert.match(f.call(1).prompt, /answers to questions about the brief changed/);
   assert.match(f.call(1).prompt, /use WebP thumbnails/);
   assert.equal(loop.answersSent, sha256('Q1: use WebP thumbnails.\n'));
+});
+
+test('alpha.86 C1, C2: release done снимает образы прогонов gates этого состояния (по ссылке), чужой тег того же образа цел; корни controller этого состояния убраны при старте и на выходе, другого — целы', async () => {
+  const f = fixture();
+  const uid = process.getuid?.() ?? 0;
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'a86-drive-temp-')));
+  const marker = (stateDir: string) =>
+    JSON.stringify({ owner: 'devcontour-harness', kind: 'controller-temp', stateDir });
+  // Корень сессии настройки этого состояния (процессов нет) и корень другого состояния.
+  const setupRoot = join(base, `hx-${'1'.repeat(12)}-${uid}`);
+  const otherRoot = join(base, `hx-${'2'.repeat(12)}-${uid}`);
+  for (const [dir, state] of [
+    [setupRoot, f.state],
+    [otherRoot, f.root],
+  ] as const) {
+    mkdirSync(dir, { mode: 0o700 });
+    writeFileSync(join(dir, CONTROLLER_TEMP_MARKER), marker(state));
+  }
+  // Прогон gates этого состояния, закончившийся до драйвера (настройка), и его образ.
+  const run = 'GA-00000001-1111-2222-3333-444444444444';
+  mkdirSync(join(f.state, 'gates-at', run), { recursive: true });
+  writeFileSync(
+    join(f.state, 'gates-at', run, 'result.json'),
+    JSON.stringify({ at: new Date().toISOString(), data: { repositoryId: 'app' } }),
+  );
+  const ours = `${composeProjectName(run, 'app')}-web`;
+  const theirs = `${composeProjectName(run, 'other-repo')}-web`;
+  const calls: string[][] = [];
+  const docker: DockerRun = (args) => {
+    calls.push(args);
+    const stdout =
+      args[0] === 'image' && args[1] === 'ls' && !args.includes('-q')
+        ? `abcdef012345\t${ours}\tlatest\nabcdef012345\t${theirs}\tlatest\n`
+        : '';
+    return Promise.resolve({ code: 0, stdout, stderr: '' });
+  };
+  // Процесс драйвера открыл корень своего состояния (порт ревью строит Runner в процессе).
+  const ownRoot = join(base, `hx-${'3'.repeat(12)}-${uid}`);
+  controllerTemp.useDir(ownRoot, f.state);
+  try {
+    const data = await f.drive({ docker, tempBase: base });
+    assert.equal(data.outcome, 'release-done', data.message);
+  } finally {
+    controllerTemp.useDir(undefined);
+  }
+  const rm = calls.filter((c) => c[0] === 'image' && c[1] === 'rm').flatMap((c) => c.slice(2));
+  assert.deepEqual(rm, [`${ours}:latest`], 'только образ прогона этого состояния, по ссылке');
+  assert.equal(existsSync(setupRoot), false, 'корень сессии настройки убран при старте');
+  assert.equal(existsSync(ownRoot), false, 'свой корень драйвера убран на выходе');
+  assert.equal(existsSync(otherRoot), true, 'корень другого состояния цел');
+  assert.ok(
+    f.logs.some((l) => /корни controller этого состояния/.test(l)),
+    f.logs.join('\n'),
+  );
 });

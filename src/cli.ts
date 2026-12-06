@@ -2158,7 +2158,12 @@ async function run(
           const state = resolve(need('state'));
           const repositories = policyRepositoryPaths(h.policy, binding(state).baseDir);
           await teardownStateStacks(
-            h.engine.read((view) => stateStackScope(view, state, { repositories })),
+            h.engine.read((view) =>
+              stateStackScope(view, state, {
+                repositories,
+                repositoryIds: h.policy.repositories.map((r) => r.id),
+              }),
+            ),
             {
               busy: !!activeReleaseReview(state),
               log: (line) => process.stderr.write(`harness: ${line}\n`),

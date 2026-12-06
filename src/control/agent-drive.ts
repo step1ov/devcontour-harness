@@ -46,6 +46,7 @@ import {
 import { SESSION_NOT_FOUND } from '../agents/cli-adapter.ts';
 import { usageStream } from '../agents/usage.ts';
 import { git } from '../environment/process.ts';
+import { sweepStateControllerTemp } from '../environment/controller-temp.ts';
 import {
   acquireDriveLock,
   agentBranch,
@@ -151,6 +152,8 @@ export interface AgentDriveInput {
   doctor?: () => Promise<PairCheck>;
   /** Запуск docker для уборки стеков (тесты подменяют; тогда уборка идёт и при HARNESS_STACK_TEARDOWN=off). */
   docker?: DockerRun;
+  /** Каталог корней controller для уборки корней этого состояния (тесты); нет — `/tmp`. */
+  tempBase?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   onLog?: (line: string) => void;
@@ -395,6 +398,17 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
       'NOT_READY',
       `agent drive: драйвер цикла ${id} уже идёт (${driveLockFile(input.stateDir, id)})`,
     );
+  // Корни controller этого состояния (alpha.86): остатки сессии настройки
+  // убираются при старте и на выходе, как у lead drive.
+  const sweepTemp = async (release: boolean) => {
+    const swept = await sweepStateControllerTemp(input.stateDir, {
+      ...(input.tempBase !== undefined ? { base: input.tempBase } : {}),
+      release,
+    }).catch(() => undefined);
+    if (swept?.removed)
+      log(`убраны корни controller этого состояния в ${swept.base}: ${swept.removed}`);
+  };
+  await sweepTemp(false);
   let current: AgentLoop = loop;
   const save = (next: AgentLoop) => {
     current = { ...next, updatedAt: iso(now()) };
@@ -422,6 +436,7 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
         const teardown = await agentTeardown(input, id, log);
         save({ ...current, teardown: { at: iso(now()), ...teardown } });
       }
+      await sweepTemp(true);
     } finally {
       releaseDriveLock(input.stateDir, id);
     }
@@ -433,7 +448,8 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
 /**
  * Область уборки стеков цикла — область всего состояния (`stateStackScope`:
  * каталог состояния, кэш его деревьев, деревья и проекты попыток, проекты
- * циклов agent). Дерево агента лежит под каталогом состояния
+ * циклов agent, проекты прогонов gates, чистого окружения и smoke с их
+ * образами — alpha.86). Дерево агента лежит под каталогом состояния
  * (`<state>/agent/<id>/hx-agent-<id>`) и входит в неё корнем каталога
  * состояния; ничего вне этого состояния не трогается. Деревья циклов с
  * идущим драйвером (кроме этого) и каталоги репозиториев — не трогаются.
@@ -442,9 +458,10 @@ export function agentStackScope(
   stateDir: string,
   loopId: string,
   repositories: readonly string[] = [],
+  repositoryIds: readonly string[] = [],
 ): StackTeardownScope {
   const dir = resolve(stateDir);
-  const options = { loop: loopId, repositories };
+  const options = { loop: loopId, repositories, repositoryIds };
   return (
     readState(dir, (view) => stateStackScope(view, dir, options)) ??
     stateStackScope({ attempts: () => [] }, dir, options)
@@ -464,7 +481,12 @@ async function agentTeardown(
   const report = await Promise.resolve()
     .then(() =>
       teardownStateStacks(
-        agentStackScope(input.stateDir, loopId, policyRepositoryPaths(input.policy, input.baseDir)),
+        agentStackScope(
+          input.stateDir,
+          loopId,
+          policyRepositoryPaths(input.policy, input.baseDir),
+          input.policy.repositories.map((r) => r.id),
+        ),
         {
           env,
           ...(input.docker ? { docker: input.docker } : {}),

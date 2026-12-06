@@ -400,6 +400,48 @@ export async function sweepControllerTemp(
 }
 
 /**
+ * Отпустить корень этого процесса для `stateDir` (alpha.86): своя метка
+ * процесса убирается, корень забывается. Драйвер на выходе открывал корень
+ * своего состояния сам (порт ревью выпуска строит Runner в процессе
+ * драйвера), и уборка того же состояния видела его как `current` с живой
+ * меткой — корень оставался. Корень другого состояния не отпускается.
+ */
+export function releaseControllerTemp(stateDir: string): boolean {
+  if (!root || !rootState || resolve(rootState) !== resolve(stateDir)) return false;
+  for (const file of [...ownMarks])
+    if (dirname(file) === root) {
+      try {
+        unlinkSync(file);
+      } catch {
+        /* Корень уже убран: метки нет. */
+      }
+      ownMarks.delete(file);
+    }
+  root = undefined;
+  rootState = undefined;
+  return true;
+}
+
+/**
+ * Уборка корней controller этого состояния драйвером (alpha.86, `agent
+ * drive`): при старте — остатки сессии настройки и прежних процессов того
+ * же состояния; на выходе (`release`) — и корень, который открывал сам
+ * драйвер. Корни с меткой живого процесса не трогаются. `base` — каталог
+ * корней (тесты); без него уборка выключена `HARNESS_TEMP_SWEEP=off`.
+ */
+export async function sweepStateControllerTemp(
+  stateDir: string,
+  options: { base?: string; release?: boolean } = {},
+): Promise<ControllerTempSweep | undefined> {
+  if (options.base === undefined && controllerTempSweepDisabled()) return undefined;
+  if (options.release) releaseControllerTemp(stateDir);
+  return sweepControllerTemp({
+    ...(options.base !== undefined ? { base: options.base } : {}),
+    stateDir: resolve(stateDir),
+  }).catch(() => undefined);
+}
+
+/**
  * Каталог состояния исчез: `ENOENT` при существующем родителе. Нет прав,
  * нет родителя (отмонтированный диск) или другой отказ — не исчез.
  */
