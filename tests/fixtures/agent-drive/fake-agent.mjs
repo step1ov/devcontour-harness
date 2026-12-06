@@ -38,8 +38,8 @@ if (resumed && !existsSync(join(sessions, resumed))) {
   process.exit(1);
 }
 const session = resumed ?? arg('--session-id') ?? `thread-${randomUUID()}`;
-// Вызовов в этой сессии (с этим): продолжение сообщает накопленный расход
-// сессии, как codex `exec resume` (alpha.86, A5).
+// Вызовов в этой сессии (с этим): продолжение codex сообщает накопленный
+// расход сессии, как codex `exec resume` (alpha.86, A5); claude — расход вызова.
 const sessionFile = join(sessions, session);
 const inSession =
   (existsSync(sessionFile) ? Number(readFileSync(sessionFile, 'utf8') || '0') : 0) + 1;
@@ -109,12 +109,14 @@ if (codex) {
     is_error: false,
     result: text,
     session_id: session,
+    // Claude: расход одного вызова, не накопленный итог сессии (ревью a86
+    // S2) — controller не должен вычитать прежний ход.
     usage: {
-      input_tokens: 1000 * inSession,
-      cache_read_input_tokens: 400 * inSession,
+      input_tokens: 1000,
+      cache_read_input_tokens: 400,
       cache_creation_input_tokens: 0,
-      output_tokens: 200 * inSession,
+      output_tokens: 200,
     },
-    total_cost_usd: 0.05 * inSession,
+    total_cost_usd: 0.05,
   });
 }

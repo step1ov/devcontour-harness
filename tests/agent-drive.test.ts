@@ -1483,6 +1483,21 @@ test('alpha.86 A5: приросты ходов продолженной сесс
       [30, 2],
     ],
   );
+  // Claude (ревью a86 S2): итог хода — расход вызова, без вычитания, даже
+  // если все счётчики растут.
+  const claude = turnUsageIncrements(
+    [
+      { resumed: false, sessionId: 's', usage: { ...u(1200, 1000, 10), reportedUsd: 0.2 } },
+      { resumed: true, sessionId: 's', usage: { ...u(1400, 1300, 12), reportedUsd: 0.3 } },
+    ].map((t) => ({ ...t, usage: { ...t.usage, source: 'claude-result' as const } })),
+  );
+  assert.deepEqual(
+    claude.map((x) => [x?.inputTokens, x?.outputTokens, x?.reportedUsd]),
+    [
+      [1200, 10, 0.2],
+      [1400, 12, 0.3],
+    ],
+  );
   // Модель из команды хода.
   assert.equal(argvModel(['codex', 'exec', '--json', '--model', 'gpt-x', '-']), 'gpt-x');
   assert.equal(argvModel(['codex', 'exec', '-m', 'gpt-y', '-']), 'gpt-y');
@@ -1524,7 +1539,8 @@ test('alpha.86 A5: замеры цикла — токены агента при�
   assert.equal(data.timings.tokens.agent.calls, 2);
   assert.equal(data.timings.tokens.reviewerRefused, undefined);
 
-  // claude: модель из потока, стоимость тоже приростом.
+  // claude: модель из потока; расход вызова берётся как есть (ревью a86 S2:
+  // fixture claude сообщает расход вызова, вычитание дало бы 1400 и 0.05).
   const g = fixture();
   g.rounds.reviewer = (round, open) =>
     round === 1
