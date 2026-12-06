@@ -1158,7 +1158,7 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
     c.cap + refusedRounds(loop, record.id),
     loop.continued.includes(record.id),
   );
-  const balance = roundBalance(record, previous);
+  const balance = roundBalance(record, previous, { rootCauses: true });
   const ended = c.now();
   const reviewer = input.review.reviewerUsage(record.subject, iso(started));
   const entry: AgentRound = {

@@ -310,7 +310,7 @@ test('alpha.83: тексты — настройка во все места у и
   );
   assert.match(
     RELEASE_FIX_SETTING_TEXT,
-    // alpha.86 (P20b-2): compose и файлы выкладки — только где постановка разрешает.
+    // alpha.86: compose и файлы выкладки — только где постановка разрешает.
     /environment example.*config schema.*docs.*tests.*compose or deploy files only where the brief allows/,
   );
   assert.ok(

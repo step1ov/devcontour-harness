@@ -33,11 +33,13 @@
 //   (её читает entrypoint образа, например пользователь брокера) — не находка.
 //
 // - конфигурация harness (`.harness/**`) и защищённые пути политики — не
-//   места (alpha.86, P20b-1): исправление их не правит. Место семейства в
-//   `.harness/` (стек приёмки, окружение политики), где добавленной
-//   переменной нет, — одна находка на переменную «окружение gates её не
-//   даёт: выпуск работает без неё или она необязательна с безопасным
-//   умолчанием», привязанная к файлу выпуска, который её читает.
+//   места (alpha.86): исправление их не правит. Место семейства в них
+//   (стек приёмки, окружение политики, защищённый файл выкладки), где
+//   добавленной переменной нет, — одна находка на переменную «защищённая
+//   конфигурация её не даёт: выпуск работает без неё или она необязательна
+//   с безопасным умолчанием», привязанная к файлу выпуска, который её
+//   читает. Прошёл полный прогон gates на head — заметка, не блокирующая
+//   (gates проверяют не все пути: подтвердить необязательность).
 //
 // Выход из ложной находки — тот же, что закрывает настоящую: упомянуть
 // переменную целым словом в месте (хотя бы комментарием, что здесь она не
@@ -46,6 +48,7 @@
 
 import { HARNESS_PROJECT_DIR } from '../contracts/project.ts';
 import { rawGit } from './review-code.ts';
+import { SAFE_DEFAULT_TEXT } from './safe-default.ts';
 
 /** Доля существующих переменных семейства, с которой файл — место семейства. */
 export const SETTING_PLACE_SHARE = 0.8;
@@ -170,24 +173,30 @@ export interface SettingMiss {
   matched: number;
   family: number;
   /**
-   * Находка окружения gates (alpha.86): места семейства в конфигурации
-   * harness (`.harness/**`), где переменной нет.
+   * Находка защищённой конфигурации (alpha.86): места семейства в
+   * конфигурации harness (`.harness/**`) и защищённых путях, где переменной нет.
    */
   environment?: string[];
 }
 
-/** Путь внутри одного из путей `paths` (каталог — с `/` на конце или без). */
-const within = (path: string, paths: readonly string[]) =>
-  paths.some((p) => {
-    const dir = p.replace(/^\.\//, '').replace(/\/+$/, '');
-    return !!dir && dir !== '.' && (path === dir || path.startsWith(dir + '/'));
+const fold = (path: string) => path.normalize('NFC').toLowerCase().replace(/^\.\//, '');
+/**
+ * Путь внутри одного из путей `paths` (каталог — с `/` на конце или без), как
+ * прочие сверки защищённых путей: `.` — всё, без учёта регистра, NFC.
+ */
+const within = (path: string, paths: readonly string[]) => {
+  const at = fold(path);
+  return paths.some((p) => {
+    const dir = fold(p).replace(/\/+$/, '');
+    return dir === '.' || (!!dir && (at === dir || at.startsWith(dir + '/')));
   });
+};
 
 /** Конфигурация harness (`.harness/**`): окружение gates, не место выпуска. */
 export const harnessConfigPath = (path: string) => within(path, [HARNESS_PROJECT_DIR]);
 
 /**
- * Не место для исправления выпуска (alpha.86, P20b-1): конфигурация harness
+ * Не место для исправления выпуска (alpha.86): конфигурация harness
  * или защищённый путь политики.
  */
 export const guardedSettingPlace = (path: string, protectedPaths: readonly string[] = []) =>
@@ -390,15 +399,14 @@ export async function settingMisses(
       if ((await show(repo, head, place.path)) === undefined) continue;
       for (const key of added)
         if (!present.get(place.path)?.has(key)) {
-          // Конфигурация harness — окружение gates (alpha.86): одна находка
-          // на переменную, у файла выпуска; прочий защищённый путь — не место.
-          if (harnessConfigPath(place.path)) {
+          // Конфигурация harness и защищённый путь (alpha.86): одна находка
+          // на переменную, у файла выпуска, который её читает.
+          if (guardedSettingPlace(place.path, options.protectedPaths)) {
             const env = environment.get(key) ?? { source, places: new Set<string>() };
             env.places.add(place.path);
             environment.set(key, env);
             continue;
           }
-          if (guardedSettingPlace(place.path, options.protectedPaths)) continue;
           misses.push({
             key,
             source,
@@ -430,26 +438,74 @@ export async function settingMisses(
   return misses;
 }
 
-/** Начало текста находки окружения gates (alpha.86). */
-export const GATES_ENVIRONMENT_TEXT = 'The gates environment does not provide';
+/**
+ * Настройки, введённые выпуском (alpha.86, решение DR5): имена, которые
+ * сверка настроек считает настройками (`settingKeys` примеров окружения и
+ * compose из `files`, без переменных оболочки и хоста), есть на `head` и
+ * нет в том же файле на `mergeBase`. Файла нет на `head` — без его имён.
+ */
+export async function releaseSettingKeys(
+  repo: string,
+  mergeBase: string,
+  head: string,
+  files: readonly string[],
+): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const file of files.filter((n) => isEnvExample(n) || isComposeFile(n))) {
+    const [before, after] = await Promise.all([
+      show(repo, mergeBase, file),
+      show(repo, head, file),
+    ]);
+    if (after === undefined) continue;
+    const old = before === undefined ? new Set<string>() : (settingKeys(file, before) ?? new Set());
+    for (const k of settingKeys(file, after) ?? []) if (!old.has(k)) out.add(k);
+  }
+  return out;
+}
+
+/** Начало текста находки защищённой конфигурации (alpha.86). */
+export const PROTECTED_SETTING_TEXT = 'Protected configuration does not provide';
+
+/** Что за места находки защищённой конфигурации. */
+const protectedKind = (places: readonly string[]) => {
+  const harness = places.filter((p) => harnessConfigPath(p)).length;
+  return harness === places.length
+    ? 'the gates environment (harness configuration)'
+    : harness
+      ? 'the harness configuration and protected paths'
+      : 'the protected paths';
+};
+
+/**
+ * Хвост находки защищённой конфигурации при прошедшем полном прогоне gates
+ * на head (alpha.86): заметка, не блокирующая, — gates проверяют не все пути.
+ */
+export const GATES_PASSED_NOTE_TEXT =
+  'The full gates passed at head without it, so this is a note, not a blocking finding: confirm that the code that reads it works without it in every environment, not only on the paths the gates cover.';
+
+/** Текст находки защищённой конфигурации с хвостом прошедших gates или без него. */
+export const withGatesPassed = (message: string, passed: boolean) => {
+  const plain = message.replace(' ' + GATES_PASSED_NOTE_TEXT, '');
+  return passed ? plain + ' ' + GATES_PASSED_NOTE_TEXT : plain;
+};
 
 /** Текст находки пропуска; источник читает `settingMissSource` при пересверке. */
 export const settingMissMessage = (m: SettingMiss) =>
   m.environment
-    ? `${GATES_ENVIRONMENT_TEXT} ${m.key}: the harness configuration ${m.environment.join(', ')} does not set it. ${m.place} reads ${m.key}, which was added since the previous release round to ${m.source}. The release must work without it, or make it optional with a safe default; the harness configuration and protected paths are not places this release updates. (Mechanical check by the controller, no model call.)`
-    : `Setting ${m.key} was added since the previous release round to ${m.source}, but ${m.place} does not mention it, although that file lists ${m.matched} of the ${m.family} settings ${m.source} had before (a place of the same settings family: environment example, config schema, environment generator or setup doc). Add ${m.key} to ${m.place} too, or drop it from ${m.source}. (Mechanical check by the controller, no model call.)`;
+    ? `${PROTECTED_SETTING_TEXT} ${m.key}: ${protectedKind(m.environment)} ${m.environment.join(', ')} ${m.environment.length === 1 ? 'does' : 'do'} not set it. ${m.place} reads ${m.key}, which was added since the previous release round to ${m.source}. The release must work without it, or make it optional with a safe default; the harness configuration and protected paths are not places this release updates. ${SAFE_DEFAULT_TEXT} (Mechanical check by the controller, no model call.)`
+    : `Setting ${m.key} was added since the previous release round to ${m.source}, but ${m.place} does not mention it, although that file lists ${m.matched} of the ${m.family} settings ${m.source} had before (a place of the same settings family: environment example, config schema, environment generator or setup doc). Add ${m.key} to ${m.place} too, or drop it from ${m.source}. If the brief forbids changing ${m.place}, do not edit it: avoid the new setting (use the existing configuration), or drop it from ${m.source} and make the code that reads it optional with a safe default. ${SAFE_DEFAULT_TEXT} (Mechanical check by the controller, no model call.)`;
 
 /** Источник из текста находки пропуска (`settingMissMessage`). */
 export const settingMissSource = (message: string) =>
-  (message.startsWith(GATES_ENVIRONMENT_TEXT)
+  (message.startsWith(PROTECTED_SETTING_TEXT)
     ? /was added since the previous release round to (.+?)\. The release must /
     : /was added since the previous release round to (.+?), but /
   ).exec(message)?.[1];
 
-/** Места конфигурации harness из текста находки окружения gates; иная находка — undefined. */
+/** Места защищённой конфигурации из текста её находки; иная находка — undefined. */
 export const settingMissEnvironment = (message: string) =>
-  message.startsWith(GATES_ENVIRONMENT_TEXT)
-    ? /: the harness configuration (.+?) does not set it\. /
+  message.startsWith(PROTECTED_SETTING_TEXT)
+    ? /: (?:the gates environment \(harness configuration\)|the harness configuration and protected paths|the protected paths) (.+?) (?:does|do) not set it\. /
         .exec(message)?.[1]
         ?.split(', ')
         .filter(Boolean)
@@ -470,14 +526,14 @@ export async function settingMissOpen(
   options: {
     /** Защищённые пути политики (alpha.86): находка о таком месте закрыта. */
     protectedPaths?: readonly string[];
-    /** Места harness находки окружения gates (`settingMissEnvironment`). */
+    /** Места находки защищённой конфигурации (`settingMissEnvironment`). */
     environment?: readonly string[];
   } = {},
 ): Promise<{ open: true } | { open: false; basis: string }> {
   const word = new RegExp(`(?<![A-Za-z0-9_])${key}(?![A-Za-z0-9_])`);
   if (options.environment) {
-    // Находка окружения gates (alpha.86): закрыта, когда выпуск больше не
-    // добавляет или не читает переменную, или окружение gates её даёт.
+    // Находка защищённой конфигурации (alpha.86): закрыта, когда выпуск
+    // больше не добавляет или не читает переменную, или все её места её дают.
     if (source) {
       const src = await show(repo, head, source);
       const keys = src === undefined ? undefined : settingKeys(source, src);
@@ -487,10 +543,10 @@ export async function settingMissOpen(
       return { open: false, basis: `${key} is not read by product code at head` };
     const texts = await Promise.all(options.environment.map((p) => show(repo, head, p)));
     if (texts.every((t) => t === undefined || word.test(t)))
-      return { open: false, basis: `the gates environment provides ${key} at head` };
+      return { open: false, basis: `the protected configuration provides ${key} at head` };
     return { open: true };
   }
-  // Конфигурация harness и защищённый путь — не место (alpha.86, P20b-1):
+  // Конфигурация harness и защищённый путь — не место (alpha.86):
   // прежняя такая находка закрыта.
   if (guardedSettingPlace(place, options.protectedPaths))
     return {

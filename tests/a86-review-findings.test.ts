@@ -4,28 +4,46 @@
 /**
  * 0.1.0-alpha.86, трек B: что говорят ревью выпуска и запрос исправлений.
  * B1 — правило «настройку — во все места» без безусловных compose и файлов
- * выкладки, защищённые пути в запросах потока agent; B2 — сверка настроек не
- * указывает на `.harness/**` и защищённые пути, окружение gates без
- * настройки — одна находка у файла выпуска, который её читает; B3 — находки
- * одной причины (идентификатор, введённый выпуском) считаются и уходят
- * одной находкой. Сквозной случай — по раунду 3 пилота: новая настройка,
- * находка turbo.json, молчаливое умолчание, рамки, две находки сверки о
- * файлах harness и два gate, называющие настройку.
+ * выкладки, защищённые пути в запросах писателя и reviewer, одно
+ * определение безопасного умолчания во всех текстах; B2 — сверка настроек
+ * не указывает на `.harness/**` и защищённые пути: защищённая конфигурация
+ * без настройки — одна находка у файла выпуска, который её читает, а при
+ * прошедших полных gates — заметка; B3 — новые находки одного раунда,
+ * называющие одну настройку, введённую выпуском, считаются и уходят одной
+ * находкой (только поток agent). Сквозной случай — эталонный сценарий:
+ * новая настройка, находка списка окружения сборки, молчаливое умолчание,
+ * рамки, находки сверки и два gate, называющие настройку.
  */
 import './temp-scope.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { codeReviewRecordSchema, digestOf, type CodeReviewRecord } from '../src/contracts/index.ts';
 import type { Engine } from '../src/engine/engine.ts';
 import { cliAdapter } from '../src/agents/cli-adapter.ts';
 import { reviewRelease } from '../src/control/review-release.ts';
-import { SECOND_FIRST_PASS_TEXT } from '../src/control/review-code.ts';
-import { RELEASE_FIX_SETTING_TEXT } from '../src/thin/prompt.ts';
 import {
+  RELEASE_DEFECT_CLASSES_TEXT,
+  SECOND_FIRST_PASS_TEXT,
+  addedTokens,
+  reviewerProtectedPathsText,
+  withRootCauses,
+} from '../src/control/review-code.ts';
+import { RELEASE_FIX_SETTING_TEXT, pairWriterText } from '../src/thin/prompt.ts';
+import { SAFE_DEFAULT_TEXT } from '../src/control/safe-default.ts';
+import {
+  agentRoundDecision,
   answerMessage,
   firstPrompt,
   fixMessage,
@@ -33,8 +51,10 @@ import {
 } from '../src/control/agent.ts';
 import { roundBalance } from '../src/control/pair.ts';
 import {
-  GATES_ENVIRONMENT_TEXT,
+  GATES_PASSED_NOTE_TEXT,
+  PROTECTED_SETTING_TEXT,
   guardedSettingPlace,
+  releaseSettingKeys,
   settingMissEnvironment,
   settingMissMessage,
   settingMissOpen,
@@ -52,8 +72,10 @@ import { bin } from './runner-fixture.ts';
 import { junit } from './git-fixture.ts';
 import { verdict } from './review-fixture.ts';
 
-const KEY = 'TEA_PHOTO_S3_ENDPOINT';
+const KEY = 'ITEM_STORAGE_ENDPOINT';
 const FAMILY = ['S3_ENDPOINT', 'S3_BUCKET', 'S3_ACCESS_KEY', 'S3_SECRET_KEY', 'DATABASE_URL'];
+const SOURCE = 'infra/deploy/.env.example';
+const READER = 'apps/api/src/item-storage.config.ts';
 const env = (keys: string[]) => keys.map((k) => `${k}=x`).join('\n') + '\n';
 const composeOf = (keys: string[], extra = '') =>
   'services:\n  backend:\n    environment:\n' +
@@ -88,12 +110,13 @@ function repo() {
     git('commit', '-qm', 'c', '--allow-empty');
     return git('rev-parse', 'HEAD');
   };
-  return { root, commit, done: () => rmSync(root, { recursive: true, force: true }) };
+  const diff = (from: string, to: string) => git('diff', from, to);
+  return { root, commit, diff, done: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 /** Дерево до раунда: семейство S3 в примере окружения, compose, harness, генераторе, документе. */
 const settingsTree = () => ({
-  'infra/dokploy/.env.example': env(FAMILY),
+  [SOURCE]: env(FAMILY),
   'docker-compose.yml': composeOf(FAMILY),
   '.harness/compose.acceptance.yml': composeOf(FAMILY),
   '.harness/policy.json': JSON.stringify({
@@ -102,43 +125,86 @@ const settingsTree = () => ({
   'scripts/worktrees/environment.mjs': `export const backend = { ${FAMILY.map((k) => `${k}: 1`).join(', ')} };\n`,
   'docs/setup.md': FAMILY.join(', ') + '\n',
   // Код продукта читает часть семейства: не место семейства.
-  'apps/backend/src/storage.config.ts': FAMILY.slice(0, 2)
+  'apps/api/src/storage.config.ts': FAMILY.slice(0, 2)
     .map((k) => `export const ${k.toLowerCase()} = process.env.${k};\n`)
     .join(''),
 });
 
 /** Изменения раунда: новая настройка в примере, production compose и коде продукта. */
-const settingChange = () => ({
-  'infra/dokploy/.env.example': env([...FAMILY, KEY]),
+const settingChange = (reader = `export const endpoint = process.env.${KEY};\n`) => ({
+  [SOURCE]: env([...FAMILY, KEY]),
   'docker-compose.yml': composeOf(FAMILY, `      ${KEY}: \${${KEY}:-http://minio:9000}\n`),
-  'apps/backend/src/tea-photo-storage.config.ts': `export const endpoint = process.env.${KEY};\n`,
+  [READER]: reader,
 });
 
-test('alpha.86 B1: правило настройки — только места, которые выпуск вправе менять; запретные и защищённые не правятся', () => {
-  assert.doesNotMatch(
-    RELEASE_FIX_SETTING_TEXT,
-    /the environment example, the compose and deploy files/,
-  );
-  assert.match(RELEASE_FIX_SETTING_TEXT, /compose or deploy files only where the brief allows/);
-  assert.match(RELEASE_FIX_SETTING_TEXT, /Never edit a place that the brief forbids/);
+/** Читатель с безопасным умолчанием: существующая настройка. */
+const OPTIONAL_READER = `// optional: falls back to the existing S3_ENDPOINT\nexport const endpoint = process.env.${KEY} ?? process.env.S3_ENDPOINT;\n`;
+
+/** Предложения текста (для сверки умолчаний). */
+const sentences = (text: string) =>
+  text
+    .replace(/\s+/g, ' ')
+    .split(/(?<=[.;:])\s+|\n/)
+    .filter(Boolean);
+const oneLine = (text: string) => text.replace(/\s+/g, ' ');
+
+test('alpha.86 B1: одно определение безопасного умолчания во всех текстах; ни один не советует хост или порт по умолчанию', () => {
+  const brief = '# Items\n\n## Не трогать\n- инфраструктуру выкладки\n';
+  const record = {
+    round: 1,
+    approved: false,
+    head: 'b'.repeat(40),
+    summary: 's',
+    findings: [
+      { id: 'f'.repeat(64), severity: 'blocking', status: 'open', message: 'Broken upload' },
+    ],
+  } as never;
+  const plain = {
+    key: KEY,
+    source: SOURCE,
+    place: 'docs/setup.md',
+    matched: 5,
+    family: 5,
+  };
+  const guide = readFileSync(new URL('../skills/harness/guide/agent.md', import.meta.url), 'utf8');
+  const texts: [string, string][] = [
+    ['writer setting rule', RELEASE_FIX_SETTING_TEXT],
+    ['protected paths', protectedPathsText(PROTECTED)],
+    ['fix message', fixMessage(record, brief, { protectedPaths: PROTECTED })],
+    ['pair writer', pairWriterText(true, [], true)],
+    ['setting finding', settingMissMessage(plain)],
+    [
+      'protected configuration finding',
+      settingMissMessage({ ...plain, place: READER, environment: ['.harness/policy.json'] }),
+    ],
+    ['second pass', SECOND_FIRST_PASS_TEXT],
+    ['defect classes', RELEASE_DEFECT_CLASSES_TEXT],
+    ['reviewer protected paths', reviewerProtectedPathsText(PROTECTED)],
+    ['agent guide', guide],
+  ];
+  for (const [name, text] of texts) {
+    // Говорит о необязательной настройке или умолчании — несёт одно определение.
+    if (/safe default|optional/i.test(text))
+      assert.ok(oneLine(text).includes(SAFE_DEFAULT_TEXT), `${name}: нет определения`);
+    // Хост, порт или служба по умолчанию называются только как запрет.
+    for (const s of sentences(text))
+      if (/(default|standard) (host|port|service)|localhost/i.test(s))
+        assert.match(s, /never|instead of failing|blocking finding/i, `${name}: ${s}`);
+  }
+  // Определение само запрещает такой откат и называет оба безопасных пути.
+  assert.match(SAFE_DEFAULT_TEXT, /existing configuration/);
+  assert.match(SAFE_DEFAULT_TEXT, /switched off with a clear error/);
+  assert.match(SAFE_DEFAULT_TEXT, /never a fallback to a default host, port or service/);
+  // Писатель отвечает в последнем сообщении хода, не в «заметке» без канала.
+  assert.ok(!/say so in a note/.test(RELEASE_FIX_SETTING_TEXT + protectedPathsText(PROTECTED)));
   assert.match(
-    RELEASE_FIX_SETTING_TEXT,
-    /protected path \(the harness configuration under \.harness\/ included\)/,
-  );
-  assert.match(RELEASE_FIX_SETTING_TEXT, /optional with a safe default/);
-  assert.doesNotMatch(SECOND_FIRST_PASS_TEXT, /\(environment examples, compose and deploy files,/);
-  assert.match(
-    SECOND_FIRST_PASS_TEXT,
-    /compose and deploy files where the briefs allow changing them/,
-  );
-  assert.match(
-    SECOND_FIRST_PASS_TEXT,
-    /protected path such as the harness configuration \(\.harness\/\) are not places to update/,
+    fixMessage(record, brief, { protectedPaths: PROTECTED }),
+    /say so in your final message/,
   );
 });
 
-test('alpha.86 B1: первый запрос, сообщение исправлений и ответ владельца несут защищённые пути рядом с рамками', () => {
-  const brief = '# Tea photos\n\n## Не трогать\n- инфраструктуру выкладки\n';
+test('alpha.86 B1: запрос писателя и reviewer несут защищённые пути; находка о месте, которое запрещает постановка, называет выход без правки', () => {
+  const brief = '# Items\n\n## Не трогать\n- инфраструктуру выкладки\n';
   const repo = {
     id: 'app',
     gates: [{ id: 'unit', kind: 'test', command: ['pnpm', 'test'] }],
@@ -173,13 +239,35 @@ test('alpha.86 B1: первый запрос, сообщение исправл�
     assert.ok(text.includes(list), `${name}: ${text}`);
     // Рядом с рамками: после «Frame conditions found in the brief».
     assert.ok(text.indexOf(list) > text.indexOf('Frame conditions found in the brief'), name);
+    // Правило настройки: compose и выкладка — только где постановка разрешает.
+    if (name !== 'first' && name !== 'answer')
+      assert.ok(text.includes(RELEASE_FIX_SETTING_TEXT), name);
   }
-  // Пустой список — раздела нет.
+  // Пустой список — раздела нет ни у писателя, ни у reviewer.
   assert.equal(protectedPathsText([]), '');
+  assert.equal(reviewerProtectedPathsText([]), '');
   assert.ok(!fixMessage(record, brief).includes('Protected paths'));
+  assert.match(
+    reviewerProtectedPathsText(PROTECTED),
+    /\n- \.github\/\n- \.harness\/\n- scripts\/worktrees\/$/,
+  );
+  // Находка сверки о месте, которое постановка может запрещать: не править
+  // его, а обойтись без настройки или сделать её необязательной.
+  const text = settingMissMessage({
+    key: KEY,
+    source: SOURCE,
+    place: 'docker-compose.yml',
+    matched: 5,
+    family: 5,
+  });
+  assert.match(
+    text,
+    /If the brief forbids changing docker-compose\.yml, do not edit it: avoid the new setting \(use the existing configuration\), or drop it from infra\/deploy\/\.env\.example and make the code that reads it optional with a safe default\./,
+  );
+  assert.equal(settingMissSource(text), SOURCE);
 });
 
-test('alpha.86 B2: сверка настроек не указывает на .harness и защищённые пути; окружение gates без настройки — одна находка у файла выпуска', async () => {
+test('alpha.86 B2: сверка настроек не указывает на .harness и защищённые пути; защищённая конфигурация без настройки — одна находка у файла выпуска', async () => {
   const r = repo();
   try {
     const from = r.commit(settingsTree());
@@ -187,71 +275,81 @@ test('alpha.86 B2: сверка настроек не указывает на .h
     // Без политики защищённых путей генератор — место, .harness — нет.
     const plain = await settingMisses(r.root, from, head);
     assert.deepEqual(
-      plain.filter((m) => !m.environment).map((m) => m.place),
-      ['docs/setup.md', 'scripts/worktrees/environment.mjs'],
+      plain.map((m) => [m.place, m.environment ?? null]),
+      [
+        ['docs/setup.md', null],
+        ['scripts/worktrees/environment.mjs', null],
+        [READER, ['.harness/compose.acceptance.yml', '.harness/policy.json']],
+      ],
     );
     const misses = await settingMisses(r.root, from, head, {
       protectedPaths: PROTECTED,
-      releaseFiles: ['apps/backend/src/tea-photo-storage.config.ts'],
+      releaseFiles: [READER],
     });
     assert.ok(
       misses.every((m) => !guardedSettingPlace(m.place, PROTECTED)),
       JSON.stringify(misses),
     );
+    // Защищённый генератор (S7) — не пропущен молча: он в той же находке у читателя.
     assert.deepEqual(
       misses.map((m) => [m.key, m.place, m.environment ?? null]),
       [
         [KEY, 'docs/setup.md', null],
         [
           KEY,
-          'apps/backend/src/tea-photo-storage.config.ts',
-          ['.harness/compose.acceptance.yml', '.harness/policy.json'],
+          READER,
+          [
+            '.harness/compose.acceptance.yml',
+            '.harness/policy.json',
+            'scripts/worktrees/environment.mjs',
+          ],
         ],
       ],
     );
     const gatesEnv = misses[1]!;
     const message = settingMissMessage(gatesEnv);
-    assert.ok(message.startsWith(`${GATES_ENVIRONMENT_TEXT} ${KEY}`), message);
+    assert.ok(message.startsWith(`${PROTECTED_SETTING_TEXT} ${KEY}`), message);
+    assert.match(message, /the harness configuration and protected paths/);
     assert.match(
       message,
       /The release must work without it, or make it optional with a safe default/,
     );
-    assert.doesNotMatch(message, /Add .* to \.harness/);
-    assert.equal(settingMissSource(message), 'infra/dokploy/.env.example');
-    assert.deepEqual(settingMissEnvironment(message), [
-      '.harness/compose.acceptance.yml',
-      '.harness/policy.json',
-    ]);
+    assert.doesNotMatch(message, /Add .* to (\.harness|scripts\/worktrees)/);
+    assert.equal(settingMissSource(message), SOURCE);
+    assert.deepEqual(settingMissEnvironment(message), gatesEnv.environment);
     assert.equal(settingMissEnvironment(settingMissMessage(misses[0]!)), undefined);
-    assert.equal(settingMissSource(settingMissMessage(misses[0]!)), 'infra/dokploy/.env.example');
+    assert.equal(settingMissSource(settingMissMessage(misses[0]!)), SOURCE);
 
-    // Пересверка находки окружения gates.
+    // Пересверка находки защищённой конфигурации.
     const open = (rev: string) =>
-      settingMissOpen(r.root, rev, KEY, gatesEnv.place, 'infra/dokploy/.env.example', {
+      settingMissOpen(r.root, rev, KEY, gatesEnv.place, SOURCE, {
         protectedPaths: PROTECTED,
         environment: gatesEnv.environment!,
       });
     assert.deepEqual(await open(head), { open: true });
-    // Владелец дал настройку стеку приёмки и политике — закрыта.
-    const provided = r.commit({
+    // Стек приёмки и политика дают настройку, генератор — ещё нет: открыта.
+    const harnessOnly = r.commit({
       '.harness/compose.acceptance.yml': composeOf([...FAMILY, KEY]),
       '.harness/policy.json': JSON.stringify({ environment: { [KEY]: 'x' } }),
     });
-    assert.match(JSON.stringify(await open(provided)), /the gates environment provides/);
+    assert.deepEqual(await open(harnessOnly), { open: true });
+    // Все места дают — закрыта.
+    const provided = r.commit({
+      'scripts/worktrees/environment.mjs': `export const backend = { ${KEY}: 1 };\n`,
+    });
+    assert.match(JSON.stringify(await open(provided)), /the protected configuration provides/);
     // Настройку убрали из примера — закрыта.
-    const dropped = r.commit({ 'infra/dokploy/.env.example': env(FAMILY) });
+    const dropped = r.commit({ [SOURCE]: env(FAMILY) });
     assert.match(
       JSON.stringify(await open(dropped)),
-      /no longer set in infra\/dokploy\/\.env\.example/,
+      /no longer set in infra\/deploy\/\.env\.example/,
     );
 
     // Прежняя находка о файле harness или защищённом пути (записи alpha.85) — закрыта.
     for (const place of ['.harness/policy.json', 'scripts/worktrees/environment.mjs'])
       assert.match(
         JSON.stringify(
-          await settingMissOpen(r.root, head, KEY, place, 'infra/dokploy/.env.example', {
-            protectedPaths: PROTECTED,
-          }),
+          await settingMissOpen(r.root, head, KEY, place, SOURCE, { protectedPaths: PROTECTED }),
         ),
         /harness configuration or a protected path/,
         place,
@@ -261,67 +359,100 @@ test('alpha.86 B2: сверка настроек не указывает на .h
   }
 });
 
-/** Находки раунда 3 пилота (тексты сокращены, имена и места — как были). */
-const r3 = () => {
+test('alpha.86 B2: защищённый путь без .harness — находка «protected paths»; сверка путей как у прочих сверок (`.`, регистр)', async () => {
+  const r = repo();
+  try {
+    const tree: Record<string, string | null> = settingsTree();
+    delete tree['.harness/compose.acceptance.yml'];
+    delete tree['.harness/policy.json'];
+    const from = r.commit(tree);
+    const head = r.commit(settingChange());
+    const misses = await settingMisses(r.root, from, head, {
+      protectedPaths: ['Scripts/Worktrees'],
+      releaseFiles: [READER],
+    });
+    assert.deepEqual(
+      misses.map((m) => [m.place, m.environment ?? null]),
+      [
+        ['docs/setup.md', null],
+        [READER, ['scripts/worktrees/environment.mjs']],
+      ],
+    );
+    const message = settingMissMessage(misses[1]!);
+    assert.match(
+      message,
+      /: the protected paths scripts\/worktrees\/environment\.mjs does not set it\. /,
+    );
+    assert.deepEqual(settingMissEnvironment(message), ['scripts/worktrees/environment.mjs']);
+    // `.` — всё защищено: ни одного места для правки.
+    assert.ok(guardedSettingPlace('docs/setup.md', ['.']));
+    assert.ok(guardedSettingPlace('./.Harness/policy.json'));
+    assert.ok(!guardedSettingPlace('docs/setup.md', ['doc']));
+  } finally {
+    r.done();
+  }
+});
+
+/** Находки эталонного сценария (тексты сокращены). */
+const reference = () => {
   const id = (n: number) => digestOf({ n });
   return [
     {
       id: id(1),
       rule: 'controller-gate:client-api',
       path: 'gate:client-api',
-      message: `Gate client-api failed: POST /tea-photos/beloe-oblako: 500; backend: ${KEY} is not set, falling back to S3_ENDPOINT.`,
+      message: `Gate client-api failed: POST /items/a: 500; backend: ${KEY} is not set, falling back to S3_ENDPOINT.`,
     },
     {
       id: id(2),
       rule: 'controller-gate:admin-api',
       path: 'gate:admin-api',
-      message: `Gate admin-api failed: POST /tea-photos/vesenniy-list: 500; backend: ${KEY} is not set, falling back to S3_ENDPOINT.`,
+      message: `Gate admin-api failed: POST /items/b: 500; backend: ${KEY} is not set, falling back to S3_ENDPOINT.`,
     },
     {
       id: id(3),
       rule: 'New-setting check',
       path: 'turbo.json',
-      message: `New ${KEY} is lost when started through the root pnpm dev: apps/backend/src/tea-photo-storage.config.ts adds it, but the backend env list in turbo.json does not pass it.`,
+      message: `New ${KEY} is lost when started through the root dev script: ${READER} adds it, but the backend env list in turbo.json does not pass it.`,
     },
     {
       id: id(4),
       rule: 'Defect-class check',
-      path: 'apps/backend/src/tea-photo-storage.config.ts',
-      message: `The new photo config silently falls back to localhost:9000 when ${KEY} is missing (StorageConfig default).`,
+      path: READER,
+      message: `The new storage config silently falls back to localhost:9000 when ${KEY} is missing (StorageConfig default).`,
     },
     {
       id: id(5),
       rule: 'Frame condition: do not change the deploy infrastructure',
       path: 'docker-compose.yml',
-      message: `The round-3 fix adds ${KEY} to the production compose and infra/dokploy/.env.example although the brief forbids touching the deploy infrastructure.`,
+      message: `The fix adds ${KEY} to the production compose and ${SOURCE} although the brief forbids touching the deploy infrastructure.`,
     },
     {
       id: id(6),
       rule: 'Unrelated',
-      path: 'apps/web/src/photo.tsx',
-      message: 'The photo placeholder has no alt text (S3_ENDPOINT unrelated).',
+      path: 'apps/web/src/item.tsx',
+      message: 'The item placeholder has no alt text (S3_ENDPOINT unrelated).',
     },
   ];
 };
 
-test('alpha.86 B3: находки, называющие один идентификатор, введённый выпуском, — одна группа; прочие и старые имена — нет', async () => {
-  const findings = r3();
+test('alpha.86 B3: группа — от двух находок, называющих одно введённое имя; прочие и старые имена — нет', async () => {
+  const findings = reference();
   assert.deepEqual([...findingIdentifiers(findings[0]!)].sort(), ['S3_ENDPOINT', KEY].sort());
   const groups = rootCauseGroups(findings, new Set([KEY]));
   assert.deepEqual(
     findings.map((f) => groups.get(f.id) ?? null),
     [KEY, KEY, KEY, KEY, KEY, null],
   );
-  // Общее имя, которое выпуск не ввёл (S3_ENDPOINT был до него), — не
-  // основание слияния: без введённых имён групп нет.
   assert.equal(rootCauseGroups(findings, new Set()).size, 0, 'не введён выпуском');
-  // Один называющий — не группа.
   assert.equal(rootCauseGroups([findings[2]!, findings[5]!], new Set([KEY])).size, 0);
-  // Введённый выпуском — по дереву merge-base и добавленным строкам.
   const r = repo();
   try {
     const base = r.commit(settingsTree());
-    r.commit(settingChange());
+    const head = r.commit({
+      ...settingChange(),
+      'src/export.ts': 'export const ORDER_EXPORT_V2 = 1;\n',
+    });
     assert.deepEqual(
       [
         ...(await introducedIdentifiers(
@@ -333,7 +464,18 @@ test('alpha.86 B3: находки, называющие один идентиф�
       ],
       [KEY],
     );
-    // Отказ git (нет ревизии) — без слияния.
+    // Настройки выпуска — по сверке настроек: ключ примера окружения, не
+    // константа кода (DR5).
+    assert.deepEqual(
+      [
+        ...(await releaseSettingKeys(r.root, base, head, [
+          SOURCE,
+          'docker-compose.yml',
+          'src/export.ts',
+        ])),
+      ],
+      [KEY],
+    );
     assert.equal(
       (await introducedIdentifiers(r.root, 'f'.repeat(40), [KEY], new Set([KEY]))).size,
       0,
@@ -343,58 +485,161 @@ test('alpha.86 B3: находки, называющие один идентиф�
   }
 });
 
-test('alpha.86 B3: баланс раунда и сообщение исправлений — по группам: 7 находок одной причины против 1 закрытой — 1 новая', () => {
-  const previous = {
-    round: 2,
-    findings: [
-      {
-        id: digestOf({ n: 0 }),
-        severity: 'blocking',
-        status: 'open',
-        message: 'internal address',
-        openedIn: 2,
-        changedIn: 2,
-      },
-    ],
-  } as unknown as CodeReviewRecord;
-  const group = r3().slice(0, 5);
-  const record = {
-    round: 3,
+type Finding = CodeReviewRecord['findings'][number];
+const finding = (n: number, message: string, more: Partial<Finding> = {}): Finding => ({
+  id: digestOf({ f: n }),
+  severity: 'blocking',
+  status: 'open',
+  message,
+  path: null,
+  line: null,
+  openedIn: 1,
+  changedIn: 1,
+  ...more,
+});
+const roundOf = (round: number, findings: Finding[]) =>
+  ({
+    round,
     approved: false,
-    head: 'c'.repeat(40),
+    head: String(round).repeat(40),
     summary: 's',
-    findings: [
-      { ...previous.findings[0]!, status: 'closed', changedIn: 3 },
-      ...group.map((f) => ({
-        ...f,
-        severity: 'blocking',
-        status: 'open',
-        openedIn: 3,
-        changedIn: 3,
-        rootCause: KEY,
-      })),
-      { ...r3()[5]!, severity: 'note', status: 'open', openedIn: 3, changedIn: 3 },
-    ],
-  } as unknown as CodeReviewRecord;
-  assert.deepEqual(roundBalance(record, previous), { added: 1, closed: 1 });
-  // Без групп — по находке.
-  const plain = {
-    ...record,
-    findings: record.findings.map((f) => {
-      const rest = { ...f };
-      delete rest.rootCause;
-      return rest;
-    }),
-  } as CodeReviewRecord;
-  assert.deepEqual(roundBalance(plain, previous), { added: 5, closed: 1 });
-  // Группа с прежней открытой находкой — не новая; закрытая находка группы,
-  // у которой остались открытые, — не закрытие.
-  const carried = {
-    ...record,
-    findings: [{ ...previous.findings[0]!, rootCause: KEY }, ...record.findings.slice(1)],
-  };
-  assert.deepEqual(roundBalance(carried, previous), { added: 0, closed: 0 });
+    findings,
+  }) as unknown as CodeReviewRecord;
 
+test('alpha.86 B3 (DR5): сводятся только новые находки одного раунда и только по настройке выпуска; оставшийся член группы хранит причину', async () => {
+  const r = repo();
+  try {
+    const base = r.commit(settingsTree());
+    const head = r.commit({
+      ...settingChange(),
+      'src/export.ts': 'export const ORDER_EXPORT_V2 = 1;\n',
+    });
+    const diff = r.diff(base, head);
+    const group = (findings: Finding[], previous: Finding[] = []) =>
+      withRootCauses(
+        r.root,
+        base,
+        head,
+        [SOURCE, 'docker-compose.yml', READER, 'src/export.ts'],
+        diff,
+        findings,
+        previous,
+      );
+    assert.ok(addedTokens(diff).has('ORDER_EXPORT_V2'));
+
+    // Раунд 1: две находки о настройке — группа; три о константе — нет.
+    const r1 = await group([
+      finding(1, `Gate api failed: ${KEY} is not set.`, { openedIn: 1 }),
+      finding(2, `${READER} reads ${KEY} without validation.`),
+      finding(3, 'Race in ORDER_EXPORT_V2 job.'),
+      finding(4, 'Missing auth check on ORDER_EXPORT_V2 route.'),
+      finding(5, 'ORDER_EXPORT_V2 payload is not validated.'),
+    ]);
+    assert.deepEqual(
+      r1.map((f) => f.rootCause ?? null),
+      [KEY, KEY, null, null, null],
+    );
+
+    // Раунд 2: F1 закрыта, F2 открыта одна — хранит причину; новые F6, F7 о
+    // той же настройке — своя группа, прежнюю F2 не трогают.
+    const r2 = await group(
+      [
+        { ...r1[0]!, status: 'closed', changedIn: 2 },
+        r1[1]!,
+        finding(6, `docs do not mention ${KEY}.`, { openedIn: 2, changedIn: 2 }),
+        finding(7, `turbo.json does not pass ${KEY}.`, { openedIn: 2, changedIn: 2 }),
+      ],
+      r1,
+    );
+    assert.deepEqual(
+      r2.map((f) => f.rootCause ?? null),
+      [KEY, KEY, KEY, KEY],
+    );
+    // Новая группа, к которой примкнула прежняя причина, — новая (DR5);
+    // закрытый член группы при открытой F2 — не закрытие (S4).
+    assert.deepEqual(roundBalance(roundOf(2, r2), roundOf(1, r1), { rootCauses: true }), {
+      added: 1,
+      closed: 0,
+    });
+    // Без групп (pair, ведущий) — как в alpha.85: по находке.
+    assert.deepEqual(roundBalance(roundOf(2, r2), roundOf(1, r1)), { added: 2, closed: 1 });
+
+    // Оставшаяся открытой находка, называющая причину без `rootCause`
+    // (запись до этого правила), тоже держит причину открытой.
+    const bare = { ...r1[1]! };
+    delete bare.rootCause;
+    assert.deepEqual(
+      roundBalance(roundOf(2, [r2[0]!, bare]), roundOf(1, r1), { rootCauses: true }),
+      { added: 0, closed: 0 },
+    );
+    // Последняя открытая закрыта — группа закрыта одной.
+    assert.deepEqual(
+      roundBalance(
+        roundOf(2, [r2[0]!, { ...r1[1]!, status: 'closed', changedIn: 2 }]),
+        roundOf(1, r1),
+        { rootCauses: true },
+      ),
+      { added: 0, closed: 1 },
+    );
+  } finally {
+    r.done();
+  }
+});
+
+test('alpha.86 B3 (DR5): пять новых дефектов, называющих не-настройку прежней находки, — пять новых, и остановка «новых больше» срабатывает', async () => {
+  const r = repo();
+  try {
+    const base = r.commit(settingsTree());
+    const head = r.commit({
+      ...settingChange(),
+      'src/export.ts': 'export const ORDER_EXPORT_V2 = 1;\n',
+    });
+    const diff = r.diff(base, head);
+    const files = [SOURCE, 'docker-compose.yml', READER, 'src/export.ts'];
+    const old = finding(1, 'ORDER_EXPORT_V2 is exported twice.');
+    const r1 = await withRootCauses(r.root, base, head, files, diff, [old], []);
+    const fresh = ['race', 'auth check', 'validation', 'retry storm', 'log leak'].map((x, i) =>
+      finding(10 + i, `ORDER_EXPORT_V2 ${x} defect.`, { openedIn: 2, changedIn: 2 }),
+    );
+    const r2 = await withRootCauses(r.root, base, head, files, diff, [r1[0]!, ...fresh], r1);
+    assert.ok(
+      r2.every((f) => !f.rootCause),
+      JSON.stringify(r2),
+    );
+    const record = roundOf(2, r2);
+    assert.deepEqual(roundBalance(record, roundOf(1, r1), { rootCauses: true }), {
+      added: 5,
+      closed: 0,
+    });
+    const decision = agentRoundDecision(record, roundOf(1, r1), 5, false);
+    assert.equal(decision.kind, 'owner', JSON.stringify(decision));
+    assert.match((decision as { reason: string }).reason, /больше новых блокирующих находок \(5\)/);
+  } finally {
+    r.done();
+  }
+});
+
+test('alpha.86 B3: сообщение исправлений потока agent — группа одной записью со всеми местами', () => {
+  const group = reference().slice(0, 5);
+  const record = roundOf(3, [
+    ...(group.map((f) => ({
+      ...f,
+      severity: 'blocking',
+      status: 'open',
+      line: null,
+      openedIn: 3,
+      changedIn: 3,
+      rootCause: KEY,
+    })) as Finding[]),
+    {
+      ...reference()[5]!,
+      severity: 'note',
+      status: 'open',
+      line: null,
+      openedIn: 3,
+      changedIn: 3,
+    },
+  ]);
   const text = fixMessage(record, '# Brief\n');
   assert.match(text, /found 1 blocking defect in your branch/);
   assert.match(
@@ -412,7 +657,7 @@ test('alpha.86 B3: баланс раунда и сообщение исправ�
 });
 
 /* ------------------------------------------------------------------ */
-/* Сквозной случай раунда 3 через review-release                       */
+/* Сквозной эталонный сценарий через review-release                    */
 /* ------------------------------------------------------------------ */
 
 function releaseFixture() {
@@ -449,14 +694,14 @@ function releaseFixture() {
   const scenarioPath = join(root, 'scenario.json');
   const scenario = (s: unknown) => writeFileSync(scenarioPath, JSON.stringify(s));
   // Gate красный, когда код продукта требует настройку, которой окружение
-  // gates не даёт (необязательная — зелёный); вывод называет её (как бэкенд пилота).
-  const gate = `const cfg = 'apps/backend/src/tea-photo-storage.config.ts'; if (require('fs').existsSync(cfg) && !require('fs').readFileSync(cfg, 'utf8').includes('optional')) { console.error('POST /tea-photos: 500; backend: ${KEY} is not set, falling back to S3_ENDPOINT'); process.exit(1); } ${junit('<testcase classname="app" name="ok"/>')}`;
+  // gates не даёт (необязательная — зелёный); вывод называет её.
+  const gate = `const cfg = '${READER}'; if (require('fs').existsSync(cfg) && !require('fs').readFileSync(cfg, 'utf8').includes('optional')) { console.error('POST /items: 500; backend: ${KEY} is not set, falling back to S3_ENDPOINT'); process.exit(1); } ${junit('<testcase classname="app" name="ok"/>')}`;
   const policy = policyOf((p: Record<string, any>) => {
     p.repositories[0].path = app;
     p.repositories[0].protectedPaths = PROTECTED;
     p.isolation = { mode: 'none', domains: [] };
     p.environment = { values: { FIXTURE_SCENARIO: scenarioPath } };
-    p.release = { review: 'required' };
+    p.release = { review: 'required', cleanEnvGates: [] };
     p.review.passes = { release: 'off' };
     const gates = p.repositories[0].gates as Record<string, any>[];
     gates[0]!.command = [process.execPath, '-e', gate];
@@ -483,6 +728,7 @@ function releaseFixture() {
     stateDir: state,
     repoPath: (path: string) => path,
   };
+  const brief = { path: join(root, 'brief.md'), text: '# Items\n\nStore item photos.\n' };
   return {
     engine: e.engine,
     git,
@@ -491,7 +737,10 @@ function releaseFixture() {
     head,
     targetRef,
     scenario,
-    review: () => reviewRelease(ctx, {}),
+    state,
+    /** Поток agent — договор из файлов; без `agent` — ревью выпуска ведущего. */
+    review: (agent: boolean) =>
+      reviewRelease(ctx, agent ? { base, inputs: { brief }, subject: 'a86-b' } : {}),
   };
 }
 
@@ -530,52 +779,78 @@ const reviewerFinding = (path: string, rule: string, message: string) => ({
   reproduction: null,
 });
 
-test('alpha.86 B2+B3: раунд по образцу пилота — находок сверки о .harness нет, остальное — одна причина; баланс 1 новая против 1 закрытой', async () => {
-  const f = releaseFixture();
+/** Раунд 1 эталонного сценария: одна блокирующая находка reviewer. */
+async function firstRound(f: ReturnType<typeof releaseFixture>, agent: boolean) {
   ready(f.engine, graphOf({ a: [] }));
-  accept(f.engine, f.base, f.head);
+  if (!agent) accept(f.engine, f.base, f.head);
   const internal = reviewerFinding(
-    'apps/backend/src/storage.config.ts',
-    'Photo address',
-    'Photo URLs in apps/backend/src/storage.config.ts use the internal address.',
+    'apps/api/src/storage.config.ts',
+    'Storage address',
+    'Item URLs in apps/api/src/storage.config.ts use the internal address.',
   );
-  // Раунд 1 — два независимых первых прохода; находка одного держит.
   f.scenario({ reviewer: [verdict(false, { findings: [internal] }), verdict(true)] });
-  const first = await f.review();
+  const first = await f.review(agent);
   assert.equal(first.approved, false, first.summary);
   const [blocking, ...more] = first.findings.filter(
     (x) => x.status === 'open' && x.severity === 'blocking',
   );
   assert.ok(blocking && !more.length, JSON.stringify(first.findings));
+  return { first, blocking };
+}
 
-  const fixed = f.commit(settingChange(), 'tea photo endpoint');
+/** Находки reviewer раунда 2 эталонного сценария. */
+const secondRoundFindings = () => [
+  reviewerFinding(
+    'turbo.json',
+    'New-setting check',
+    `New ${KEY} is lost when started through the root dev script: ${READER} adds it, but the backend env list in turbo.json does not pass it.`,
+  ),
+  reviewerFinding(
+    READER,
+    'Defect-class check',
+    `The new storage config silently falls back to localhost:9000 when ${KEY} is missing.`,
+  ),
+  reviewerFinding(
+    'docker-compose.yml',
+    'Frame condition: do not change the deploy infrastructure',
+    `The fix adds ${KEY} to the production compose although the brief forbids touching the deploy infrastructure.`,
+  ),
+];
+
+/** Запрос reviewer записи раунда (каталог раунда в каталоге состояния). */
+function reviewerPrompt(state: string, id: string): string {
+  const find = (dir: string): string | undefined => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory())
+        if (entry.name === id) return readFileSync(join(path, 'prompt.txt'), 'utf8');
+        else {
+          const found = find(path);
+          if (found) return found;
+        }
+    }
+    return undefined;
+  };
+  return find(state) ?? '';
+}
+
+test('alpha.86 B2+B3: эталонный сценарий в потоке agent — находок о .harness нет, остальное — одна причина; зелёные gates — заметка', async () => {
+  const f = releaseFixture();
+  const { first, blocking } = await firstRound(f, true);
+
+  const fixed = f.commit(settingChange(), 'item storage endpoint');
   f.git('update-ref', f.targetRef, fixed);
   f.scenario({
     reviewer: verdict(false, {
       previous: [{ id: blocking.id, status: 'closed', basis: 'a separate endpoint setting' }],
-      findings: [
-        reviewerFinding(
-          'turbo.json',
-          'New-setting check',
-          `New ${KEY} is lost when started through the root pnpm dev: apps/backend/src/tea-photo-storage.config.ts adds it, but the backend env list in turbo.json does not pass it.`,
-        ),
-        reviewerFinding(
-          'apps/backend/src/tea-photo-storage.config.ts',
-          'Defect-class check',
-          `The new photo config silently falls back to localhost:9000 when ${KEY} is missing.`,
-        ),
-        reviewerFinding(
-          'docker-compose.yml',
-          'Frame condition: do not change the deploy infrastructure',
-          `The fix adds ${KEY} to the production compose although the brief forbids touching the deploy infrastructure.`,
-        ),
-      ],
+      findings: secondRoundFindings(),
     }),
   });
-  const r = await f.review();
+  const r = await f.review(true);
   assert.equal(codeReviewRecordSchema.safeParse(r).success, true);
+  // Reviewer получил защищённые пути политики (N3).
+  assert.ok(reviewerPrompt(f.state, r.id).includes(reviewerProtectedPathsText(PROTECTED)));
   const open = r.findings.filter((x) => x.status === 'open' && x.severity === 'blocking');
-  // Находок о файлах harness и защищённых путях нет.
   assert.deepEqual(
     open.filter((x) => guardedSettingPlace(x.path ?? '', PROTECTED)).map((x) => x.path),
     [],
@@ -585,37 +860,37 @@ test('alpha.86 B2+B3: раунд по образцу пилота — наход
     [
       [`controller-gate:api`, 'gate:api'],
       [`controller-gate:unit`, 'gate:unit'],
-      [`controller-setting:${KEY}`, 'apps/backend/src/tea-photo-storage.config.ts'],
+      [`controller-setting:${KEY}`, READER],
       [`controller-setting:${KEY}`, 'docs/setup.md'],
-      ['Defect-class check', 'apps/backend/src/tea-photo-storage.config.ts'],
+      ['Defect-class check', READER],
       ['Frame condition: do not change the deploy infrastructure', 'docker-compose.yml'],
       ['New-setting check', 'turbo.json'],
     ].sort(),
     JSON.stringify(open, null, 1),
   );
-  const environment = open.find((x) => x.message.startsWith(GATES_ENVIRONMENT_TEXT))!;
-  assert.equal(environment.path, 'apps/backend/src/tea-photo-storage.config.ts');
-  // Все блокирующие — одна причина.
+  const environment = open.find((x) => x.message.startsWith(PROTECTED_SETTING_TEXT))!;
+  assert.equal(environment.path, READER);
+  // Gates красные — блокирующая, без хвоста прошедших gates.
+  assert.ok(!environment.message.includes(GATES_PASSED_NOTE_TEXT));
+  // Все новые блокирующие называют одну настройку выпуска — одна причина.
   assert.deepEqual(
     open.map((x) => x.rootCause ?? null),
     open.map(() => KEY),
   );
-  assert.deepEqual(roundBalance(r, first), { added: 1, closed: 1 });
+  assert.deepEqual(roundBalance(r, first, { rootCauses: true }), { added: 1, closed: 1 });
   const text = fixMessage(r, '# Brief\n', { protectedPaths: PROTECTED });
   assert.match(text, /found 1 blocking defect in your branch/);
   assert.match(
     text,
-    /One root cause: TEA_PHOTO_S3_ENDPOINT, introduced by this release, is named by 7 findings/,
+    new RegExp(`One root cause: ${KEY}, introduced by this release, is named by 7 findings`),
   );
-  assert.doesNotMatch(text, /Add TEA_PHOTO_S3_ENDPOINT to \.harness/);
+  assert.doesNotMatch(text, new RegExp(`Add ${KEY} to (\\.harness|scripts/worktrees)`));
 
-  // Настройка стала необязательной, документ её называет: gates зелёные —
-  // находку окружения gates закрывает controller, группа закрыта одной.
+  // Настройка стала необязательной (существующая настройка), документ её
+  // называет: gates зелёные — находка защищённой конфигурации остаётся
+  // заметкой (DR4), группа закрыта одной.
   const optional = f.commit(
-    {
-      'apps/backend/src/tea-photo-storage.config.ts': `// optional: falls back to S3_ENDPOINT\nexport const endpoint = process.env.${KEY} ?? process.env.S3_ENDPOINT;\n`,
-      'docs/setup.md': [...FAMILY, KEY].join(', ') + '\n',
-    },
+    { [READER]: OPTIONAL_READER, 'docs/setup.md': [...FAMILY, KEY].join(', ') + '\n' },
     'optional endpoint',
   );
   f.git('update-ref', f.targetRef, optional);
@@ -625,13 +900,63 @@ test('alpha.86 B2+B3: раунд по образцу пилота — наход
       previous: reviewer.map((x) => ({ id: x.id, status: 'closed', basis: 'optional setting' })),
     }),
   });
-  const done = await f.review();
+  const done = await f.review(true);
   assert.equal(done.approved, true, done.summary);
-  const closedEnv = done.findings.find((x) => x.id === environment.id)!;
-  assert.equal(closedEnv.status, 'closed');
-  assert.match(
-    closedEnv.basis ?? '',
-    /full gates passed on .* without it in the gates environment/,
+  const note = done.findings.find((x) => x.id === environment.id)!;
+  assert.deepEqual([note.status, note.severity, note.changedIn], ['open', 'note', 3]);
+  assert.ok(note.message.endsWith(GATES_PASSED_NOTE_TEXT), note.message);
+  assert.equal(settingMissSource(note.message), SOURCE);
+  assert.deepEqual(roundBalance(done, r, { rootCauses: true }), { added: 0, closed: 1 });
+  assert.equal(agentRoundDecision(done, r, 3, false).kind, 'done');
+});
+
+test('alpha.86 B2 (S1, DR4): записанный прошедший полный прогон gates на head — тоже заметка, не блокирующая', async () => {
+  const f = releaseFixture();
+  const { blocking } = await firstRound(f, true);
+  // Раунд 2 сразу с необязательной настройкой: gates зелёные.
+  const fixed = f.commit(
+    { ...settingChange(OPTIONAL_READER), 'docs/setup.md': [...FAMILY, KEY].join(', ') + '\n' },
+    'optional endpoint',
   );
-  assert.deepEqual(roundBalance(done, r), { added: 0, closed: 1 });
+  f.git('update-ref', f.targetRef, fixed);
+  // Попытка без раунда: reviewer падает, полный прогон gates записан.
+  f.scenario({ reviewer: { stderrPulses: { everyMs: 5, forMs: 10 } } });
+  await assert.rejects(f.review(true));
+  f.scenario({
+    reviewer: verdict(true, {
+      previous: [{ id: blocking.id, status: 'closed', basis: 'a separate endpoint setting' }],
+    }),
+  });
+  const r = await f.review(true);
+  // Прогон не этого ревью: записанный.
+  assert.equal(r.gatesRun, undefined, JSON.stringify(r.gatesRun));
+  assert.equal(r.gates?.passed, true);
+  const environment = r.findings.find((x) => x.message.startsWith(PROTECTED_SETTING_TEXT))!;
+  assert.ok(environment, JSON.stringify(r.findings, null, 1));
+  assert.deepEqual([environment.status, environment.severity], ['open', 'note']);
+  assert.ok(environment.message.endsWith(GATES_PASSED_NOTE_TEXT));
+  assert.equal(r.approved, true, r.summary);
+});
+
+test('alpha.86 DR1: ревью выпуска вне потока agent не группирует — баланс pair и ведущего как в alpha.85', async () => {
+  const f = releaseFixture();
+  const { first, blocking } = await firstRound(f, false);
+  const fixed = f.commit(settingChange(), 'item storage endpoint');
+  f.git('update-ref', f.targetRef, fixed);
+  f.scenario({
+    reviewer: verdict(false, {
+      previous: [{ id: blocking.id, status: 'closed', basis: 'a separate endpoint setting' }],
+      findings: secondRoundFindings(),
+    }),
+  });
+  const r = await f.review(false);
+  const open = r.findings.filter((x) => x.status === 'open' && x.severity === 'blocking');
+  assert.equal(open.length, 7, JSON.stringify(open, null, 1));
+  assert.ok(
+    r.findings.every((x) => x.rootCause === undefined),
+    'без rootCause',
+  );
+  // Правило настроек и защищённые пути — во всех потоках.
+  assert.ok(open.some((x) => x.message.startsWith(PROTECTED_SETTING_TEXT)));
+  assert.deepEqual(roundBalance(r, first), { added: 7, closed: 1 });
 });
