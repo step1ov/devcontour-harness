@@ -2157,7 +2157,8 @@ export const cliCommands = {
         name: '--base',
         value: 'text',
         required: false,
-        description: 'База выпуска (SHA или ref) при создании цикла; нет — target ref репозитория',
+        description:
+          'База выпуска (SHA или ref) при создании цикла; нет — target ref репозитория, а без него — текущая ветка репозитория (alpha.86)',
       },
       {
         name: '--agent',
