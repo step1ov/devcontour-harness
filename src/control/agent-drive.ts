@@ -58,6 +58,7 @@ import {
   agentRoundDecision,
   agentTimings,
   agentTurnArgv,
+  argvModel,
   answerMessage,
   addUsage,
   defaultAgentArgv,
@@ -89,6 +90,7 @@ import {
 } from './stack-teardown.ts';
 import type { DockerRun } from '../environment/compose-env.ts';
 import { briefSetupProblem, openBlocking, pairRole, roundBalance } from './pair.ts';
+import { defaultReleaseSubject } from './review-code.ts';
 import type { ReleaseInputs, ReleaseReviewInput } from './review-release.ts';
 import type { Engine } from '../engine/engine.ts';
 import { callRecords } from '../engine/usage.ts';
@@ -891,7 +893,8 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
       ...(sessionId ? { sessionId } : {}),
       ...(run.timedOut ? { timedOut: true as const } : {}),
       usage: run.usage,
-      model: run.model,
+      // Поток codex модель не называет: тогда — из команды хода (A5).
+      model: run.model ?? argvModel(argv),
       ...(run.error ? { error: run.error.slice(0, 2000) } : {}),
     };
     return { turn: ended, run };
@@ -1087,6 +1090,27 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
       });
       return { kind: 'owner', message: reason };
     }
+    // Попытка без раунда (A5): её расход reviewer — в итоге reviewer замеров.
+    loop = c.get();
+    const subject =
+      loop.rounds[0]?.subject ??
+      defaultReleaseSubject(input.policy, loop.repositoryId, loop.base, loop.id);
+    const reviewer = subject ? input.review.reviewerUsage(subject, iso(started)) : undefined;
+    const ended = c.now();
+    c.save({
+      ...loop,
+      refused: [
+        ...(loop.refused ?? []),
+        {
+          head,
+          startedAt: iso(started),
+          endedAt: iso(ended),
+          ms: Math.max(0, ended - started),
+          reason: message.slice(0, 2000),
+          ...(reviewer ? { reviewer } : {}),
+        },
+      ].slice(-200),
+    });
     return {
       kind: 'refused',
       message:

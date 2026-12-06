@@ -1438,3 +1438,106 @@ test('alpha.86 A1: без --base и без цели — база цикла те
       e instanceof HarnessError && e.code === 'NOT_FOUND' && /no-such-branch/.test(e.message),
   );
 });
+
+test('alpha.86 A5: приросты ходов продолженной сессии — накопленный итог вычитается (данные пилота: 5 ходов одной нити codex)', async () => {
+  const { turnUsageIncrements, argvModel } = await import('../src/control/agent.ts');
+  const u = (input: number, cached: number, output: number) => ({
+    inputTokens: input,
+    outputTokens: output,
+    cacheReadTokens: cached,
+    cacheWriteTokens: 0,
+    reportedUsd: null,
+    complete: true,
+    source: 'codex-turn-events' as const,
+  });
+  const thread = 'thread-1';
+  const turns = [
+    { resumed: false, sessionId: thread, usage: u(18740881, 18535040, 70921) },
+    { resumed: true, sessionId: thread, usage: u(32084530, 31827968, 129876) },
+    { resumed: true, sessionId: thread, usage: u(33968923, 33643136, 141183) },
+    { resumed: true, sessionId: thread, usage: u(36289618, 35934976, 157946) },
+    { resumed: true, sessionId: thread, usage: u(38518818, 38150272, 170415) },
+  ];
+  const inc = turnUsageIncrements(turns);
+  const sum = (k: 'inputTokens' | 'outputTokens' | 'cacheReadTokens') =>
+    inc.reduce((s, x) => s + (x?.[k] ?? 0), 0);
+  assert.equal(sum('inputTokens'), 38518818, 'итог — последний накопленный, не сумма');
+  assert.equal(sum('outputTokens'), 170415);
+  assert.equal(sum('cacheReadTokens'), 38150272);
+  assert.equal(inc[1]!.inputTokens, 32084530 - 18740881);
+  // Новая сессия (замена утраченной) и не накопленный итог — как есть.
+  const other = turnUsageIncrements([
+    { resumed: false, sessionId: 'a', usage: u(100, 0, 10) },
+    { resumed: false, sessionId: 'b', usage: u(50, 0, 5) },
+    { resumed: true, sessionId: 'b', usage: u(40, 0, 7) },
+    { resumed: true, sessionId: 'a', usage: u(130, 0, 12) },
+  ]);
+  assert.deepEqual(
+    other.map((x) => [x?.inputTokens, x?.outputTokens]),
+    [
+      [100, 10],
+      [50, 5],
+      [40, 7],
+      [30, 2],
+    ],
+  );
+  // Модель из команды хода.
+  assert.equal(argvModel(['codex', 'exec', '--json', '--model', 'gpt-x', '-']), 'gpt-x');
+  assert.equal(argvModel(['codex', 'exec', '-m', 'gpt-y', '-']), 'gpt-y');
+  assert.equal(argvModel(['codex', 'exec', '-c', 'model="gpt-z"', '-']), 'gpt-z');
+  assert.equal(argvModel(['claude', '--print', '--model=opus']), 'opus');
+  assert.equal(argvModel(['codex', 'exec', '-c', 'model_reasoning_effort="high"', '-']), null);
+});
+
+test('alpha.86 A5: замеры цикла — токены агента приростами (продолжение codex и claude), turns[].model заполнен', async () => {
+  const f = fixture((p) => {
+    p.roles.developer.writer = { runtime: 'codex' };
+    p.review.code.reviewer = { runtime: 'claude' };
+  });
+  f.rounds.reviewer = (round, open) =>
+    round === 1
+      ? {
+          reviewer: [verdict(false, { findings: [finding('Фото без alt-текста')] }), verdict(true)],
+        }
+      : { reviewer: closing(open) };
+  f.steps([
+    { files: { 'src/photos.js': 'export const photos = [];\n' } },
+    { files: { 'src/photos.js': 'export const photos = [{ alt: "tea" }];\n' } },
+  ]);
+  const data = await f.drive({
+    agent: [process.execPath, fakeAgent, 'exec', '--json', '--model', 'gpt-fixture', '-'],
+  });
+  assert.equal(data.outcome, 'release-done', data.message);
+  const loop = loopOf(f);
+  assert.deepEqual(
+    loop.turns.map((t) => [t.resumed, t.usage?.inputTokens, t.model]),
+    [
+      [false, 1000, 'gpt-fixture'],
+      [true, 2000, 'gpt-fixture'],
+    ],
+    'в записи хода — то, что сообщил runtime',
+  );
+  assert.equal(data.timings.tokens.agent.inputTokens, 2000, 'приросты: 1000 + (2000 − 1000)');
+  assert.equal(data.timings.tokens.agent.outputTokens, 400);
+  assert.equal(data.timings.tokens.agent.calls, 2);
+  assert.equal(data.timings.tokens.reviewerRefused, undefined);
+
+  // claude: модель из потока, стоимость тоже приростом.
+  const g = fixture();
+  g.rounds.reviewer = (round, open) =>
+    round === 1
+      ? { reviewer: verdict(false, { findings: [finding('Фото без alt-текста')] }) }
+      : { reviewer: closing(open) };
+  g.steps([
+    { files: { 'src/photos.js': 'export const photos = [];\n' } },
+    { files: { 'src/photos.js': 'export const photos = [{ alt: "tea" }];\n' } },
+  ]);
+  const d2 = await g.drive();
+  assert.equal(d2.outcome, 'release-done', d2.message);
+  assert.deepEqual(
+    loopOf(g).turns.map((t) => t.model),
+    ['fixture-model', 'fixture-model'],
+  );
+  assert.equal(d2.timings.tokens.agent.inputTokens, 2800);
+  assert.equal(d2.timings.tokens.agent.usd, 0.1);
+});

@@ -192,6 +192,28 @@ export interface ReleaseContract {
   clean?: () => Promise<CleanEnvOutcome>;
 }
 
+/** Ключ предмета ревью выпуска: репозиторий, роль, база (SHA) и, у цикла agent, его ID. */
+export const releaseReviewSubject = (
+  repositoryId: string,
+  role: string,
+  base: string,
+  loop?: string,
+) => digestOf({ kind: 'release-review', repositoryId, role, base, ...(loop ? { loop } : {}) });
+
+/**
+ * Предмет ревью выпуска, которое `review-release` откроет без `--role`
+ * (единственная роль репозитория); ролей несколько — `undefined`.
+ */
+export function defaultReleaseSubject(
+  policy: ExecutionPolicy,
+  repositoryId: string,
+  base: string,
+  loop?: string,
+): string | undefined {
+  const roles = rolesOf(policy, repositoryId);
+  return roles.length === 1 ? releaseReviewSubject(repositoryId, roles[0]!, base, loop) : undefined;
+}
+
 /** Правило находки провалившегося gate раунда выпуска: `controller-gate:<id>`. */
 export const GATE_RULE_PREFIX = 'controller-gate:';
 /** Правило находки прохода в чистом окружении (alpha.85): `controller-clean-env:<id>`. */
@@ -473,13 +495,7 @@ export async function reviewBranch(
   }
   const commits = Number(await git(path, 'rev-list', '--count', `${mergeBase}..${head}`));
   const subject = release
-    ? digestOf({
-        kind: 'release-review',
-        repositoryId: repo.id,
-        role,
-        base,
-        ...(release.subject ? { loop: release.subject } : {}),
-      })
+    ? releaseReviewSubject(repo.id, role, base, release.subject)
     : digestOf({
         kind: 'code-review',
         repositoryId: repo.id,

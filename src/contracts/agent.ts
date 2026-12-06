@@ -154,6 +154,24 @@ export const agentLoopSchema = z.strictObject({
   turns: z.array(agentTurnSchema).max(500),
   rounds: z.array(agentRoundSchema).max(200),
   questions: z.array(agentQuestionSchema).max(100),
+  /**
+   * Ревью выпуска, не давшие раунда (alpha.86, A5): отказ окружения или
+   * инструмента (выход 21). Раундом не считаются, но расход reviewer этих
+   * попыток входит в итог reviewer замеров и назван отдельно.
+   */
+  refused: z
+    .array(
+      z.strictObject({
+        head: gitShaSchema,
+        startedAt: isoTimeSchema,
+        endedAt: isoTimeSchema,
+        ms: z.number().int().nonnegative(),
+        reason: z.string().max(2000),
+        reviewer: tokensSchema.optional(),
+      }),
+    )
+    .max(200)
+    .optional(),
   /** Раунды (ID записей), после которых владелец продолжил (`--continue-round`). */
   continued: z.array(z.string().min(1).max(200)).max(100),
   /** Ожидание владельца: начало и конец каждого (минуты в замерах). */
@@ -230,7 +248,17 @@ export const agentTimingsSchema = z.strictObject({
   ownerWaitMinutes: z.number().nonnegative(),
   /** От создания цикла до итога (или до сейчас). */
   wallMinutes: z.number().nonnegative(),
-  tokens: z.strictObject({ agent: tokensSchema, reviewer: tokensSchema }),
+  /**
+   * Расход по ролям. `agent` — приросты ходов (alpha.86, A5: продолжение
+   * сессии сообщает накопленный итог, прежний итог той же сессии вычитается);
+   * `reviewer` — раунды и ревью, не давшие раунда; `reviewerRefused` — только
+   * последние (нет — таких не было).
+   */
+  tokens: z.strictObject({
+    agent: tokensSchema,
+    reviewer: tokensSchema,
+    reviewerRefused: tokensSchema.optional(),
+  }),
 });
 export type AgentTimings = z.infer<typeof agentTimingsSchema>;
 
