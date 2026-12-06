@@ -340,7 +340,7 @@ for (const [what, patch, compose] of [
     );
   });
 
-test('ревью a86 B1: проход, прерванный отказом setup (медленный второй независимый проход), не хранится — повтор того же head исполняет проходы снова', async () => {
+test('alpha.86: проход, прерванный отказом setup (медленный второй независимый проход), не хранится — повтор того же head исполняет проходы снова', async () => {
   const f = fixture((p) => {
     p.repositories[0].lifecycle = {
       setup: [setupStep(1500)],
@@ -367,7 +367,7 @@ test('ревью a86 B1: проход, прерванный отказом setup
   assert.ok(f.reviewerCalls() > calls, 'проходы исполнены снова');
 });
 
-test('ревью a86 B1: второй проход (опровержение), прерванный отказом setup при passes.release: always, не хранится — повтор исполняет его снова', async () => {
+test('alpha.86: второй проход (опровержение), прерванный отказом setup при passes.release: always, не хранится — повтор исполняет его снова', async () => {
   const f = fixture((p) => {
     p.review.passes = { release: 'always', releaseFirstPasses: 1 };
     p.repositories[0].lifecycle = {
@@ -405,7 +405,7 @@ test('ревью a86 B1: второй проход (опровержение), �
   );
 });
 
-test('ревью a86 N1: файл итога проходов вне схемы не берётся и убирается — проходы исполняются', async () => {
+test('alpha.86: файл итога проходов вне схемы не берётся и убирается — проходы исполняются', async () => {
   const f = fixture((p) => {
     p.repositories[0].lifecycle = {
       setup: [setupStep(1500)],
@@ -429,7 +429,7 @@ test('ревью a86 N1: файл итога проходов вне схемы 
   assert.equal(readdirSync(passesDir).length, 0);
 });
 
-test('ревью a86 N7: тот же head и предмет с другой постановкой, ответами или прежними находками проходы не берёт; с теми же — берёт', async () => {
+test('alpha.86: тот же head и предмет с другой постановкой, ответами или прежними находками проходы не берёт; с теми же — берёт', async () => {
   const f = fixture((p) => {
     p.repositories[0].lifecycle = {
       setup: [setupStep(300)],
@@ -468,7 +468,7 @@ test('ревью a86 N7: тот же head и предмет с другой по
   assert.ok(f.reviewerCalls() > calls);
 });
 
-test('ревью a86 N2: повтор упавшего шага setup прохода в чистом окружении — в записи раунда (cleanEnv.setupRetries)', async () => {
+test('alpha.86: повтор упавшего шага setup прохода в чистом окружении — в записи раунда (cleanEnv.setupRetries)', async () => {
   const f = fixture((p) => {
     p.release.cleanEnvGates = ['unit'];
     // Каждый прогон (полный и чистый) падает на первом запуске шага; повтор проходит.
@@ -498,7 +498,7 @@ try { fs.mkdirSync(path.join(process.env.FIXTURE_ROOT, 'first-' + process.env.DE
     [['setup', 'flaky-build', 'repeat', true]],
   );
   assert.equal(r.gatesRun?.setupRetries?.length, 1);
-  // Метка процесса прогона (ревью a86 S3) снята в конце каждого прогона.
+  // Метка процесса прогона снята в конце каждого прогона.
   const runs = readdirSync(join(f.state, 'gates-at')).filter((n) => /^GA-/.test(n));
   assert.ok(runs.length >= 2, runs.join(', '));
   for (const run of runs)

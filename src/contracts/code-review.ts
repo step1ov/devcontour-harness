@@ -160,7 +160,7 @@ export const codeReviewRecordSchema = z.strictObject({
       preexisting: z.array(z.string().min(1).max(200)).max(50).optional(),
       environment: z.array(z.string().min(1).max(200)).max(50).optional(),
       unknown: z.array(z.string().min(1).max(200)).max(50).optional(),
-      /** Повторы упавших шагов setup/ready прохода (ревью a86 N2). */
+      /** Повторы упавших шагов setup/ready прохода. */
       setupRetries: setupRetriesSchema,
     })
     .optional(),

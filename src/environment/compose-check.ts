@@ -331,7 +331,7 @@ function flagValues(args: readonly string[], names: readonly string[]): string[]
 }
 
 /**
- * Позиция вызова harness в команде шага (ревью a86 N6): `harness`, путь к
+ * Позиция вызова harness в команде шага: `harness`, путь к
  * его исполняемому файлу (`…/.bin/harness`), `npx harness`, `npx
  * devcontour-harness[@версия]` или `node …/devcontour-harness/…/cli.js`;
  * нет — -1.
@@ -418,7 +418,7 @@ export function composeFilesOfCommand(
 
 /**
  * Шаг compose сам собирает образы: подкоманда `build` или `up --build`
- * (ревью a86 N6: по подкоманде, не по подстроке — `--profile build up` не
+ * (по подкоманде, не по подстроке — `--profile build up` не
  * сборка).
  */
 function buildsImages(command: readonly string[]): boolean {
@@ -476,7 +476,7 @@ export function composeBuildWarnings(policy: ExecutionPolicy, baseDir: string): 
     }
   };
   // Шаги lifecycle репозитория (свой или общий lifecycle политики) идут в
-  // его checkout (ревью a86 N6); рабочего пространства — от каталога политики.
+  // его checkout; рабочего пространства — от каталога политики.
   scan(baseDir, policy.workspaceLifecycle);
   for (const r of policy.repositories)
     scan(isAbsolute(r.path) ? r.path : resolve(baseDir, r.path), r.lifecycle ?? policy.lifecycle);
@@ -563,7 +563,7 @@ export function composeFixedProject(command: readonly string[]): boolean {
 
 /**
  * Что в файле compose делит стек или порты хоста между одновременными
- * прогонами (ревью a86 S1): имя проекта верхнего уровня (`name:`),
+ * прогонами: имя проекта верхнего уровня (`name:`),
  * `container_name:` службы, порт хоста числом (или переменной вне `ports` —
  * переменных портов попытки, которые harness выделяет на прогон). Файл вне
  * разбираемого подмножества YAML — тоже причина: судить не по чему.

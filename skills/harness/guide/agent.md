@@ -41,7 +41,11 @@ $H agent drive --brief brief.md [--owner-answers answers.md] [--base <ref>] \
   The frame section also lists the policy's protected paths (the harness
   configuration under `.harness/` included): neither a turn nor a fix edits
   them; if a setting would need such a place, the release works without it
-  or makes it optional with a safe default, and says so in a note.
+  or makes it optional with a safe default, and the agent says so in its
+  final message. A safe default is the existing configuration (a setting
+  the project already has) or the feature switched off with a clear error
+  when the setting is missing; it is never a fallback to a default host,
+  port or service.
 - **Rounds.** After each turn the harness runs `review-release` on
   `base..HEAD` of the branch (full gates in parallel with the review passes;
   the contract comes from the `--brief` and `--owner-answers` files, their
@@ -57,12 +61,25 @@ $H agent drive --brief brief.md [--owner-answers answers.md] [--base <ref>] \
   `gatesRun.setupRetries`). If the setup still fails after the reviewer
   passes finished, their results are kept and a rerun on the same HEAD
   reuses them instead of calling the reviewer again (`passesFrom`). The
-  clean-environment pass runs in parallel with the full gates. Blocking
-  findings that name the same setting introduced by the release share a
-  `rootCause`: they reach the agent as one finding and count as one in the
-  round balance. A setting the harness configuration lacks is reported as
-  «The gates environment does not provide X» at the release file that
-  reads it, never as a place to edit under `.harness/`.
+  clean-environment pass runs in parallel with the full gates. These round
+  mechanics and the grouping below are this flow's only; pair and lead
+  rounds work as in alpha.85.
+- **One root cause.** Blocking findings that are new in the same round and
+  name the same setting the release introduces (a key the release adds to
+  an environment example or a compose file, absent from the merge-base
+  tree) share a `rootCause`: they reach the agent as one finding and count
+  as one in the round balance. Other `UPPER_SNAKE` names (constants, enum
+  values, error codes) are not grouped. A new finding never hides in an
+  older group: it counts as added even when an open finding of an earlier
+  round names the same setting, so the «added > closed» stop still works.
+  A group counts as closed only when no open blocking finding names its
+  setting; an open member of a group keeps its `rootCause`.
+- **Settings in protected places (every flow).** A setting the harness
+  configuration (`.harness/`) or another protected path lacks is reported
+  once per key as «Protected configuration does not provide X» at the
+  release file that reads it, never as a place to edit. When the full gates
+  pass on that head (run by this review or already recorded), the finding
+  is a non-blocking note that asks to confirm the setting is optional.
 - **Stops for the owner (exit 20):** the round cap (`release.maxRounds`,
   default **3** in this flow) is reached with blocking findings, or a new
   review is needed after the rounds are used up; a round brought more new

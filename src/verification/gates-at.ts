@@ -144,7 +144,7 @@ export interface GatesAtInput {
    */
   setupRetry?: SetupRetryOptions;
   /**
-   * Окружение прогона поднято (ревью a86 S1): lifecycle `setup`/`ready`
+   * Окружение прогона поднято: lifecycle `setup`/`ready`
    * прошёл, дальше — хранилище, prepare и gates. Проход в чистом окружении
    * ревью выпуска начинает свой setup только после этого.
    */
@@ -452,7 +452,7 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
     ...(ctx.retryStoreNetworkFailure ? { retryNetworkFailure: true } : {}),
   };
   await mkdir(root, { recursive: true });
-  // Метка процесса прогона (ревью a86 S3): уборка стеков состояния не
+  // Метка процесса прогона: уборка стеков состояния не
   // снимает стек прогона, пока этот процесс жив; снимается в конце.
   const pidMarker = join(root, RUN_PID_MARKER);
   await writeFile(pidMarker, String(process.pid) + '\n').catch(() => undefined);

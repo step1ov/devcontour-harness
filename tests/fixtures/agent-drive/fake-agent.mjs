@@ -109,8 +109,8 @@ if (codex) {
     is_error: false,
     result: text,
     session_id: session,
-    // Claude: расход одного вызова, не накопленный итог сессии (ревью a86
-    // S2) — controller не должен вычитать прежний ход.
+    // Claude: расход одного вызова, не накопленный итог сессии
+    // — controller не должен вычитать прежний ход.
     usage: {
       input_tokens: 1000,
       cache_read_input_tokens: 400,

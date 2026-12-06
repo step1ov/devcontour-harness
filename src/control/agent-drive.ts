@@ -1103,8 +1103,8 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
     const message = error instanceof Error ? error.message : String(error);
     /**
      * Попытка без раунда (A5): её расход reviewer — в итоге reviewer замеров.
-     * Предмет — раунда цикла, иначе любой роли репозитория (ревью a86 N4:
-     * при нескольких ролях умолчания нет — берутся предметы всех ролей).
+     * Предмет — раунда цикла, иначе любой роли репозитория
+     * (при нескольких ролях умолчания нет — берутся предметы всех ролей).
      */
     const recordRefused = (reason: string, onlySpent = false) => {
       loop = c.get();
@@ -1135,7 +1135,7 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
       });
     };
     // Прервано человеком: раунда нет, но вызовы reviewer до отмены оплачены
-    // (ревью a86 N4) — попытка записывается, если расход есть.
+    // — попытка записывается, если расход есть.
     if (input.signal?.aborted) {
       try {
         recordRefused('прервано: ' + message, true);
@@ -1181,7 +1181,7 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
     c.cap + refusedRounds(loop, record.id),
     loop.continued.includes(record.id),
   );
-  const balance = roundBalance(record, previous);
+  const balance = roundBalance(record, previous, { rootCauses: true });
   const ended = c.now();
   const reviewer = input.review.reviewerUsage(record.subject, iso(started));
   const entry: AgentRound = {

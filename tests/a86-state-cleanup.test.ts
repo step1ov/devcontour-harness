@@ -251,7 +251,7 @@ test('alpha.86 C2: корень controller этого состояния, отк
   assert.ok(existsSync(kept), 'живой процесс того же состояния');
 });
 
-test('ревью a86 S3: прогон с меткой процесса — идущий, пока процесс жив (и в долгом gate без изменений каталогов); метка умершего процесса — остаток; без метки — по давности', () => {
+test('alpha.86: прогон с меткой процесса — идущий, пока процесс жив (и в долгом gate без изменений каталогов); метка умершего процесса — остаток; без метки — по давности', () => {
   const state = realpathSync(mkdtempSync(join(tmpdir(), 'a86-run-pid-')));
   const p = (id: string) => composeProjectName(id, 'app');
   // Долгий gate: каталоги не менялись дольше RUN_LIVE_MS, процесс жив.
@@ -276,7 +276,7 @@ test('ревью a86 S3: прогон с меткой процесса — ид�
   assert.ok(stateRunProjects(state, { repositoryIds: ['app'] }).live.includes(p(dead)));
 });
 
-test('ревью a86 S4: образы с меткой проекта прогона снимаются только по ссылке `<проект>[-…]:<тег>`; общий тег (image: app:ready) не снимается ни по ссылке, ни по id', async () => {
+test('alpha.86: образы с меткой проекта прогона снимаются только по ссылке `<проект>[-…]:<тег>`; общий тег (image: app:ready) не снимается ни по ссылке, ни по id', async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'a86-label-images-')));
   const state = join(root, 'state');
   const gates = run(state, `GA-${uuid(31)}`, { result: 'result.json', repositoryId: 'app' });

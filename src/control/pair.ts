@@ -34,6 +34,7 @@ import {
 } from '../thin/prompt.ts';
 import { pairContinuedRecords } from './lead.ts';
 import { GATE_RULE_PREFIX, environmentGateFinding } from './review-code.ts';
+import { findingIdentifiers } from './root-cause.ts';
 
 /** Источник поручений потока pair (`source.connector` графов драйвера). */
 export const PAIR_CONNECTOR = 'pair';
@@ -235,14 +236,17 @@ export const openBlocking = (record: CodeReviewRecord) =>
  * прежнем раунде и закрытые или снятые (`withdrawn`) этим. Без прежнего
  * раунда — по `openedIn` и `changedIn` записи.
  *
- * Одна причина — одна находка (alpha.86, P20b-3): находки с общим
- * `rootCause` считаются одной. Группа новая, только если ни одна её открытая
- * находка не была открыта прежде; закрыта, только если открытых находок с
- * этой причиной не осталось.
+ * Одна причина — одна находка (alpha.86, поток agent: `rootCauses`; pair и
+ * ведущий — как в alpha.85): новые находки с общим
+ * `rootCause` — одна новая, и новая, даже если прежняя открытая находка
+ * называет ту же причину (DR5); закрытые с общим `rootCause` — одна
+ * закрытая, и закрытая, только если ни одна открытая блокирующая находка
+ * эту причину не называет (`rootCause` или имя в тексте, правиле, пути).
  */
 export function roundBalance(
   record: CodeReviewRecord,
   previous?: CodeReviewRecord,
+  options: { rootCauses?: boolean } = {},
 ): { added: number; closed: number } {
   const blocking = record.findings.filter((f) => f.severity === 'blocking');
   const before = previous && new Set(openBlocking(previous).map((f) => f.id));
@@ -256,31 +260,27 @@ export function roundBalance(
   );
   const surfaced = (f: { rule?: string | undefined }) =>
     !!f.rule?.startsWith(GATE_RULE_PREFIX) && released.has(f.rule.slice(GATE_RULE_PREFIX.length));
+  const added = blocking.filter(
+    (f) =>
+      f.status === 'open' &&
+      (before ? !before.has(f.id) : f.openedIn === record.round) &&
+      !surfaced(f),
+  );
+  const closed = blocking.filter(
+    (f) =>
+      f.status !== 'open' &&
+      f.changedIn === record.round &&
+      (before ? before.has(f.id) : f.openedIn < record.round),
+  );
+  if (!options.rootCauses) return { added: added.length, closed: closed.length };
   const unit = (f: { id: string; rootCause?: string | undefined }) =>
-    f.rootCause ? 'cause:' + f.rootCause : f.id;
+    f.rootCause ? 'cause:' + f.rootCause : 'id:' + f.id;
   const open = blocking.filter((f) => f.status === 'open');
-  const fresh = (f: (typeof blocking)[number]) =>
-    before ? !before.has(f.id) : f.openedIn === record.round;
-  const old = new Set(open.filter((f) => !fresh(f)).map(unit));
-  const openUnits = new Set(open.map(unit));
+  const named = (cause: string) =>
+    open.some((f) => f.rootCause === cause || findingIdentifiers(f).has(cause));
   return {
-    added: new Set(
-      open
-        .filter((f) => fresh(f) && !surfaced(f))
-        .map(unit)
-        .filter((u) => !old.has(u)),
-    ).size,
-    closed: new Set(
-      blocking
-        .filter(
-          (f) =>
-            f.status !== 'open' &&
-            f.changedIn === record.round &&
-            (before ? before.has(f.id) : f.openedIn < record.round),
-        )
-        .map(unit)
-        .filter((u) => !openUnits.has(u)),
-    ).size,
+    added: new Set(added.map(unit)).size,
+    closed: new Set(closed.filter((f) => !f.rootCause || !named(f.rootCause)).map(unit)).size,
   };
 }
 

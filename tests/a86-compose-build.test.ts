@@ -136,7 +136,7 @@ test('alpha.86 C3: doctor предупреждает о шаге compose build �
   assert.ok(!(quiet.warnings ?? []).some((w) => w.startsWith('compose-build-per-run')));
 });
 
-test('ревью a86 N6: сборка — по подкоманде compose, не по подстроке; env-up — любым путём к harness; общий lifecycle политики — в checkout репозитория', () => {
+test('alpha.86: сборка — по подкоманде compose, не по подстроке; env-up — любым путём к harness; общий lifecycle политики — в checkout репозитория', () => {
   // `--profile build up` — подъём, не сборка; `up --build` и `build` после глобальных флагов — сборка.
   const profile = project(
     { [file]: PREBUILT },

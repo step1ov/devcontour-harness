@@ -53,14 +53,17 @@ import { measuredInvoke } from '../engine/measured.ts';
 import { HARNESS_VERSION } from '../package.ts';
 import { GATES_RESULT_FILE } from './gates-check.ts';
 import { findingIdentifiers, introducedIdentifiers, rootCauseGroups } from './root-cause.ts';
+import { SAFE_DEFAULT_TEXT } from './safe-default.ts';
 import {
-  GATES_ENVIRONMENT_TEXT,
+  PROTECTED_SETTING_TEXT,
   SETTING_RULE_PREFIX,
   settingMissMessage,
   settingMissEnvironment,
   settingMissOpen,
   settingMissSource,
+  releaseSettingKeys,
   settingMisses,
+  withGatesPassed,
 } from './setting-check.ts';
 
 /** Git без обрезки вывода: stdout целиком (Buffer), предел — `maxBuffer`. */
@@ -223,7 +226,7 @@ export function defaultReleaseSubject(
 }
 
 /**
- * Предметы ревью выпуска всех ролей репозитория (ревью a86 N4): роль,
+ * Предметы ревью выпуска всех ролей репозитория: роль,
  * которую выбрало ревью, вызывающему неизвестна, а расход reviewer
  * записан под предметом этой роли.
  */
@@ -331,7 +334,7 @@ export interface CleanEnvOutcome {
     preexisting?: string[];
     /** Провалы окружения или инструмента: заметки. */
     environment?: string[];
-    /** Повторы упавших шагов setup/ready прохода (alpha.86 A2, ревью a86 N2). */
+    /** Повторы упавших шагов setup/ready прохода (alpha.86 A2). */
     setupRetries?: SetupRetry[];
   };
 }
@@ -685,7 +688,7 @@ export async function reviewBranch(
         : '',
       delta ? releaseDeltaText(delta, last!.round) : '',
       settings.size
-        ? 'Mechanical setting check by the controller (already recorded as blocking findings of this round; do not report them again): ' +
+        ? 'Mechanical setting check by the controller (already recorded as findings of this round; do not report them again): ' +
           JSON.stringify([...settings.values()].map((x) => ({ path: x.path, message: x.message })))
         : '',
       contract?.prompt ?? '',
@@ -695,6 +698,7 @@ export async function reviewBranch(
       release ? PLAIN_CHECKOUT_RELEASE_TEXT : '',
       release ? RELEASE_SCOPE_TEXT : '',
       release ? RELEASE_DEFECT_CLASSES_TEXT : '',
+      release ? reviewerProtectedPathsText(repo.protectedPaths) : '',
       angle ?? '',
       'Report execution.commands or an empty list with execution.noCommandsReason. Findings need a message; use null where a field does not apply.',
       names.length
@@ -717,7 +721,7 @@ export async function reviewBranch(
   let passes: ReviewPassesRecord | undefined;
   let independent: CodeReviewRecord['independent'];
   /**
-   * Проход этого вызова прерван (ревью a86 B1): вернулся отменённым или по
+   * Проход этого вызова прерван: вернулся отменённым или по
    * таймауту, или уже после отмены вызова. Адаптер отмену не бросает, а
    * возвращает (`cancelled`), так что неполный набор проходов выглядел бы
    * как итог `ok`; такой набор не хранится — повтор исполняет проходы снова.
@@ -800,7 +804,7 @@ export async function reviewBranch(
   // Только договор из файлов (поток agent): pair и lead заморожены.
   const passKey = contract?.inputs?.length
     ? digestOf({
-        // Версия harness (ревью a86 N1): итог, записанный другой версией, не
+        // Версия harness: итог, записанный другой версией, не
         // берётся — форма записи и запроса могла измениться.
         harness: HARNESS_VERSION,
         subject,
@@ -1084,6 +1088,18 @@ export async function reviewBranch(
   // Полный прогон gates, шедший параллельно с проходами (alpha.84, A4).
   const gatesRun = release?.gates ? await release.gates : undefined;
   const cleanRun = cleanStarted ? await cleanStarted : undefined;
+  // Полный прогон gates на head прошёл (alpha.86, ревью B-S1): этот, или
+  // годный записанный — без него review-release прогона не начинает
+  // (`fullGatesProblem`), будь то `harness gates --sha` или прежняя попытка.
+  const fullGatesPassed = gatesRun ? gatesRun.run.passed : !!release;
+  // Находка защищённой конфигурации (alpha.86, решение DR4): прошли
+  // gates — заметка (подтвердить необязательность), иначе — блокирующая.
+  const protectedSetting = <T extends { message: string }>(x: T) =>
+    ({
+      ...x,
+      message: withGatesPassed(x.message, fullGatesPassed),
+      severity: fullGatesPassed ? ('note' as const) : ('blocking' as const),
+    }) as T & { severity: 'note' | 'blocking' };
   // Находки controller этого раунда: явный ID (провал gate — по gate, пропуск
   // настройки — по переменной и месту), не по тексту: тот же провал с другим
   // выводом — та же находка.
@@ -1114,11 +1130,17 @@ export async function reviewBranch(
           },
         ] as const,
     ),
-    // Окружение gates без настройки (alpha.86): полный прогон gates прошёл —
-    // выпуск работает без неё, находки нет.
-    ...[...settings]
-      .filter(([, v]) => !(gatesRun?.run.passed && v.message.startsWith(GATES_ENVIRONMENT_TEXT)))
-      .map(([k, v]) => [k, { ...v, severity: 'blocking' }] as const),
+    // Защищённая конфигурация без настройки (alpha.86): прошли полные
+    // gates — заметка, не блокирующая (DR4).
+    ...[...settings].map(
+      ([k, v]) =>
+        [
+          k,
+          v.message.startsWith(PROTECTED_SETTING_TEXT)
+            ? protectedSetting(v)
+            : { ...v, severity: 'blocking' as const },
+        ] as const,
+    ),
   ]);
   const parsed = reviewResultSchema.safeParse(response.output);
   const issue = parsed.error?.issues[0];
@@ -1280,11 +1302,17 @@ export async function reviewBranch(
         }
         const basis = f.rule!.startsWith(GATE_RULE_PREFIX)
           ? `controller: gate passed in the full gates run on ${head.slice(0, 12)}`
-          : (settingsClosed.get(f.id) ??
-            (gatesRun?.run.passed && f.message.startsWith(GATES_ENVIRONMENT_TEXT)
-              ? `controller: the full gates passed on ${head.slice(0, 12)} without it in the gates environment`
-              : undefined));
-        return basis ? { ...f, status: 'closed' as const, changedIn: round, basis } : f;
+          : settingsClosed.get(f.id);
+        if (basis) return { ...f, status: 'closed' as const, changedIn: round, basis };
+        // Находка защищённой конфигурации держится; её вес — по полному
+        // прогону gates этого head (DR4): прошёл — заметка, нет — блокирующая.
+        if (f.message.startsWith(PROTECTED_SETTING_TEXT)) {
+          const now = protectedSetting(f);
+          return now.severity === f.severity && now.message === f.message
+            ? f
+            : { ...now, changedIn: round };
+        }
+        return f;
       }
       const t = transitions.get(f.id);
       // Заметка, выданная снова (R5), открыта, что бы ни сказал переход.
@@ -1330,7 +1358,11 @@ export async function reviewBranch(
         changedIn: round,
       })),
   ];
-  const findings = release ? await withRootCauses(path, mergeBase, diff, listed) : listed;
+  // Одна причина — одна находка (alpha.86): только поток agent
+  // (договор из файлов); pair и lead — как в alpha.85.
+  const findings = contract?.inputs?.length
+    ? await withRootCauses(path, mergeBase, head, names, diff, listed, lastFindings)
+    : listed;
   /** Повторы шагов setup/ready — в запись раунда, в её пределах и с маской. */
   const retriesRecord = (list: readonly SetupRetry[]) =>
     list.slice(0, 20).map((r) => ({
@@ -1500,7 +1532,7 @@ async function storePasses(stateDir: string, key: string, value: StoredPasses) {
 
 /**
  * Итог проходов того же запроса; нет — `undefined` (проходы исполняются).
- * Файл проверяется по схемам записи раунда (ревью a86 N1): не читается или
+ * Файл проверяется по схемам записи раунда: не читается или
  * не проходит проверку — убирается и не берётся, иначе каждый повтор того
  * же head падал бы на нём при записи раунда.
  */
@@ -1612,7 +1644,9 @@ export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): st
  * (поток pair, исправления выпуска) их ищет каждый проход ревью выпуска.
  */
 export const RELEASE_DEFECT_CLASSES_TEXT =
-  'Defect classes to search in every release round, in all the code this release adds or changes (the diff base..head): tests weakened so that they pass without proving the behaviour — skipped, made conditional, or silently passing when the environment, a service or a setting is missing (a missing test environment must fail the run, not skip it); environment or config lookups that fall back to standard ports, default hosts or default services instead of failing when the setting is missing; untrusted input accepted without decoding or validating its content (for example an upload accepted by its container type or extension without a decodable image, a payload stored without validation). Each instance in the release diff is a blocking finding with path, line and evidence; the same class in code the release did not touch is a note that starts with "existing, outside the release".';
+  'Defect classes to search in every release round, in all the code this release adds or changes (the diff base..head): tests weakened so that they pass without proving the behaviour — skipped, made conditional, or silently passing when the environment, a service or a setting is missing (a missing test environment must fail the run, not skip it); environment or config lookups that fall back to standard ports, default hosts or default services instead of failing when the setting is missing (the safe default defined below is not this class); untrusted input accepted without decoding or validating its content (for example an upload accepted by its container type or extension without a decodable image, a payload stored without validation). Each instance in the release diff is a blocking finding with path, line and evidence; the same class in code the release did not touch is a note that starts with "existing, outside the release".' +
+  ' ' +
+  SAFE_DEFAULT_TEXT;
 
 /** Начало заметки о дефекте вне выпуска (alpha.85): в поручения исправлений не попадает. */
 export const OUTSIDE_RELEASE_NOTE = 'existing, outside the release';
@@ -1790,32 +1824,62 @@ export const RELEASE_SCOPE_TEXT = [
 export const SECOND_FIRST_PASS_TEXT = [
   'Your angle in this independent pass: a checklist, not a read-through. Another reviewer reads the same release independently; do not repeat a general read.',
   '1. Contract checklist: before reading the diff, write down every item of the RELEASE CONTRACT above — each acceptance criterion of each order, each requirement of the briefs and each owner answer — and check each item against the code at head (where it is implemented, which path a user takes, what happens on its failure path). An item that is not met at head is a blocking finding that names the item.',
-  '2. Known defect classes: search all the code this release adds or changes for each of these: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives that the release may change (environment examples, config schema and validation, docs, tests, and compose and deploy files where the briefs allow changing them) — a place the briefs forbid and a protected path such as the harness configuration (.harness/) are not places to update: there a new setting is a finding only if the release does not work without it (it must work without it or be optional with a safe default), and the finding is anchored at the changed file that reads it; a defect fixed at one line but not by class — when you find one instance, look for the same class in every other changed file and place of the release (in code the release did not touch it is a note "existing, outside the release").',
+  '2. Known defect classes: search all the code this release adds or changes for each of these: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives that the release may change (environment examples, config schema and validation, docs, tests, and compose and deploy files where the briefs allow changing them) — a place the briefs forbid and a protected path such as the harness configuration (.harness/) are not places to update: there a new setting is a finding only if the release does not work without it (it must work without it or be optional with a safe default, as defined below), and the finding is anchored at the changed file that reads it; a defect fixed at one line but not by class — when you find one instance, look for the same class in every other changed file and place of the release (in code the release did not touch it is a note "existing, outside the release").',
+  SAFE_DEFAULT_TEXT,
   'Report every instance as its own finding with path, line, rule and evidence.',
 ].join('\n');
 
 /**
- * Одна причина — одна находка (alpha.86, P20b-3): открытые блокирующие
- * находки раунда, которые называют один идентификатор, введённый выпуском,
- * получают общий `rootCause` (root-cause.ts); у прочих открытых он снят,
- * у закрытых — прежний. Отказ git — без групп.
+ * Защищённые пути политики в запросе reviewer ревью выпуска (alpha.86):
+ * правило настроек и второй проход их исключают из мест обновления, но без
+ * списка reviewer их не знал. Пусто — пустая строка.
  */
-async function withRootCauses(
+export function reviewerProtectedPathsText(paths: readonly string[] | undefined): string {
+  const list = [...new Set(paths ?? [])].slice(0, 100);
+  return list.length
+    ? 'Protected paths of this repository (policy): the release never edits them, so they are not places to update for a setting; a setting such a path lacks is a finding only if the release does not work without it, anchored at the changed file that reads it:\n' +
+        list.map((p) => `- ${p}`.slice(0, 500)).join('\n')
+    : '';
+}
+
+/**
+ * Одна причина — одна находка (alpha.86; поток agent, решения DR1, DR5):
+ * новые в этом раунде открытые блокирующие находки (не открытые
+ * блокирующие в прежнем раунде), которые называют одну настройку,
+ * введённую выпуском (`releaseSettingKeys`, и её нет в дереве merge-base),
+ * получают общий `rootCause` (root-cause.ts); у прочих новых он снят.
+ * Прежние открытые и закрытые находки свой `rootCause` хранят: оставшаяся
+ * в группе одна находка — та же причина. Отказ git — без новых групп.
+ */
+export async function withRootCauses(
   repo: string,
   mergeBase: string,
+  head: string,
+  files: readonly string[],
   diff: string,
   findings: CodeReviewRecord['findings'],
+  previous: CodeReviewRecord['findings'],
 ): Promise<CodeReviewRecord['findings']> {
-  const open = findings.filter((f) => f.status === 'open' && f.severity === 'blocking');
-  const introduced = await introducedIdentifiers(
-    repo,
-    mergeBase,
-    open.flatMap((f) => [...findingIdentifiers(f)]),
-    addedTokens(diff),
-  ).catch(() => new Set<string>());
-  const groups = rootCauseGroups(open, introduced);
+  const before = new Set(
+    previous.filter((f) => f.status === 'open' && f.severity === 'blocking').map((f) => f.id),
+  );
+  const fresh = findings.filter(
+    (f) => f.status === 'open' && f.severity === 'blocking' && !before.has(f.id),
+  );
+  const freshIds = new Set(fresh.map((f) => f.id));
+  const introduced = await releaseSettingKeys(repo, mergeBase, head, files)
+    .then((settings) =>
+      introducedIdentifiers(
+        repo,
+        mergeBase,
+        fresh.flatMap((f) => [...findingIdentifiers(f)]).filter((k) => settings.has(k)),
+        addedTokens(diff),
+      ),
+    )
+    .catch(() => new Set<string>());
+  const groups = rootCauseGroups(fresh, introduced);
   return findings.map((f) => {
-    if (f.status !== 'open') return f;
+    if (!freshIds.has(f.id)) return f;
     const cause = groups.get(f.id);
     if (cause) return { ...f, rootCause: cause };
     if (!f.rootCause) return f;

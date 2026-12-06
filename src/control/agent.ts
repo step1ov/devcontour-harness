@@ -47,6 +47,7 @@ import {
 } from '../thin/prompt.ts';
 import { briefFrameConditions, openBlocking, roundBalance } from './pair.ts';
 import { groupedBlocking } from './root-cause.ts';
+import { SAFE_DEFAULT_TEXT } from './safe-default.ts';
 import { CLEAN_ENV_RULE_PREFIX, GATE_RULE_PREFIX, environmentGateFinding } from './review-code.ts';
 
 /** Каталог циклов agent в каталоге состояния. */
@@ -270,7 +271,7 @@ export function frameExcerptBeyond(brief: string, conditions: readonly string[])
  * `briefFrameConditions` выписывает из постановки. `excerpt` — ещё то, что
  * разделы рамок постановки добавляют к этому списку (в сообщениях, где
  * постановки целиком нет; в первом запросе она есть целиком).
- * `protectedPaths` (alpha.86, P20b-2) — защищённые пути политики рядом с
+ * `protectedPaths` (alpha.86) — защищённые пути политики рядом с
  * рамками: их не правят и ради настройки.
  */
 export function frameText(
@@ -294,13 +295,15 @@ export function frameText(
 }
 
 /**
- * Защищённые пути политики (alpha.86, P20b-2): не правятся ни ради
+ * Защищённые пути политики (alpha.86): не правятся ни ради
  * исправления, ни ради новой настройки; пусто — пустая строка.
  */
 export function protectedPathsText(paths: readonly string[] | undefined): string {
   const list = [...new Set(paths ?? [])].slice(0, 100);
   return list.length
-    ? 'Protected paths of this repository (policy): never edit them, not even to add a setting; if your change would need one of them, change your approach (for example a setting that is optional with a safe default) or say so in a note:\n' +
+    ? 'Protected paths of this repository (policy): never edit them, not even to add a setting; if your change would need one of them, change your approach (for example a setting that is optional with a safe default) and say so in your final message. ' +
+        SAFE_DEFAULT_TEXT +
+        '\n' +
         list.map((p) => `- ${p}`.slice(0, 500)).join('\n')
     : '';
 }
@@ -370,7 +373,7 @@ const findingText = (f: CodeReviewRecord['findings'][number]) =>
 
 /**
  * Пункт списка исправлений: находка или группа одной причины (alpha.86,
- * P20b-3) — одна находка со всеми связанными местами.
+ * поток agent) — одна находка со всеми связанными местами.
  */
 const groupLine = (
   g: { rootCause?: string; members: CodeReviewRecord['findings'] },
@@ -543,7 +546,7 @@ export function agentRoundDecision(
       stop: 'round-cap',
       reason: `предел раундов ревью выпуска исчерпан: раунд ${record.round} из ${cap} (release.maxRounds) оставил ${groupedBlocking(open).length} блокирующих находок — решите: ещё один раунд исправлений — тот же harness agent drive с флагом --continue-round; больше раундов — поднять release.maxRounds; или принять ограничения, или изменить постановку`,
     };
-  const balance = roundBalance(record, previous);
+  const balance = roundBalance(record, previous, { rootCauses: true });
   if (record.round > 1 && balance.added > balance.closed)
     return {
       kind: 'owner',
@@ -654,8 +657,8 @@ export function addTokens(a: AgentTokens, b: AgentTokens): AgentTokens {
  * прежнего хотя бы по одному счётчику — не накопленный, берётся как есть.
  * Ход без числа токенов прежний итог не меняет.
  *
- * Только codex (`source: 'codex-turn-events'`, ревью a86 S2): накопление
- * подтверждено потоками пилота. Итог claude (`result.usage`) считается
+ * Только codex (`source: 'codex-turn-events'`): накопление
+ * подтверждено реальными потоками codex. Итог claude (`result.usage`) считается
  * расходом одного вызова и берётся как есть, пока поток `claude -p --resume`
  * не записан и не проверен тестом.
  */

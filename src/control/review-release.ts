@@ -384,7 +384,7 @@ export async function reviewRelease(
   const agentFlow = !!input.inputs;
   // Окружение полного прогона поднято (setup/ready прошли) или прогон
   // закончен: раньше проход в чистом окружении свой setup не начинает (ревью
-  // a86 S1: две сборки образов и два подъёма стека разом).
+  // alpha.86: две сборки образов и два подъёма стека разом).
   let fullReadyResolve: () => void = () => undefined;
   const fullReady = new Promise<void>((r) => (fullReadyResolve = r));
   const gates = problem()
@@ -519,7 +519,7 @@ async function releaseGates(
   stop: AbortController,
   /** Повтор упавшего шага setup/ready (alpha.86 A2, поток agent). */
   retry = false,
-  /** Окружение прогона поднято (ревью a86 S1). */
+  /** Окружение прогона поднято. */
   onEnvironmentReady?: () => void,
 ): Promise<ReleaseGatesOutcome> {
   const startedAt = Date.now();
@@ -657,7 +657,7 @@ async function cleanPass(
     sha: string;
     mergeBase?: string;
     full: Promise<ReleaseGatesOutcome> | undefined;
-    /** Окружение полного прогона поднято или прогон закончен (ревью a86 S1). */
+    /** Окружение полного прогона поднято или прогон закончен. */
     fullReady?: Promise<void>;
     signal: AbortSignal;
     /**
@@ -681,7 +681,7 @@ async function cleanPass(
     await o.full?.catch(() => undefined);
     return { set: [], findings: [], unknown };
   }
-  // Рядом с полным прогоном — только безопасно (ревью a86 S1, решение
+  // Рядом с полным прогоном — только безопасно (alpha.86, решение
   // владельца): иначе после него, как в alpha.85 и как в потоках pair и lead.
   const unsafe =
     o.parallel && o.full
@@ -695,7 +695,7 @@ async function cleanPass(
       `harness: review-release: проход в чистом окружении на ${o.sha.slice(0, 12)} — после полного прогона gates, не рядом с ним: ${unsafe}\n`,
     );
   const parallel = o.parallel && !!o.full && !unsafe;
-  // Повторы упавших шагов setup/ready прохода (ревью a86 N2): в запись раунда.
+  // Повторы упавших шагов setup/ready прохода: в запись раунда.
   const setupRetries: SetupRetry[] = [];
   const retryInto = o.retry ? setupRetries : undefined;
   const withRetries = (r: CleanEnvOutcome): CleanEnvOutcome =>
@@ -711,7 +711,7 @@ async function cleanPass(
   const signal = withTimeout(o.signal, fullGatesBudgetMs(ctx.policy, repo) * (parallel ? 3 : 2));
   // Поток agent (alpha.86, A4): проход на голове идёт рядом с полным
   // прогоном, а не после него — его стена не на критическом пути; его setup
-  // начинается, когда окружение полного прогона поднято (ревью a86 S1).
+  // начинается, когда окружение полного прогона поднято.
   const pending = parallel
     ? (o.fullReady ?? Promise.resolve())
         .then((): Promise<CleanRun> | CleanRun =>
@@ -879,7 +879,7 @@ async function cleanPass(
 
 /**
  * Почему проход в чистом окружении нельзя вести рядом с полным прогоном
- * gates (ревью a86 S1, решение владельца); безопасно — `undefined`. Рядом —
+ * gates (alpha.86, решение владельца); безопасно — `undefined`. Рядом —
  * только когда порты хоста у каждого прогона свои (облегчённый режим с
  * `attemptEnv.ports`), у gates нет ресурсов аренды (иначе один прогон ждёт
  * другой внутри своего предела), шаги lifecycle не называют имя проекта

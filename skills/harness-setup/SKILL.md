@@ -74,14 +74,17 @@ In light mode:
   stack; `doctor` warns `compose-build-per-run` for a lifecycle that builds
   images on every run. Choose in this order and write the choice in the
   setup report:
-  1. the project's development compose (backing services: database, object
-     storage, broker, image proxy, gateway) from pulled or local images
-     (`image:` with a tag; drop `build:` from the mirrored services), and
-     the product's own processes started by the gates and test helpers from
+  1. copy the project's development compose (backing services: database,
+     object storage, broker, image proxy, gateway), not the production one:
+     for each service keep `image:` with a tag and remove `build:`; the
+     product's own processes are started by the gates and test helpers from
      the checkout's build — the build gates already produce it;
   2. an image the project builds once (a local base or tool image): build
-     it during setup and reference it by tag (`image:` with
-     `pull_policy: never`); never rebuild it in `lifecycle`;
+     it during setup with `docker build -t <name>:<tag> …`, outside check
+     runs (not a compose build under a check-run project: the teardown
+     removes images labelled with a check-run project), and reference it by
+     tag (`image:` with `pull_policy: never`); never rebuild it in
+     `lifecycle`;
   3. product images built per run only when the release itself must be
      verified as images (it changes a Dockerfile or deployment files) and
      no host path exists: then in one gate, not in `setup`/`ready`, and
