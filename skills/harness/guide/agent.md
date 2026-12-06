@@ -61,7 +61,12 @@ $H agent drive --brief brief.md [--owner-answers answers.md] [--base <ref>] \
   `gatesRun.setupRetries`). If the setup still fails after the reviewer
   passes finished, their results are kept and a rerun on the same HEAD
   reuses them instead of calling the reviewer again (`passesFrom`). The
-  clean-environment pass runs in parallel with the full gates. These round
+  clean-environment pass runs in parallel with the full gates only where
+  that is safe: light mode with per-run host ports (`attemptEnv.ports`), no
+  `-p` in lifecycle steps, no `container_name`, top-level `name:` or fixed
+  host ports in the compose files, and no leased resources on the gates;
+  its setup starts after the full run's environment is up. Otherwise it
+  runs after the full run, as in alpha.85. These round
   mechanics and the grouping below are this flow's only; pair and lead
   rounds work as in alpha.85.
 - **One root cause.** Blocking findings that are new in the same round and

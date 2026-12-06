@@ -452,12 +452,13 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
     ...(ctx.retryStoreNetworkFailure ? { retryNetworkFailure: true } : {}),
   };
   await mkdir(root, { recursive: true });
-  // Метка процесса прогона: уборка стеков состояния не
-  // снимает стек прогона, пока этот процесс жив; снимается в конце.
+  // Метка процесса прогона: pid и время начала; уборка стеков состояния не
+  // снимает стек прогона, пока этот процесс жив (и метка не старше
+  // `RUN_PID_MAX_MS`); снимается в конце.
   const pidMarker = join(root, RUN_PID_MARKER);
-  await writeFile(pidMarker, String(process.pid) + '\n').catch(() => undefined);
-  await mkdir(dirname(cwd), { recursive: true });
   try {
+    await mkdir(dirname(cwd), { recursive: true });
+    await writeFile(pidMarker, `${process.pid} ${Date.now()}\n`).catch(() => undefined);
     await withResources(
       {
         resources: ctx.policy.resources,

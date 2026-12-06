@@ -236,12 +236,19 @@ export const openBlocking = (record: CodeReviewRecord) =>
  * прежнем раунде и закрытые или снятые (`withdrawn`) этим. Без прежнего
  * раунда — по `openedIn` и `changedIn` записи.
  *
+ * Смена веса открытой находки (alpha.86: заметка защищённой конфигурации
+ * становится блокирующей, когда полные gates head упали, и обратно) — не
+ * новый дефект: открытая в прежнем раунде заметка, ставшая блокирующей, не
+ * новая; блокирующая, ставшая заметкой, — закрытая для баланса.
+ *
  * Одна причина — одна находка (alpha.86, поток agent: `rootCauses`; pair и
  * ведущий — как в alpha.85): новые находки с общим
  * `rootCause` — одна новая, и новая, даже если прежняя открытая находка
- * называет ту же причину (DR5); закрытые с общим `rootCause` — одна
- * закрытая, и закрытая, только если ни одна открытая блокирующая находка
- * эту причину не называет (`rootCause` или имя в тексте, правиле, пути).
+ * называет ту же причину; закрытые с общим `rootCause` — одна
+ * закрытая, и закрытая, только если ни одна блокирующая находка, открытая
+ * и до этого раунда, и сейчас, эту причину не называет (`rootCause` или имя
+ * в тексте, правиле, пути): новая находка, упомянувшая ту же настройку,
+ * прежнюю группу открытой не держит.
  */
 export function roundBalance(
   record: CodeReviewRecord,
@@ -250,7 +257,12 @@ export function roundBalance(
 ): { added: number; closed: number } {
   const blocking = record.findings.filter((f) => f.severity === 'blocking');
   const before = previous && new Set(openBlocking(previous).map((f) => f.id));
-  // Каскад (alpha.85, ревью B-S5): корень, закрытый этим раундом, держал
+  // Открытые в прежнем раунде с любым весом (заметки тоже).
+  const openBefore =
+    previous && new Set(previous.findings.filter((f) => f.status === 'open').map((f) => f.id));
+  const wasOpen = (f: { id: string; openedIn: number }) =>
+    openBefore ? openBefore.has(f.id) : f.openedIn < record.round;
+  // Каскад (alpha.85): корень, закрытый этим раундом, держал
   // gates прежнего раунда; их находки теперь — не новые дефекты, а то, что
   // прогон прежде не проверял.
   const released = new Set(
@@ -263,21 +275,29 @@ export function roundBalance(
   const added = blocking.filter(
     (f) =>
       f.status === 'open' &&
-      (before ? !before.has(f.id) : f.openedIn === record.round) &&
+      (before ? !before.has(f.id) && !openBefore!.has(f.id) : f.openedIn === record.round) &&
       !surfaced(f),
   );
-  const closed = blocking.filter(
-    (f) =>
-      f.status !== 'open' &&
-      f.changedIn === record.round &&
-      (before ? before.has(f.id) : f.openedIn < record.round),
-  );
+  const closed = [
+    ...blocking.filter(
+      (f) =>
+        f.status !== 'open' &&
+        f.changedIn === record.round &&
+        (before ? before.has(f.id) : f.openedIn < record.round),
+    ),
+    // Блокирующая прежнего раунда, ставшая открытой заметкой.
+    ...(before
+      ? record.findings.filter(
+          (f) => f.severity !== 'blocking' && f.status === 'open' && before.has(f.id),
+        )
+      : []),
+  ];
   if (!options.rootCauses) return { added: added.length, closed: closed.length };
   const unit = (f: { id: string; rootCause?: string | undefined }) =>
     f.rootCause ? 'cause:' + f.rootCause : 'id:' + f.id;
-  const open = blocking.filter((f) => f.status === 'open');
+  const stillOpen = blocking.filter((f) => f.status === 'open' && wasOpen(f));
   const named = (cause: string) =>
-    open.some((f) => f.rootCause === cause || findingIdentifiers(f).has(cause));
+    stillOpen.some((f) => f.rootCause === cause || findingIdentifiers(f).has(cause));
   return {
     added: new Set(added.map(unit)).size,
     closed: new Set(closed.filter((f) => !f.rootCause || !named(f.rootCause)).map(unit)).size,
