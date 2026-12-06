@@ -609,6 +609,69 @@ export function addTokens(a: AgentTokens, b: AgentTokens): AgentTokens {
   };
 }
 
+/**
+ * Расход каждого хода сверх прежнего хода той же сессии (alpha.86, A5):
+ * продолжение сессии (`exec resume` codex, `--resume` claude) сообщает
+ * накопленный итог сессии, а не расход хода — сумма ходов считала первый ход
+ * столько раз, сколько было продолжений. Вычитается последний итог той же
+ * сессии; итог меньше прежнего хотя бы по одному счётчику — не накопленный,
+ * берётся как есть. Ход без числа токенов прежний итог не меняет.
+ */
+export function turnUsageIncrements(
+  turns: readonly Pick<AgentLoop['turns'][number], 'resumed' | 'sessionId' | 'usage'>[],
+): (Usage | undefined)[] {
+  const last = new Map<string, Usage>();
+  const keys = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const;
+  return turns.map((t) => {
+    const usage = t.usage;
+    if (!usage) return undefined;
+    const prev = t.resumed && t.sessionId ? last.get(t.sessionId) : undefined;
+    if (t.sessionId && usage.inputTokens !== null) last.set(t.sessionId, usage);
+    if (!prev) return usage;
+    const grows = keys.every((k) => {
+      const a = prev[k];
+      const b = usage[k];
+      return a === null || b === null || b >= a;
+    });
+    const usdGrows =
+      prev.reportedUsd === null ||
+      usage.reportedUsd === null ||
+      usage.reportedUsd >= prev.reportedUsd;
+    if (!grows || !usdGrows) return usage;
+    const minus = (a: number | null, b: number | null) => (a === null || b === null ? a : a - b);
+    return {
+      ...usage,
+      inputTokens: minus(usage.inputTokens, prev.inputTokens),
+      outputTokens: minus(usage.outputTokens, prev.outputTokens),
+      cacheReadTokens: minus(usage.cacheReadTokens, prev.cacheReadTokens),
+      cacheWriteTokens: minus(usage.cacheWriteTokens, prev.cacheWriteTokens),
+      reportedUsd:
+        usage.reportedUsd === null || prev.reportedUsd === null
+          ? usage.reportedUsd
+          : Math.max(0, Math.round((usage.reportedUsd - prev.reportedUsd) * 1e9) / 1e9),
+    };
+  });
+}
+
+/**
+ * Модель из команды хода (alpha.86, A5): `--model X`, `--model=X`, `-m X`
+ * или настройка codex `-c model="X"`; нет — `null`. Поток codex `--json`
+ * модель не называет, и без этого `turns[].model` оставался пустым.
+ */
+export function argvModel(argv: readonly string[]): string | null {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    const next = argv[i + 1];
+    if ((a === '--model' || a === '-m') && next && !next.startsWith('-')) return next.slice(0, 200);
+    if (a.startsWith('--model=') && a.length > 8) return a.slice(8, 208);
+    if (a === '-c' && next) {
+      const m = /^model\s*=\s*"?([^"]+)"?$/.exec(next.trim());
+      if (m) return m[1]!.slice(0, 200);
+    }
+  }
+  return null;
+}
+
 /** Замеры цикла (Z8): минуты ходов агента, раундов ревью и gates, ожидания владельца, токены. */
 export function agentTimings(loop: AgentLoop, now = Date.now()): AgentTimings {
   const turnMs = (t: AgentLoop['turns'][number]) =>
@@ -632,13 +695,23 @@ export function agentTimings(loop: AgentLoop, now = Date.now()): AgentTimings {
     reviewMinutes: minutes(reviewMs),
     ownerWaitMinutes: minutes(Math.max(0, waitMs)),
     wallMinutes: minutes(Math.max(0, end - Date.parse(loop.createdAt))),
-    tokens: {
-      agent: loop.turns.reduce((s, t) => (t.usage ? addUsage(s, t.usage) : s), emptyTokens()),
-      reviewer: loop.rounds.reduce(
+    tokens: (() => {
+      const refused = (loop.refused ?? []).reduce(
         (s, r) => (r.reviewer ? addTokens(s, r.reviewer) : s),
         emptyTokens(),
-      ),
-    },
+      );
+      return {
+        agent: turnUsageIncrements(loop.turns).reduce(
+          (s, u) => (u ? addUsage(s, u) : s),
+          emptyTokens(),
+        ),
+        reviewer: loop.rounds.reduce(
+          (s, r) => (r.reviewer ? addTokens(s, r.reviewer) : s),
+          refused,
+        ),
+        ...(loop.refused?.length ? { reviewerRefused: refused } : {}),
+      };
+    })(),
   };
 }
 

@@ -162,6 +162,8 @@ export function executionEnvironment(
     prepared?: PreparedProtected;
     /** Наблюдатель шагов `runSteps` (lifecycle, prepare): замер и исход каждого шага. */
     onStep?: (step: StepOutcome) => void;
+    /** Повтор упавшего шага setup/ready (alpha.86, A2); нет — шаг не повторяется. */
+    setupRetry?: SetupRetryOptions;
   } = { env, redact: redactor(secretValues) };
   return result;
 }
@@ -229,6 +231,11 @@ export interface StepOutcome {
    */
   registryFailure?: string;
   /**
+   * Шаг упал, и `runSteps` его повторит (`setupRetry`, alpha.86): не
+   * окончательный провал фазы — в receipt он не пишется.
+   */
+  retried?: true;
+  /**
    * Стадия прошла, но ничего не дала: хранилище зависимостей не использовано
    * (промах, отказ сборки seed). Не отказ — и не «пройдено».
    */
@@ -260,6 +267,116 @@ export function envDownRefusal(stdout: string): string | undefined {
   return undefined;
 }
 
+/**
+ * Повтор упавшего шага lifecycle `setup`/`ready` (alpha.86, A2; включает
+ * вызывающий — ревью выпуска): один повтор после паузы `backoffMs`.
+ * Сборка `docker compose … build` повторяется по одной службе
+ * (`composeBuildArgv`; службы — названные в команде или `config
+ * --services`), каждый повтор — с `COMPOSE_PARALLEL_LIMIT=1`. Параллельная
+ * сборка всех образов против медленного реестра исчерпывала повторы
+ * установки пакетов, а сборка по одной проходила.
+ */
+export interface SetupRetryOptions {
+  backoffMs: number;
+  /** Исход повтора: шаг, режим, службы и прошёл ли он. */
+  onRetry?: (retry: SetupRetry) => void;
+}
+
+/** Исход повтора шага setup/ready (`SetupRetryOptions`). */
+export interface SetupRetry {
+  stage: string;
+  step: string;
+  /** `repeat` — та же команда; `per-service` — сборка compose по одной службе. */
+  mode: 'repeat' | 'per-service';
+  services?: string[];
+  ok: boolean;
+  /** Причина первого провала (с маской, обрезана). */
+  first: string;
+  /** Причина провала повтора (с маской, обрезана). */
+  error?: string;
+}
+
+/** Глобальные флаги docker compose со значением (до подкоманды). */
+const COMPOSE_GLOBAL_VALUE_FLAGS = new Set([
+  '-f',
+  '--file',
+  '-p',
+  '--project-name',
+  '--profile',
+  '--env-file',
+  '--project-directory',
+  '--ansi',
+  '--progress',
+  '--parallel',
+]);
+/** Флаги `compose build` со значением. */
+const COMPOSE_BUILD_VALUE_FLAGS = new Set([
+  '--build-arg',
+  '--builder',
+  '-m',
+  '--memory',
+  '--ssh',
+  '--progress',
+  '--provenance',
+  '--sbom',
+]);
+
+/**
+ * Команда `docker compose … build [опции] [службы]` (или `docker-compose`):
+ * начало до подкоманды, опции сборки и названные службы; иначе `undefined`.
+ */
+export function composeBuildArgv(
+  argv: readonly string[],
+): { head: string[]; options: string[]; services: string[] } | undefined {
+  const exe = basename(argv[0] ?? '').replace(/\.exe$/i, '');
+  let i: number;
+  if (exe === 'docker' && argv[1] === 'compose') i = 2;
+  else if (exe === 'docker-compose') i = 1;
+  else return undefined;
+  for (; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === 'build') break;
+    if (!a.startsWith('-')) return undefined;
+    if (COMPOSE_GLOBAL_VALUE_FLAGS.has(a)) i++;
+  }
+  if (i >= argv.length) return undefined;
+  const options: string[] = [];
+  const services: string[] = [];
+  for (let j = i + 1; j < argv.length; j++) {
+    const a = argv[j]!;
+    if (!a.startsWith('-')) services.push(a);
+    else {
+      options.push(a);
+      if (COMPOSE_BUILD_VALUE_FLAGS.has(a) && j + 1 < argv.length) options.push(argv[++j]!);
+    }
+  }
+  return { head: argv.slice(0, i), options, services };
+}
+
+/** Службы проекта compose (`config --services`); не ответил — `undefined`. */
+async function composeServices(
+  head: readonly string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<string[] | undefined> {
+  try {
+    const r = await command([...head, 'config', '--services'], cwd, {
+      signal,
+      timeoutMs: 60_000,
+      env,
+    });
+    if (r.code || r.timedOut) return undefined;
+    const names = r.stdout
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(l));
+    return names.length ? names : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function runSteps(
   steps: Step[],
   cwd: string,
@@ -270,17 +387,22 @@ export async function runSteps(
   trustedBase?: string,
 ) {
   await mkdir(dir, { recursive: true });
-  for (const step of steps) {
-    signal.throwIfAborted();
+  const stage = basename(dir);
+  /** Один запуск шага: отказ — ошибка (не брошена); отказ запуска — бросок. */
+  const once = async (
+    step: Step,
+    argv: string[],
+    env: NodeJS.ProcessEnv,
+    retried: boolean,
+  ): Promise<Error | undefined> => {
     const started = Date.now();
-    const stage = basename(dir);
     let result: Awaited<ReturnType<typeof command>>;
     try {
-      result = await command(step.command, cwd, {
+      result = await command(argv, cwd, {
         activity: { kind: 'step', label: step.id },
         signal,
         timeoutMs: step.timeoutMs,
-        env: execution.env,
+        env,
         redact: execution.redact,
       });
     } catch (error) {
@@ -299,12 +421,11 @@ export async function runSteps(
     await writeFile(log, result.stdout + '\n' + result.stderr);
     const registry =
       result.code && !result.timedOut && !signal.aborted
-        ? registryFailureLine(step.command, result.code, result.stdout + '\n' + result.stderr)
+        ? registryFailureLine(argv, result.code, result.stdout + '\n' + result.stderr)
         : undefined;
     // `harness env-down` вернул `data.ok: false` (P14a-7, alpha.79): шаг
     // прошёл (код выхода шага решает), остатки — заметка очистки.
-    const leftovers =
-      !result.code && !result.timedOut ? envDownRefusal(result.stdout) : undefined;
+    const leftovers = !result.code && !result.timedOut ? envDownRefusal(result.stdout) : undefined;
     const failed = Boolean(result.code || result.timedOut || signal.aborted);
     // Причина упавшего шага — в тексте отказа, receipt и smoke, а не только в
     // логе: сигнал процесса и хвост вывода с маской (0.1.0-alpha.68).
@@ -325,35 +446,91 @@ export async function runSteps(
       ...(tail ? { tail } : {}),
       ...(registry ? { registryFailure: execution.redact(registry) } : {}),
       ...(leftovers ? { warning: execution.redact(leftovers).slice(0, 2000) } : {}),
+      ...(failed && retried && !signal.aborted ? { retried: true as const } : {}),
     });
-    if (failed) {
-      const message =
-        `Шаг ${step.id}: exit=${result.code}; timeout=${result.timedOut}` +
-        (exitSignal ? `; signal=${exitSignal}` : '') +
-        (stage === 'ready' || stage === 'setup' || stage === 'teardown'
-          ? `; стадия ${stage}`
-          : '') +
-        stepOutputText(tail);
-      // Шаг установки зависимостей, упавший на сети или реестре: отказ среды
-      // с причиной в сообщении, а не неизвестный (environment/dependency-network.ts).
-      const network =
-        !result.timedOut && !signal.aborted
-          ? await dependencyNetworkFailure({
-              argv: step.command,
-              code: result.code,
-              output: result.stdout + '\n' + result.stderr,
-              root: cwd,
-              ...(trustedBase ? { base: trustedBase } : {}),
-            })
-          : undefined;
-      if (network)
-        throw new TaskFailure(
-          'environment',
-          dependencyNetworkMessage(execution.redact(network), message),
-          undefined,
-          'dependency-network',
+    if (!failed) return undefined;
+    const message =
+      `Шаг ${step.id}: exit=${result.code}; timeout=${result.timedOut}` +
+      (exitSignal ? `; signal=${exitSignal}` : '') +
+      (stage === 'ready' || stage === 'setup' || stage === 'teardown' ? `; стадия ${stage}` : '') +
+      stepOutputText(tail);
+    // Шаг установки зависимостей, упавший на сети или реестре: отказ среды
+    // с причиной в сообщении, а не неизвестный (environment/dependency-network.ts).
+    const network =
+      !result.timedOut && !signal.aborted
+        ? await dependencyNetworkFailure({
+            argv,
+            code: result.code,
+            output: result.stdout + '\n' + result.stderr,
+            root: cwd,
+            ...(trustedBase ? { base: trustedBase } : {}),
+          })
+        : undefined;
+    if (network)
+      return new TaskFailure(
+        'environment',
+        dependencyNetworkMessage(execution.redact(network), message),
+        undefined,
+        'dependency-network',
+      );
+    return new Error(message);
+  };
+  for (const step of steps) {
+    signal.throwIfAborted();
+    const retry =
+      execution.setupRetry && (stage === 'setup' || stage === 'ready')
+        ? execution.setupRetry
+        : undefined;
+    const first = await once(step, step.command, execution.env, !!retry);
+    if (!first) continue;
+    if (!retry || signal.aborted) throw first;
+    // Повтор (A2): пауза, затем та же команда или сборка по одной службе.
+    await new Promise<void>((done) => {
+      const timer = setTimeout(done, retry.backoffMs);
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+          done();
+        },
+        { once: true },
+      );
+    });
+    if (signal.aborted) throw first;
+    const env = {
+      ...execution.env,
+      COMPOSE_PARALLEL_LIMIT: execution.env.COMPOSE_PARALLEL_LIMIT ?? '1',
+    };
+    const build = composeBuildArgv(step.command);
+    const services = build
+      ? build.services.length
+        ? build.services
+        : await composeServices(build.head, cwd, env, signal)
+      : undefined;
+    let again: Error | undefined;
+    if (build && services?.length) {
+      for (const service of services) {
+        again = await once(
+          { ...step, id: `${step.id}.retry-${service}` },
+          [...build.head, 'build', ...build.options, service],
+          env,
+          false,
         );
-      throw new Error(message);
+        if (again) break;
+      }
+    } else again = await once({ ...step, id: `${step.id}.retry` }, step.command, env, false);
+    retry.onRetry?.({
+      stage,
+      step: step.id,
+      mode: build && services?.length ? 'per-service' : 'repeat',
+      ...(build && services?.length ? { services } : {}),
+      ok: !again,
+      first: execution.redact(first.message).slice(0, 1000),
+      ...(again ? { error: execution.redact(again.message).slice(0, 1000) } : {}),
+    });
+    if (again) {
+      again.message = `${again.message} (повтор после паузы ${Math.round(retry.backoffMs / 1000)} с${build && services?.length ? ', сборка по одной службе' : ''} тоже не прошёл; первый провал: ${first.message.slice(0, 500)})`;
+      throw again;
     }
   }
 }
@@ -765,7 +942,7 @@ async function phaseEnvironment<T>(
   const warnings: string[] = [];
   const observe = execution.onStep;
   execution.onStep = (s) => {
-    if (!s.ok) failedSteps.push(s);
+    if (!s.ok && !s.retried) failedSteps.push(s);
     if (s.warning) warnings.push(`${s.stage}/${s.id}: ${s.warning}`);
     observe?.(s);
   };

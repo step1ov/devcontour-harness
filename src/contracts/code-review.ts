@@ -118,6 +118,24 @@ export const codeReviewRecordSchema = z.strictObject({
       durationMs: z.number().int().nonnegative(),
       reviewMs: z.number().int().nonnegative(),
       wallMs: z.number().int().nonnegative(),
+      /**
+       * Повторы упавших шагов lifecycle setup/ready прогона (alpha.86, A2):
+       * шаг, режим (`per-service` — сборка compose по одной службе), службы,
+       * прошёл ли повтор и причина первого провала.
+       */
+      setupRetries: z
+        .array(
+          z.strictObject({
+            stage: z.string().min(1).max(40),
+            step: z.string().min(1).max(200),
+            mode: z.enum(['repeat', 'per-service']),
+            services: z.array(z.string().min(1).max(200)).max(50).optional(),
+            ok: z.boolean(),
+            first: z.string().max(1000),
+          }),
+        )
+        .max(20)
+        .optional(),
     })
     .optional(),
   /**
@@ -145,6 +163,11 @@ export const codeReviewRecordSchema = z.strictObject({
    * объединены, одобрение — только если одобрили оба. `used` — сколько
    * ответов вошло в итог (второй не дал валидного ответа — 1, `reason`).
    */
+  /**
+   * Проходы reviewer этого раунда взяты из попытки, отказанной после них
+   * (alpha.86, A3): ID того вызова ревью; тот же запрос — те же проходы.
+   */
+  passesFrom: z.string().min(1).max(200).optional(),
   independent: z
     .strictObject({
       count: z.number().int().min(2).max(2),

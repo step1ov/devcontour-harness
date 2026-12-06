@@ -1404,3 +1404,191 @@ test('alpha.85 review A-N3, N5: новые ответы владельца ух�
   assert.match(f.call(1).prompt, /use WebP thumbnails/);
   assert.equal(loop.answersSent, sha256('Q1: use WebP thumbnails.\n'));
 });
+
+test('alpha.86 A1: без --base и без цели — база цикла текущая ветка репозитория (журнал называет выбор), выпуск создаёт цель; явная --base, которой нет, — NOT_FOUND', async () => {
+  const f = fixture();
+  f.git('update-ref', '-d', f.targetRef);
+  f.git('checkout', '-q', '-b', 'harness-setup');
+  writeFileSync(join(f.app, 'setup.txt'), 'setup\n');
+  f.git('add', '-A');
+  f.git('commit', '-qm', 'setup');
+  const setup = f.git('rev-parse', 'HEAD');
+  const data = await f.drive();
+  assert.equal(data.outcome, 'release-done', data.message);
+  const loop = loopOf(f);
+  assert.equal(loop.base, setup);
+  assert.equal(loop.baseRef, 'refs/heads/harness-setup');
+  assert.ok(
+    f.logs.some((l) => /^база цикла: refs\/heads\/harness-setup \(текущая ветка/.test(l)),
+    f.logs.join('\n'),
+  );
+  assert.equal(f.git('rev-parse', f.targetRef), f.git('rev-parse', loop.branch), 'цель создана');
+
+  // Цель есть — база по-прежнему цель, выбор в журнале.
+  const g = fixture();
+  await g.drive();
+  assert.equal(loopOf(g).baseRef, g.targetRef);
+  assert.ok(g.logs.some((l) => l.includes(`база цикла: ${g.targetRef} (цель репозитория)`)));
+
+  // Явная база, которой нет, — отказ, как прежде.
+  const h = fixture();
+  await assert.rejects(
+    h.drive({ base: 'no-such-branch' }),
+    (e: unknown) =>
+      e instanceof HarnessError && e.code === 'NOT_FOUND' && /no-such-branch/.test(e.message),
+  );
+});
+
+test('alpha.86 A5: приросты ходов продолженной сессии — накопленный итог вычитается (данные пилота: 5 ходов одной нити codex)', async () => {
+  const { turnUsageIncrements, argvModel } = await import('../src/control/agent.ts');
+  const u = (input: number, cached: number, output: number) => ({
+    inputTokens: input,
+    outputTokens: output,
+    cacheReadTokens: cached,
+    cacheWriteTokens: 0,
+    reportedUsd: null,
+    complete: true,
+    source: 'codex-turn-events' as const,
+  });
+  const thread = 'thread-1';
+  const turns = [
+    { resumed: false, sessionId: thread, usage: u(18740881, 18535040, 70921) },
+    { resumed: true, sessionId: thread, usage: u(32084530, 31827968, 129876) },
+    { resumed: true, sessionId: thread, usage: u(33968923, 33643136, 141183) },
+    { resumed: true, sessionId: thread, usage: u(36289618, 35934976, 157946) },
+    { resumed: true, sessionId: thread, usage: u(38518818, 38150272, 170415) },
+  ];
+  const inc = turnUsageIncrements(turns);
+  const sum = (k: 'inputTokens' | 'outputTokens' | 'cacheReadTokens') =>
+    inc.reduce((s, x) => s + (x?.[k] ?? 0), 0);
+  assert.equal(sum('inputTokens'), 38518818, 'итог — последний накопленный, не сумма');
+  assert.equal(sum('outputTokens'), 170415);
+  assert.equal(sum('cacheReadTokens'), 38150272);
+  assert.equal(inc[1]!.inputTokens, 32084530 - 18740881);
+  // Новая сессия (замена утраченной) и не накопленный итог — как есть.
+  const other = turnUsageIncrements([
+    { resumed: false, sessionId: 'a', usage: u(100, 0, 10) },
+    { resumed: false, sessionId: 'b', usage: u(50, 0, 5) },
+    { resumed: true, sessionId: 'b', usage: u(40, 0, 7) },
+    { resumed: true, sessionId: 'a', usage: u(130, 0, 12) },
+  ]);
+  assert.deepEqual(
+    other.map((x) => [x?.inputTokens, x?.outputTokens]),
+    [
+      [100, 10],
+      [50, 5],
+      [40, 7],
+      [30, 2],
+    ],
+  );
+  // Модель из команды хода.
+  assert.equal(argvModel(['codex', 'exec', '--json', '--model', 'gpt-x', '-']), 'gpt-x');
+  assert.equal(argvModel(['codex', 'exec', '-m', 'gpt-y', '-']), 'gpt-y');
+  assert.equal(argvModel(['codex', 'exec', '-c', 'model="gpt-z"', '-']), 'gpt-z');
+  assert.equal(argvModel(['claude', '--print', '--model=opus']), 'opus');
+  assert.equal(argvModel(['codex', 'exec', '-c', 'model_reasoning_effort="high"', '-']), null);
+});
+
+test('alpha.86 A5: замеры цикла — токены агента приростами (продолжение codex и claude), turns[].model заполнен', async () => {
+  const f = fixture((p) => {
+    p.roles.developer.writer = { runtime: 'codex' };
+    p.review.code.reviewer = { runtime: 'claude' };
+  });
+  f.rounds.reviewer = (round, open) =>
+    round === 1
+      ? {
+          reviewer: [verdict(false, { findings: [finding('Фото без alt-текста')] }), verdict(true)],
+        }
+      : { reviewer: closing(open) };
+  f.steps([
+    { files: { 'src/photos.js': 'export const photos = [];\n' } },
+    { files: { 'src/photos.js': 'export const photos = [{ alt: "tea" }];\n' } },
+  ]);
+  const data = await f.drive({
+    agent: [process.execPath, fakeAgent, 'exec', '--json', '--model', 'gpt-fixture', '-'],
+  });
+  assert.equal(data.outcome, 'release-done', data.message);
+  const loop = loopOf(f);
+  assert.deepEqual(
+    loop.turns.map((t) => [t.resumed, t.usage?.inputTokens, t.model]),
+    [
+      [false, 1000, 'gpt-fixture'],
+      [true, 2000, 'gpt-fixture'],
+    ],
+    'в записи хода — то, что сообщил runtime',
+  );
+  assert.equal(data.timings.tokens.agent.inputTokens, 2000, 'приросты: 1000 + (2000 − 1000)');
+  assert.equal(data.timings.tokens.agent.outputTokens, 400);
+  assert.equal(data.timings.tokens.agent.calls, 2);
+  assert.equal(data.timings.tokens.reviewerRefused, undefined);
+
+  // claude: модель из потока, стоимость тоже приростом.
+  const g = fixture();
+  g.rounds.reviewer = (round, open) =>
+    round === 1
+      ? { reviewer: verdict(false, { findings: [finding('Фото без alt-текста')] }) }
+      : { reviewer: closing(open) };
+  g.steps([
+    { files: { 'src/photos.js': 'export const photos = [];\n' } },
+    { files: { 'src/photos.js': 'export const photos = [{ alt: "tea" }];\n' } },
+  ]);
+  const d2 = await g.drive();
+  assert.equal(d2.outcome, 'release-done', d2.message);
+  assert.deepEqual(
+    loopOf(g).turns.map((t) => t.model),
+    ['fixture-model', 'fixture-model'],
+  );
+  assert.equal(d2.timings.tokens.agent.inputTokens, 2800);
+  assert.equal(d2.timings.tokens.agent.usd, 0.1);
+});
+
+test('alpha.86 A2, A3, A5: setup прогона gates упал и после повтора — no-progress (21), попытка записана с расходом reviewer; повтор берёт её проходы, итог reviewer включает отказ и называет его отдельно', async () => {
+  const f = fixture((p) => {
+    const marker = `require('path').join(require('path').dirname(process.env.FIXTURE_SCENARIO), 'setup-ok')`;
+    p.repositories[0].lifecycle = {
+      setup: [
+        {
+          id: 'compose-build',
+          command: [
+            process.execPath,
+            '-e',
+            `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200); if (!require('fs').existsSync(${marker})) { console.error('registry timeout'); process.exit(1); }`,
+          ],
+          timeoutMs: 60_000,
+        },
+      ],
+      ready: [],
+      teardown: [{ id: 'down', command: [process.execPath, '-e', '0'], timeoutMs: 60_000 }],
+    };
+  });
+  (f.ctx as { setupRetryBackoffMs?: number }).setupRetryBackoffMs = 10;
+  const first = await f.drive();
+  assert.equal(first.outcome, 'no-progress', first.message);
+  assert.equal(AGENT_DRIVE_EXIT_CODES[first.outcome], 21);
+  assert.match(first.message, /ревью выпуска не дало раунда: .*compose-build\.retry/s);
+  let loop = loopOf(f);
+  assert.equal(agentLoopSchema.safeParse(loop).success, true);
+  assert.equal(loop.rounds.length, 0);
+  assert.equal(loop.refused?.length, 1);
+  const refused = (loop.refused ?? [])[0];
+  assert.ok(refused);
+  assert.ok((refused.reviewer?.calls ?? 0) >= 1, JSON.stringify(refused));
+  assert.equal(first.timings.tokens.reviewerRefused?.calls, refused.reviewer!.calls);
+  assert.equal(first.timings.tokens.reviewer.calls, refused.reviewer!.calls);
+
+  writeFileSync(join(dirname(f.scenarioPath), 'setup-ok'), '');
+  const second = await f.drive();
+  assert.equal(second.outcome, 'release-done', second.message);
+  loop = loopOf(f);
+  assert.equal(loop.rounds.length, 1);
+  const record = f.engine.read((v) =>
+    v
+      .locals('code-reviews', WORKSPACE_OWNER)
+      .map((r) => r.value)
+      .find((r) => r.id === loop.rounds[0]!.recordId),
+  )!;
+  assert.match(record.passesFrom ?? '', /^RR-/, 'проходы взяты из отказанной попытки');
+  assert.equal(loop.rounds[0]!.reviewer, undefined, 'раунду проходы не засчитаны второй раз');
+  assert.equal(second.timings.tokens.reviewer.calls, refused.reviewer!.calls);
+  assert.equal(second.timings.tokens.reviewerRefused?.calls, refused.reviewer!.calls);
+});

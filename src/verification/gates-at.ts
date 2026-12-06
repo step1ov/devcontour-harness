@@ -30,6 +30,7 @@ import {
   preparesTree,
   runSteps,
   withEnvironment,
+  type SetupRetryOptions,
   type StepOutcome,
 } from '../environment/lifecycle.ts';
 import { defaultResourceDatabase, withResources } from '../environment/resources.ts';
@@ -136,6 +137,11 @@ export interface GatesAtInput {
    * compose) убираются перед gates. Подготовка и lifecycle — как обычно.
    */
   cleanEnvironment?: boolean;
+  /**
+   * Повтор упавшего шага lifecycle `setup`/`ready` (alpha.86, A2; ревью
+   * выпуска): один повтор после паузы, сборка compose — по одной службе.
+   */
+  setupRetry?: SetupRetryOptions;
 }
 
 /** Локаль хоста — и в чистом окружении gates (alpha.85). */
@@ -537,6 +543,7 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
         const project = variables.COMPOSE_PROJECT_NAME ?? cleanProject;
         if (project) compose = { project, env: execution.env };
         if (input.onStep) execution.onStep = (step) => input.onStep!(step);
+        if (input.setupRetry) execution.setupRetry = input.setupRetry;
         const boundary = ctx.boundary();
         const prepared = preparation.guard(
           strictSandbox(ctx.policy),

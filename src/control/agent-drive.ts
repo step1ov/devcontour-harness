@@ -58,6 +58,7 @@ import {
   agentRoundDecision,
   agentTimings,
   agentTurnArgv,
+  argvModel,
   answerMessage,
   addUsage,
   defaultAgentArgv,
@@ -89,6 +90,7 @@ import {
 } from './stack-teardown.ts';
 import type { DockerRun } from '../environment/compose-env.ts';
 import { briefSetupProblem, openBlocking, pairRole, roundBalance } from './pair.ts';
+import { defaultReleaseSubject } from './review-code.ts';
 import type { ReleaseInputs, ReleaseReviewInput } from './review-release.ts';
 import type { Engine } from '../engine/engine.ts';
 import { callRecords } from '../engine/usage.ts';
@@ -131,7 +133,7 @@ export interface AgentDriveInput {
   brief: { path: string; text: string };
   /** Ответы владельца (`--owner-answers`). */
   answers?: { path: string; text: string };
-  /** База выпуска (`--base`); нет — target ref репозитория. Только при создании цикла. */
+  /** База выпуска (`--base`); нет — target ref репозитория, а без него — текущая ветка репозитория. Только при создании цикла. */
   base?: string;
   /** Решение владельца продолжить после остановки (`--continue-round`). */
   continueRound?: boolean;
@@ -496,6 +498,46 @@ async function agentTeardown(
   };
 }
 
+/**
+ * База нового цикла (alpha.86, A1): явная `--base` — только она (нет —
+ * `NOT_FOUND`); без неё — target ref репозитория, если он есть, иначе
+ * текущая ветка репозитория (HEAD корня, ветка настройки S1): до первого
+ * выпуска цели ещё нет. Выбор пишется в журнал драйвера.
+ */
+async function defaultBase(
+  input: AgentDriveInput,
+  repo: ExecutionPolicy['repositories'][number],
+  repoPath: string,
+): Promise<{ ref: string; sha: string }> {
+  const commit = (ref: string) =>
+    git(repoPath, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`).catch(
+      () => undefined,
+    );
+  const missing = (ref: string) =>
+    new HarnessError('NOT_FOUND', `agent drive: база ${ref} не найдена в ${repo.id}`, [
+      { path: ['--base'], message: ref },
+    ]);
+  if (input.base) {
+    const sha = await commit(input.base);
+    if (!sha) throw missing(input.base);
+    return { ref: input.base, sha };
+  }
+  const target = await commit(repo.targetRef);
+  if (target) {
+    input.onLog?.(`база цикла: ${repo.targetRef} (цель репозитория)`);
+    return { ref: repo.targetRef, sha: target };
+  }
+  const branch = await git(repoPath, 'symbolic-ref', '-q', 'HEAD').catch(() => '');
+  const ref = branch || 'HEAD';
+  const sha = await commit(ref);
+  if (!sha) throw missing(repo.targetRef);
+  input.onLog?.(
+    `база цикла: ${ref} (текущая ветка репозитория ${repo.id}${branch ? '' : ', HEAD отсоединён'}) — цели ${repo.targetRef} ещё нет`,
+  );
+  // Отсоединённый HEAD записывается SHA: имя `HEAD` позже значило бы другое.
+  return { ref: branch || sha, sha };
+}
+
 /** Создать цикл: ветка от базы в отдельном дереве под каталогом состояния. */
 async function createLoop(
   input: AgentDriveInput,
@@ -507,21 +549,7 @@ async function createLoop(
   },
 ): Promise<AgentLoop> {
   const repo = input.policy.repositories[0]!;
-  const baseRef = input.base ?? repo.targetRef;
-  let base: string;
-  try {
-    base = await git(
-      c.repoPath,
-      'rev-parse',
-      '--verify',
-      '--end-of-options',
-      `${baseRef}^{commit}`,
-    );
-  } catch {
-    throw new HarnessError('NOT_FOUND', `agent drive: база ${baseRef} не найдена в ${repo.id}`, [
-      { path: ['--base'], message: baseRef },
-    ]);
-  }
+  const { ref: baseRef, sha: base } = await defaultBase(input, repo, c.repoPath);
   const branch = agentBranch(c.id);
   const exists = await git(c.repoPath, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)
     .then(() => true)
@@ -865,7 +893,8 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
       ...(sessionId ? { sessionId } : {}),
       ...(run.timedOut ? { timedOut: true as const } : {}),
       usage: run.usage,
-      model: run.model,
+      // Поток codex модель не называет: тогда — из команды хода (A5).
+      model: run.model ?? argvModel(argv),
       ...(run.error ? { error: run.error.slice(0, 2000) } : {}),
     };
     return { turn: ended, run };
@@ -1061,6 +1090,27 @@ async function reviewRound(input: AgentDriveInput, c: LoopCtx): Promise<RoundOut
       });
       return { kind: 'owner', message: reason };
     }
+    // Попытка без раунда (A5): её расход reviewer — в итоге reviewer замеров.
+    loop = c.get();
+    const subject =
+      loop.rounds[0]?.subject ??
+      defaultReleaseSubject(input.policy, loop.repositoryId, loop.base, loop.id);
+    const reviewer = subject ? input.review.reviewerUsage(subject, iso(started)) : undefined;
+    const ended = c.now();
+    c.save({
+      ...loop,
+      refused: [
+        ...(loop.refused ?? []),
+        {
+          head,
+          startedAt: iso(started),
+          endedAt: iso(ended),
+          ms: Math.max(0, ended - started),
+          reason: message.slice(0, 2000),
+          ...(reviewer ? { reviewer } : {}),
+        },
+      ].slice(-200),
+    });
     return {
       kind: 'refused',
       message:
