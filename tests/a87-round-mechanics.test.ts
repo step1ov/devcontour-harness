@@ -30,7 +30,11 @@ import {
 } from '../src/control/review-release.ts';
 import { baseGatesResult, redGates } from '../src/control/base-gates.ts';
 import { GATE_LOGS_TEXT, fixMessage } from '../src/control/agent.ts';
-import { GATE_ENV_NAMES_TEXT, gateEnvNamesLine } from '../src/control/release-gates.ts';
+import {
+  GATE_ENV_NAMES_TEXT,
+  gateEnvNamesLine,
+  gatesRunEnvNames,
+} from '../src/control/release-gates.ts';
 import { findingIdentifiers, rootCauseGroups } from '../src/control/root-cause.ts';
 import { gateDigest, type GatePolicy } from '../src/contracts/policy.ts';
 import { engineOf, policyOf } from './engine-fixture.ts';
@@ -423,6 +427,27 @@ ${junit('<testcase classname="app" name="ok"/>')}`,
   assert.ok(
     !text.includes(GATE_ENV_NAMES_TEXT),
     'имена окружения — только при провале полного прогона',
+  );
+});
+
+test('alpha.87 A1: имена окружения прогона — свои переменные прогона, окружение политики; COMPOSE_PROJECT_NAME — у прохода в чистом окружении вне облегчённого режима', () => {
+  const env = { inherit: ['HOME_DIR'], values: { API_URL: 'x' }, secrets: { TOKEN: 'secret' } };
+  const names = gatesRunEnvNames({ environment: env }, {}, '/nonexistent');
+  for (const n of [
+    'DEVCONTOUR_RUN_ID',
+    'DEVCONTOUR_REPORT_PATH',
+    'HARNESS_REPORT_PATH',
+    'HOME_DIR',
+    'API_URL',
+    'TOKEN',
+  ])
+    assert.ok(names.includes(n), n);
+  assert.ok(!names.includes('COMPOSE_PROJECT_NAME'));
+  assert.ok(!names.includes('secret'));
+  assert.ok(
+    gatesRunEnvNames({ environment: env }, {}, '/nonexistent', {
+      clean: true,
+    }).includes('COMPOSE_PROJECT_NAME'),
   );
 });
 
