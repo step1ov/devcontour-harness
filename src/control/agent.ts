@@ -398,6 +398,14 @@ export const GATE_LOGS_TEXT =
   "Failed gates: each gate finding names its log (and test report). Open the log before changing code; the gates' environment variables are inherited by processes your tests spawn (a test that starts its own service must not pass them on unless it means to), so your own run without them can pass while the gate fails.";
 
 /**
+ * Правило сообщения исправлений, когда провалился только проход в чистом
+ * окружении (alpha.87): журнал — до правки кода; gate шёл без переменных
+ * своего окружения, и свой прогон с ними может пройти там, где gate падает.
+ */
+export const CLEAN_ENV_LOGS_TEXT =
+  'Failed gates in a clean environment: each finding names its log (and test report). Open the log before changing code; the gate ran without the variables of your own environment (only what the policy declares), so your own run with them can pass while the gate fails.';
+
+/**
  * Сообщение исправлений раунда (Z4): блокирующие находки одним сообщением,
  * правила «настройку — во все места» и «тот же класс — везде», рамки
  * постановки заново. Неблокирующие замечания агенту не уходят.
@@ -420,7 +428,7 @@ export function fixMessage(
       ? `The owner decided to continue the release after review round ${record.round}: fix its findings once more.`
       : '',
     `Release review round ${record.round} (on ${record.head.slice(0, 12)}) found ${findings.length || 1} blocking defect${(findings.length || 1) === 1 ? '' : 's'} in your branch. Fix each of them on this branch and commit; the next round checks every one of them again, with the full gates.`,
-    gateFailed ? GATE_LOGS_TEXT : '',
+    fullGateFailed ? GATE_LOGS_TEXT : gateFailed ? CLEAN_ENV_LOGS_TEXT : '',
     envNames.length ? gateEnvNamesLine(envNames) : '',
     RELEASE_FIX_SETTING_TEXT,
     PAIR_SAME_CLASS_TEXT,

@@ -18,8 +18,8 @@ export interface BaseGate {
   logPath?: string;
   /** Digest определения gate в том прогоне (`gateDigest`). */
   definition?: string;
-  /** Имена упавших тестов из выжимки провала (список не обрезан). */
-  failedTests?: string[];
+  /** Код выхода команды gate в том прогоне (если записан). */
+  exitCode?: number;
 }
 
 /** Итог прогона gates на базе: ID прогона, его каталог журналов и gates. */
@@ -72,21 +72,15 @@ function readRun(
       status?: unknown;
       log?: unknown;
       definition?: unknown;
-      failureSummary?: { tests?: unknown; testsTruncated?: unknown };
+      exitCode?: unknown;
     }[]) {
       if (typeof g?.gate !== 'string' || typeof g.status !== 'string') return undefined;
-      const tests = g.failureSummary?.tests;
       gates.push({
         id: g.gate,
         status: g.status,
         ...(typeof g.log === 'string' && g.log ? { logPath: g.log } : {}),
         ...(typeof g.definition === 'string' ? { definition: g.definition } : {}),
-        ...(Array.isArray(tests) &&
-        tests.length &&
-        tests.every((t) => typeof t === 'string') &&
-        g.failureSummary?.testsTruncated !== true
-          ? { failedTests: tests }
-          : {}),
+        ...(typeof g.exitCode === 'number' ? { exitCode: g.exitCode } : {}),
       });
     }
     return {
@@ -151,47 +145,45 @@ export const redGates = (
 export interface GateFailureCases {
   id: string;
   logPath?: string | undefined;
-  failedTests?: readonly string[] | undefined;
+  exitCode?: number | null | undefined;
 }
 
 /**
- * Упавшие тесты провала gate по источникам: отчёт JUnit (`<gate>.xml` рядом с
- * журналом; не обрезан, каждый упавший testcase назван) и выжимка провала
- * (`failureSummary.tests`, не обрезанная). Источник без имён не назван.
+ * Упавшие тесты провала gate — только из полного отчёта JUnit (`<gate>.xml`
+ * рядом с журналом): не обрезан, каждый упавший testcase назван и их число
+ * равно числу провалов отчёта. Выжимка провала не источник: она не полна
+ * (непрозрачные провалы, ошибки загрузки набора, не больше 20 имён).
  */
-export function failingCases(g: GateFailureCases): { junit?: Set<string>; summary?: Set<string> } {
-  let junit: Set<string> | undefined;
-  if (g.logPath) {
-    const report = join(dirname(g.logPath), `${g.id}.xml`);
-    try {
-      if (existsSync(report)) {
-        const s = junitSummary(readFileSync(report, 'utf8'));
-        const failed = s.cases.filter((c) => c.status === 'failed').map((c) => c.id);
-        if (!s.truncated && failed.length && failed.length === s.failures) junit = new Set(failed);
-      }
-    } catch {
-      // Битый отчёт — не источник.
-    }
+export function failingCases(g: GateFailureCases): Set<string> | undefined {
+  if (!g.logPath) return undefined;
+  const report = join(dirname(g.logPath), `${g.id}.xml`);
+  try {
+    if (!existsSync(report)) return undefined;
+    const s = junitSummary(readFileSync(report, 'utf8'));
+    const failed = s.cases.filter((c) => c.status === 'failed').map((c) => c.id);
+    return !s.truncated && failed.length && failed.length === s.failures
+      ? new Set(failed)
+      : undefined;
+  } catch {
+    // Битый отчёт — не источник.
+    return undefined;
   }
-  return {
-    ...(junit ? { junit } : {}),
-    ...(g.failedTests?.length ? { summary: new Set(g.failedTests) } : {}),
-  };
 }
 
 /**
- * Упавшие на голове тесты gate — все среди упавших на базе. Сравнение — по
- * одному источнику: оба отчёта JUnit, иначе обе выжимки провала. Общего
- * источника нет — сравнить нельзя: `false`.
+ * Упавшие на голове тесты gate — все среди упавших на базе. Сравниваются
+ * только полные отчёты JUnit обеих сторон; коды выхода, если записаны обе, —
+ * те же (иначе gate упал и по другой причине). Нет полного отчёта хоть с
+ * одной стороны — сравнить нельзя: `false`.
  */
 export function sameFailuresAsBase(head: GateFailureCases, base: GateFailureCases): boolean {
+  if (
+    typeof head.exitCode === 'number' &&
+    typeof base.exitCode === 'number' &&
+    head.exitCode !== base.exitCode
+  )
+    return false;
   const h = failingCases(head);
   const b = failingCases(base);
-  const pair =
-    h.junit && b.junit
-      ? ([h.junit, b.junit] as const)
-      : h.summary && b.summary
-        ? ([h.summary, b.summary] as const)
-        : undefined;
-  return !!pair && [...pair[0]].every((t) => pair[1].has(t));
+  return !!h && !!b && [...h].every((t) => b.has(t));
 }

@@ -621,32 +621,26 @@ async function releaseGates(
   const baseOf = (g: (typeof rootGates)[number]) => {
     const b = redAtBase.get(g.gate);
     if (!b) return undefined;
-    const tests = g.failureSummary?.tests;
-    // Упавшие на голове тесты — все среди упавших на базе: тот же провал.
-    const same = sameFailuresAsBase(
-      {
-        id: g.gate,
-        logPath: g.log,
-        failedTests: tests?.length && !g.failureSummary?.testsTruncated ? tests : undefined,
-      },
-      b.gate,
-    );
+    // Упавшие на голове тесты — все среди упавших на базе (полные отчёты
+    // JUnit обеих сторон): тот же провал.
+    const same = sameFailuresAsBase({ id: g.gate, logPath: g.log, exitCode: g.exitCode }, b.gate);
     return { sha: base!, run: b.run, log: b.log, same };
   };
   return {
     ...(evidence ? { evidence } : {}),
     envNames,
-    findings: rootGates.map((g) => ({
-      gate: g.gate,
-      message: gateFindingText(repo, run, g, held.get(g.gate) ?? [], {
-        ...gateLogPaths(g),
-        ...(baseOf(g) ? { base: baseOf(g)! } : {}),
-      }),
-      ...(held.get(g.gate)?.length ? { heldBack: held.get(g.gate)! } : {}),
-      ...(redAtBase.has(g.gate)
-        ? { redAtBase: { run: redAtBase.get(g.gate)!.run, log: redAtBase.get(g.gate)!.log } }
-        : {}),
-    })),
+    findings: rootGates.map((g) => {
+      const onBase = baseOf(g);
+      return {
+        gate: g.gate,
+        message: gateFindingText(repo, run, g, held.get(g.gate) ?? [], {
+          ...gateLogPaths(g),
+          ...(onBase ? { base: onBase } : {}),
+        }),
+        ...(held.get(g.gate)?.length ? { heldBack: held.get(g.gate)! } : {}),
+        ...(onBase ? { redAtBase: { run: onBase.run, log: onBase.log } } : {}),
+      };
+    }),
     heldBack: [...held.values()].flat(),
     green: run.gates
       .filter((g) => g.status === 'passed' || g.status === 'skipped-covered')

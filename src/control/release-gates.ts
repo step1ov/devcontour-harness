@@ -85,7 +85,8 @@ export function gateLogPaths(g: { gate: string; log?: string | undefined }): {
 /**
  * Переменные, которые прогон gates задаёт сам каждой команде gate: ID
  * репозитория и прогона, фаза, ресурсы, зависимости, компоненты и путь
- * отчёта JUnit (`DEVCONTOUR_*`, `HARNESS_REPORT_PATH`).
+ * отчёта JUnit (`DEVCONTOUR_*`) и их псевдонимы `HARNESS_*` с теми же
+ * значениями (окружение шага задаёт псевдоним каждой `DEVCONTOUR_*`).
  */
 const GATES_RUN_OWN_NAMES = [
   'DEVCONTOUR_REPOSITORY_ID',
@@ -95,8 +96,7 @@ const GATES_RUN_OWN_NAMES = [
   'DEVCONTOUR_DEPENDENCIES_JSON',
   'DEVCONTOUR_COMPONENTS_JSON',
   'DEVCONTOUR_REPORT_PATH',
-  'HARNESS_REPORT_PATH',
-] as const;
+].flatMap((name) => [name, 'HARNESS_' + name.slice('DEVCONTOUR_'.length)]);
 
 /**
  * Имена (не значения) переменных окружения, которые прогон gates дал своим
@@ -104,15 +104,12 @@ const GATES_RUN_OWN_NAMES = [
  * отчёта), окружение политики и репозитория (`inherit`, `values`,
  * `secrets`) и переменные прогона облегчённого режима из его файла
  * окружения (`artifacts/attempt-env.json`: проект compose, порты, секреты,
- * адреса). Проход в чистом окружении (`clean`) вне облегчённого режима
- * задаёт ещё `COMPOSE_PROJECT_NAME`. Процессы, которые запускают тесты, их
- * наследуют.
+ * адреса). Процессы, которые запускают тесты, их наследуют.
  */
 export function gatesRunEnvNames(
   policy: Pick<ExecutionPolicy, 'environment'>,
   repo: Pick<Repo, 'environment'>,
   logs: string,
-  options: { clean?: boolean } = {},
 ): string[] {
   const names = new Set<string>(GATES_RUN_OWN_NAMES);
   for (const e of [policy.environment, repo.environment]) {
@@ -130,7 +127,6 @@ export function gatesRunEnvNames(
   } catch {
     // Нет файла окружения прогона (не облегчённый режим) — только окружение политики.
   }
-  if (options.clean) names.add('COMPOSE_PROJECT_NAME');
   return [...names].slice(0, GATE_ENV_NAMES_LIMIT);
 }
 

@@ -29,7 +29,7 @@ import {
   type ReleaseReviewInput,
 } from '../src/control/review-release.ts';
 import { baseGatesResult, redGates } from '../src/control/base-gates.ts';
-import { GATE_LOGS_TEXT, fixMessage } from '../src/control/agent.ts';
+import { CLEAN_ENV_LOGS_TEXT, GATE_LOGS_TEXT, fixMessage } from '../src/control/agent.ts';
 import {
   GATE_ENV_NAMES_TEXT,
   gateEnvNamesLine,
@@ -129,7 +129,13 @@ function recordRun(
   state: string,
   id: string,
   sha: string,
-  gates: { gate: string; status: string; log?: string; definition?: string }[],
+  gates: {
+    gate: string;
+    status: string;
+    log?: string;
+    definition?: string;
+    failureSummary?: { tests: string[] };
+  }[],
   o: {
     at?: string;
     failFast?: boolean;
@@ -309,17 +315,29 @@ test('alpha.87 A2: gate, красный и в записанном полном 
 });
 
 test('alpha.87 A2: упавшие на голове тесты не все среди упавших на базе или сравнить нельзя — осторожный текст, «исправьте код» остаётся', async () => {
-  for (const baseReport of [
+  for (const [baseReport, summary] of [
     // На базе упал другой тест: провал на голове — выпуска.
-    '<testsuite><testcase classname="app" name="clock"><failure message="tz"/></testcase><testcase classname="app" name="list"/></testsuite>',
+    [
+      '<testsuite><testcase classname="app" name="clock"><failure message="tz"/></testcase><testcase classname="app" name="list"/></testsuite>',
+      undefined,
+    ],
     // Отчёта базы нет — сравнить нельзя.
-    undefined,
-  ]) {
+    [undefined, undefined],
+    // Отчёта базы нет, а выжимка провала базы называет тот же тест: выжимка
+    // не полна (непрозрачные провалы, ошибки загрузки) — сравнить нельзя.
+    [undefined, { tests: ['app.list', 'list', 'app list'] }],
+  ] as const) {
     const f = fixture();
     const def = gateDigest(f.policy.repositories[0]!.gates.find((g) => g.id === 'unit')!);
     const baseLog = join(f.state, 'gates-at', 'GA-base', 'artifacts', 'unit.log');
     recordRun(f.state, 'GA-base', f.base, [
-      { gate: 'unit', status: 'failed', log: baseLog, definition: def },
+      {
+        gate: 'unit',
+        status: 'failed',
+        log: baseLog,
+        definition: def,
+        ...(summary ? { failureSummary: { tests: [...summary.tests] } } : {}),
+      },
     ]);
     if (baseReport) writeFileSync(join(dirname(baseLog), 'unit.xml'), baseReport);
     const r = await f.review();
@@ -405,7 +423,7 @@ test('alpha.87 A1: настройка, введённая выпуском и н
   assert.equal(rootCauseGroups(named, new Set([KEY])).size, 2);
 });
 
-test('alpha.87 A1: находка прохода в чистом окружении называет журнал; сообщение исправлений — правило «журнал до правки»', async () => {
+test('alpha.87 A1: находка прохода в чистом окружении называет журнал; сообщение исправлений — правило «журнал до правки» для чистого окружения', async () => {
   const f = fixture((p) => {
     p.release.cleanEnvGates = ['unit'];
     // Зелёный в полном прогоне, красный без переменных прогона.
@@ -423,18 +441,24 @@ ${junit('<testcase classname="app" name="ok"/>')}`,
   assert.ok(log && existsSync(log), clean.message);
   assert.equal(clean.severity, 'blocking', clean.message);
   const text = fixMessage(r, BRIEF);
-  assert.ok(text.includes(GATE_LOGS_TEXT), text);
+  // Gate шёл без переменных прогона: правило о чистом окружении, не о наследовании.
+  assert.ok(text.includes(CLEAN_ENV_LOGS_TEXT), text);
+  assert.ok(!text.includes(GATE_LOGS_TEXT), text);
   assert.ok(
     !text.includes(GATE_ENV_NAMES_TEXT),
     'имена окружения — только при провале полного прогона',
   );
 });
 
-test('alpha.87 A1: имена окружения прогона — свои переменные прогона, окружение политики; COMPOSE_PROJECT_NAME — у прохода в чистом окружении вне облегчённого режима', () => {
+test('alpha.87 A1: имена окружения прогона — свои переменные прогона с псевдонимами HARNESS_*, окружение политики', () => {
   const env = { inherit: ['HOME_DIR'], values: { API_URL: 'x' }, secrets: { TOKEN: 'secret' } };
   const names = gatesRunEnvNames({ environment: env }, {}, '/nonexistent');
   for (const n of [
     'DEVCONTOUR_RUN_ID',
+    'HARNESS_RUN_ID',
+    'HARNESS_REPOSITORY_ID',
+    'HARNESS_PHASE',
+    'HARNESS_RESOURCES_JSON',
     'DEVCONTOUR_REPORT_PATH',
     'HARNESS_REPORT_PATH',
     'HOME_DIR',
@@ -444,11 +468,6 @@ test('alpha.87 A1: имена окружения прогона — свои п�
     assert.ok(names.includes(n), n);
   assert.ok(!names.includes('COMPOSE_PROJECT_NAME'));
   assert.ok(!names.includes('secret'));
-  assert.ok(
-    gatesRunEnvNames({ environment: env }, {}, '/nonexistent', {
-      clean: true,
-    }).includes('COMPOSE_PROJECT_NAME'),
-  );
 });
 
 /** Gate: в полном прогоне (переменные прогона есть) — 6 с, в чистом окружении — 0.3 с. */

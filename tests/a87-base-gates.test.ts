@@ -247,7 +247,7 @@ test('alpha.87 B1: gate, которого нет на базе (добавлен
   );
 });
 
-test('alpha.87 A2: упавшие на голове тесты — все среди упавших на базе (JUnit или выжимка); иначе или без общего источника — нет', () => {
+test('alpha.87 A2: упавшие на голове тесты — все среди упавших на базе только по полным отчётам JUnit обеих сторон; выжимка провала и разные коды выхода — нет', () => {
   const dir = stateDir();
   const report = (name: string, failed: string[], passed: string[] = []) => {
     const d = join(dir, name);
@@ -259,7 +259,7 @@ test('alpha.87 A2: упавшие на голове тесты — все сре
     return join(d, 'unit.log');
   };
   const base = { id: 'unit', logPath: report('base', ['env', 'clock']) };
-  assert.deepEqual([...(failingCases(base).junit ?? [])], ['app.env', 'app.clock']);
+  assert.deepEqual([...(failingCases(base) ?? [])], ['app.env', 'app.clock']);
   assert.equal(
     sameFailuresAsBase({ id: 'unit', logPath: report('same', ['env'], ['list']) }, base),
     true,
@@ -269,30 +269,37 @@ test('alpha.87 A2: упавшие на голове тесты — все сре
     false,
     'новый упавший тест — выпуска',
   );
-  // Выжимки провала, когда отчётов нет.
-  assert.equal(
-    sameFailuresAsBase({ id: 'unit', failedTests: ['a'] }, { id: 'unit', failedTests: ['a', 'b'] }),
-    true,
-  );
-  assert.equal(
-    sameFailuresAsBase({ id: 'unit', failedTests: ['a', 'c'] }, { id: 'unit', failedTests: ['a'] }),
-    false,
-  );
-  // Сравнить нельзя: у базы нет ни отчёта, ни выжимки; источники разные.
-  assert.equal(sameFailuresAsBase({ id: 'unit', failedTests: ['a'] }, { id: 'unit' }), false);
+  // Тот же упавший тест, но коды выхода разные: gate упал и по другой причине.
   assert.equal(
     sameFailuresAsBase(
-      { id: 'unit', logPath: report('h', ['env']) },
-      { id: 'unit', failedTests: ['app.env'] },
+      { id: 'unit', logPath: report('code', ['env']), exitCode: 2 },
+      { ...base, exitCode: 1 },
     ),
     false,
   );
-  // Выжимка базы читается из файла итога; обрезанная — не источник.
+  // Без отчёта хоть с одной стороны сравнить нельзя.
+  assert.equal(sameFailuresAsBase({ id: 'unit' }, base), false);
+  assert.equal(
+    sameFailuresAsBase({ id: 'unit', logPath: report('h', ['env']) }, { id: 'unit' }),
+    false,
+  );
+  // Отчёт с безымянным упавшим testcase — не полный.
+  const partial = join(dir, 'partial');
+  mkdirSync(partial, { recursive: true });
+  writeFileSync(
+    join(partial, 'unit.xml'),
+    '<testsuite><testcase classname="app" name="env"><failure message="x"/></testcase><testcase><failure message="x"/></testcase></testsuite>',
+  );
+  assert.equal(failingCases({ id: 'unit', logPath: join(partial, 'unit.log') }), undefined);
+  // Выжимка провала в файле итога базы — не источник сравнения: в ней нет
+  // непрозрачных провалов и ошибок загрузки набора.
   const state = stateDir();
   run(state, 'GA-red', {
     at: '2026-12-07T01:00:00Z',
     gates: [['unit', 'failed']],
     failedTests: { unit: ['app.env'] },
   });
-  assert.deepEqual(baseGatesResult(state, SHA)?.gates[0]?.failedTests, ['app.env']);
+  const recorded = baseGatesResult(state, SHA)!.gates[0]!;
+  assert.equal(recorded.exitCode, 1);
+  assert.equal(sameFailuresAsBase({ id: 'unit', logPath: report('s', ['env']) }, recorded), false);
 });
