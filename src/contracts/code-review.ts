@@ -169,7 +169,13 @@ export const codeReviewRecordSchema = z.strictObject({
     .strictObject({
       gates: z.array(z.string().min(1).max(200)).max(50),
       passed: z.boolean(),
+      /**
+       * Собственное время прохода (alpha.87): его прогоны (голова и merge-base)
+       * от начала setup до конца, без ожидания полного прогона gates.
+       */
       durationMs: z.number().int().nonnegative(),
+      /** Ожидание полного прогона gates до начала своего setup (alpha.87). */
+      waitMs: z.number().int().nonnegative().optional(),
       error: z.string().max(2000).optional(),
       preexisting: z.array(z.string().min(1).max(200)).max(50).optional(),
       environment: z.array(z.string().min(1).max(200)).max(50).optional(),

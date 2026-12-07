@@ -704,6 +704,25 @@ async function cleanPass(
     retry: boolean;
   },
 ): Promise<CleanEnvOutcome> {
+  // Время прохода (alpha.87, A3): его собственные прогоны (голова и
+  // merge-base) от начала setup до конца; ожидание полного прогона до начала
+  // своего setup — отдельно (`waitMs`).
+  const entered = Date.now();
+  let ownMs = 0;
+  let passStart: number | undefined;
+  const timed = async (run: () => Promise<CleanRun>): Promise<CleanRun> => {
+    const t = Date.now();
+    passStart ??= t;
+    try {
+      return await run();
+    } finally {
+      ownMs += Date.now() - t;
+    }
+  };
+  const times = () => ({
+    durationMs: ownMs,
+    ...(o.full ? { waitMs: Math.max(0, (passStart ?? Date.now()) - entered) } : {}),
+  });
   const unknown = unknownCleanEnvGates(ctx.policy, repo);
   if (unknown.length)
     process.stderr.write(
@@ -738,7 +757,6 @@ async function cleanPass(
       : r;
   const serialFull = parallel ? undefined : o.full && (await o.full.catch(() => undefined));
   if (!parallel && o.full && !serialFull) return { set: [], findings: [], unknown };
-  const started = Date.now();
   // Предел прохода — от его начала: голова и merge-base, по пределу полного
   // прогона на каждый; идущий рядом полный прогон может держать ресурсы
   // аренды — ещё один предел.
@@ -751,7 +769,7 @@ async function cleanPass(
         .then((): Promise<CleanRun> | CleanRun =>
           signal.aborted
             ? { error: 'прерван до начала' }
-            : cleanRun(ctx, repo, fallback, o.sha, ids, signal, retryInto),
+            : timed(() => cleanRun(ctx, repo, fallback, o.sha, ids, signal, retryInto)),
         )
         .catch((e: unknown): CleanRun => ({
           error: e instanceof Error ? e.message : String(e),
@@ -777,7 +795,7 @@ async function cleanPass(
   }
   const ran = pending
     ? await pending
-    : await cleanRun(ctx, repo, fallback, o.sha, runIds, signal, retryInto);
+    : await timed(() => cleanRun(ctx, repo, fallback, o.sha, runIds, signal, retryInto));
   // Итоги gates набора, красных в полном прогоне, — не этого прохода
   // (проход рядом с прогоном исполнил весь набор).
   const head: CleanRun =
@@ -795,7 +813,7 @@ async function cleanPass(
       cleanEnv: {
         gates: runIds,
         passed: false,
-        durationMs: Date.now() - started,
+        ...times(),
         error: head.error.slice(0, 2000),
         passedGates: [],
       },
@@ -820,7 +838,9 @@ async function cleanPass(
       .map((g) => g.gate)
       .filter((id) => !fallbackIds.has(id) || baseFallback.some((b) => b.id === id));
     const r = present.length
-      ? await cleanRun(ctx, repo, baseFallback, o.mergeBase, present, signal, retryInto)
+      ? await timed(() =>
+          cleanRun(ctx, repo, baseFallback, o.mergeBase!, present, signal, retryInto),
+        )
       : undefined;
     if (!r || !('error' in r)) {
       const state = new Map<string, BaseState>();
@@ -901,7 +921,7 @@ async function cleanPass(
     cleanEnv: {
       gates: runIds,
       passed: head.gates.every((g) => g.status === 'passed'),
-      durationMs: Date.now() - started,
+      ...times(),
       passedGates: head.gates.filter((g) => g.status === 'passed').map((g) => g.gate),
       ...(code.some((g) => !releaseCaused(g.gate))
         ? { preexisting: code.filter((g) => !releaseCaused(g.gate)).map((g) => g.gate) }

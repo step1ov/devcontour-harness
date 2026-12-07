@@ -328,7 +328,10 @@ export interface CleanEnvOutcome {
   cleanEnv?: {
     gates: string[];
     passed: boolean;
+    /** Собственное время прохода: его прогоны от начала setup до конца (alpha.87). */
     durationMs: number;
+    /** Ожидание полного прогона gates до начала своего setup (alpha.87). */
+    waitMs?: number;
     error?: string;
     /** Gates, прошедшие в чистом окружении: их прежние находки закрываются. */
     passedGates: string[];
@@ -1496,6 +1499,9 @@ export async function reviewBranch(
             gates: (cleanRun.cleanEnv?.gates ?? []).slice(0, 50),
             passed: cleanRun.cleanEnv?.passed ?? true,
             durationMs: cleanRun.cleanEnv?.durationMs ?? 0,
+            ...(cleanRun.cleanEnv?.waitMs !== undefined
+              ? { waitMs: cleanRun.cleanEnv.waitMs }
+              : {}),
             ...(cleanRun.cleanEnv?.error
               ? { error: execution.redact(cleanRun.cleanEnv.error).slice(0, 2000) }
               : {}),

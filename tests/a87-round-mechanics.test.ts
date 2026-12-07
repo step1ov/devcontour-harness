@@ -265,3 +265,58 @@ test('alpha.87 A2: gate, красный и в записанном полном 
   assert.equal(leadUnit.redAtBase, undefined);
   assert.equal(lead.gatesRun?.redAtBase, undefined);
 });
+
+/** Gate: в полном прогоне (переменные прогона есть) — 6 с, в чистом окружении — 0.3 с. */
+const slowFullGate = [
+  process.execPath,
+  '-e',
+  `const ms = process.env.DEVCONTOUR_RUN_ID ? 6000 : 300;
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+${junit('<testcase classname="app" name="ok"/>')}`,
+];
+
+test('alpha.87 A3: в параллельном режиме cleanEnv.durationMs — собственное время прохода, ожидание полного прогона — cleanEnv.waitMs', async () => {
+  const f = fixture((p) => {
+    p.harnessMode = 'light';
+    p.attemptEnv = { ports: ['QUEUE_PORT'], portRange: { from: 34000, to: 34999 } };
+    p.release.cleanEnvGates = ['unit'];
+    p.repositories[0].gates[0].command = slowFullGate;
+    p.repositories[0].lifecycle = {
+      setup: [
+        {
+          id: 'stack-up',
+          command: [
+            process.execPath,
+            '-e',
+            'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700)',
+          ],
+          timeoutMs: 60_000,
+        },
+      ],
+      ready: [],
+      teardown: [{ id: 'down', command: [process.execPath, '-e', '0'], timeoutMs: 60_000 }],
+    };
+  });
+  // Голова без поломки: gates зелёные, проход судится.
+  const head = (() => {
+    f.git('rm', '-q', 'src/broken');
+    f.git('commit', '-qm', 'fixed');
+    return f.git('rev-parse', 'HEAD');
+  })();
+  const r = await f.review({ head });
+  assert.equal(r.approved, true, r.summary);
+  assert.equal(codeReviewRecordSchema.safeParse(r).success, true);
+  const clean = r.cleanEnv!;
+  assert.equal(clean.passed, true);
+  const full = r.gatesRun!.durationMs;
+  assert.ok(full >= 6000, `полный прогон: ${full}`);
+  // Свой setup (0.7 с) и gate (0.3 с), без ожидания 6-секундного gate полного
+  // прогона (уборка стека — у обоих своя, она входит в оба времени).
+  assert.ok(clean.durationMs >= 900, `проход: ${clean.durationMs}`);
+  assert.ok(
+    clean.durationMs <= full - 4000,
+    `проход без ожидания прогона: ${clean.durationMs} при прогоне ${full}`,
+  );
+  assert.ok((clean.waitMs ?? 0) >= 600, `ожидание setup полного прогона: ${clean.waitMs}`);
+  assert.ok(clean.durationMs + clean.waitMs! <= r.gatesRun!.wallMs + 1000);
+});
