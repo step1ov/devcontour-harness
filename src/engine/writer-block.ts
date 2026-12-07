@@ -108,8 +108,8 @@ export async function writerScratch(env: NodeJS.ProcessEnv): Promise<WriterScrat
   let parent: string | undefined;
   try {
     scratchParent ??= newScratchParent();
+    let current = scratchParent;
     try {
-      let current = scratchParent;
       parent = await current;
       // Родителя убрали снаружи (или на его месте не наш каталог): тот же
       // предсказуемый путь не создаётся заново — новый mkdtemp.
@@ -119,7 +119,9 @@ export async function writerScratch(env: NodeJS.ProcessEnv): Promise<WriterScrat
         parent = await current;
       }
     } catch (error) {
-      scratchParent = undefined;
+      // Сбросить только тот родитель, что подвёл: другой вызов мог уже
+      // заменить его исправным.
+      if (scratchParent === current) scratchParent = undefined;
       parent = undefined;
       throw error;
     }

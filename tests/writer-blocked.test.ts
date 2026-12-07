@@ -292,7 +292,7 @@ test('alpha.87 B3: уборка каталога вызова — свой ка�
   assert.equal(existsSync(four.parent), false);
 });
 
-test('alpha.87 fix B nit 7: повторная уборка того же вызова не уменьшает счёт — родитель соседнего вызова остаётся', async () => {
+test('alpha.87 B3: повторная уборка того же вызова не уменьшает счёт — родитель соседнего вызова остаётся', async () => {
   const one = await writerScratch({});
   const two = await writerScratch({});
   await releaseWriterScratch(one);
@@ -307,7 +307,7 @@ test('alpha.87 fix B nit 7: повторная уборка того же выз
   assert.equal(existsSync(three.parent), false);
 });
 
-test('alpha.87 fix B nit 6: каталог вызова не создан — пустой родитель без других вызовов убран, счёт не утёк', async (t) => {
+test('alpha.87 B3: каталог вызова не создан — пустой родитель без других вызовов убран, счёт не утёк', async (t) => {
   if (process.getuid?.() === 0) return t.skip('root обходит права каталога');
   // Родитель остаётся после уборки, пока в нём чужой файл.
   const one = await writerScratch({});
@@ -330,7 +330,7 @@ test('alpha.87 fix B nit 6: каталог вызова не создан — п
   assert.equal(existsSync(two.parent), false);
 });
 
-test('alpha.87 fix B nit 11: создание вызова во время уборки другого — родитель не убирается из-под него', async () => {
+test('alpha.87 B3: создание вызова во время уборки другого — родитель не убирается из-под него', async () => {
   for (let delay = 0; delay < 6; delay++) {
     const one = await writerScratch({});
     const releasing = releaseWriterScratch(one);
