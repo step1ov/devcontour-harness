@@ -83,8 +83,14 @@ In light mode:
      it during setup with `docker build -t <name>:<tag> …`, outside check
      runs (not a compose build under a check-run project: the teardown
      removes images labelled with a check-run project), and reference it by
-     tag (`image:` with `pull_policy: never`); never rebuild it in
-     `lifecycle`;
+     tag (`image:` with `pull_policy: never`); do not rebuild it with a
+     compose build in `lifecycle`. Record how to get it again so `doctor`
+     does not warn `acceptance-image-local-only` (below): preferably the
+     compose extension field on the service,
+     `x-harness-recipe: "docker build -t <name>:<tag> …"` (compose ignores
+     `x-` fields, nothing runs per check); or, when a cached rebuild on
+     every run is acceptable, a policy `setup` step
+     `docker build -t <name>:<tag> …`;
   3. product images built per run only when the release itself must be
      verified as images (it changes a Dockerfile or deployment files) and
      no host path exists: then in one gate, not in `setup`/`ready`, and
@@ -110,17 +116,20 @@ In light mode:
   Chromium (`ui: {type: "browser"}`); agent-browser is an exploration tool
   for agents, not a gate runner. Mobile gates (Maestro) are a contract in
   this version (`<pkg>/docs/ui-gates.md`);
-- **every image of the acceptance stack can be got again.** An `image:`
-  tag that is not pinned by digest, is not built by the acceptance compose
-  file and was never pulled from a registry exists only on this machine
-  (for example a tag left by an earlier development-compose build): another
-  machine, or this one after an image prune, cannot start the stack.
-  `doctor` warns `acceptance-image-local-only` and names the project
-  compose service that builds the tag when it finds one. For each such
-  tag either record its recipe in the setup report (the one-time
-  `docker compose -f <project compose> build <service>` or
-  `docker build -t <name>:<tag> …` pre-warm, step 2 above) or pin the image
-  by digest (`image: <name>@sha256:…`) from a registry;
+- **every image of the lifecycle stacks can be got again.** An `image:` tag
+  in a compose file of the policy lifecycle that is not pinned by digest, is
+  not built by any lifecycle compose file (`build:` with the same `image:`)
+  or policy step (`docker build -t`), has no `x-harness-recipe` and was
+  never pulled from a registry exists only on this machine (for example a
+  tag left by an earlier development-compose build): another machine, or
+  this one after an image prune, cannot start the stack. `doctor` warns
+  `acceptance-image-local-only` and names the compose service that builds
+  the tag when it finds one. For each such tag either add its recipe — a
+  policy `setup` step `docker build -t <name>:<tag> …` or
+  `x-harness-recipe: "<command>"` on the service (step 2 above); the report
+  repeats it — or pin the image by digest (`image: <name>@sha256:…`) from a
+  registry. A recipe written only in the report does not silence the
+  warning;
 - **pre-warm tools during setup** so gates run offline and fast: install the
   pinned Playwright browser (`pnpm exec playwright install chromium`), pull
   the compose images (`docker compose pull`) or build the once-built ones
@@ -336,8 +345,9 @@ calls (`npm-ci` / `pnpm-frozen`: `check`, and `test` writing JUnit to
 
 **Otherwise write `.harness/profile.json`** (`<pkg>/schemas/stack-profile.schema.json`)
 and pass `--profile ./.harness/profile.json` to `init`. This is the usual
-case for a pnpm/Turborepo monorepo; Turbo Starter is the worked example
-(`<pkg>/docs/turbo-starter.md`, `<pkg>/examples/turbo-starter/policy.json`):
+case for a pnpm/Turborepo monorepo; the bundled monorepo example is the
+worked one (`<pkg>/docs/turbo-starter.md`,
+`<pkg>/examples/turbo-starter/policy.json`):
 
 - `prepare`: `pnpm install --frozen-lockfile`.
 - check gates (`kind: check`): the project's own type and build commands per
@@ -403,16 +413,26 @@ case for a pnpm/Turborepo monorepo; Turbo Starter is the worked example
 
 **Every gate is green on the setup commit.** Setup ends with one full
 `$H gates --state <manifest.paths.state> --policy .harness/policy.json --sha HEAD`
-on the setup commit (step 11), and every gate passes there. A new gate that
-wraps existing behaviour (an existing smoke, browser or acceptance script)
-and cannot be made green within setup is left out of the policy; the report
-names it and says why. Never leave a red gate «to be fixed by the release»:
-a red base costs every release round a failing run and its logs. A project
-whose own checks already fail is reported as a first task, not wrapped in a
-red gate. `agent drive` logs `gates красные на базе: <gates> (<log>)` when the
-latest full gates run on the base commit has red gates, and tells the agent
-in its first turn. List the gates with the command each one runs in the
-report.
+on the setup commit (step 11), and every gate passes there. Never leave a
+red gate «to be fixed by the release» on your own: a red base costs every
+release round a failing run and its logs. When a gate is red:
+
+- **an existing project or CI check** (a script the project or its CI
+  already runs) is never dropped on your own: ask the user, as the `Gates`
+  row of the table says, in the same round as the other forks, with the
+  choices «fix it in setup», «leave it out of the policy and open a first
+  work for it» or «keep it red (not recommended; the report names it, and
+  the agent flow's release review marks it red at base)»;
+- **a new gate setup added for existing behaviour** (a wrapper around an
+  existing smoke, browser or acceptance script that the project does not
+  run as a check) and that cannot be made green within setup may be left
+  out of the policy without asking; the report names it and says why.
+
+Fixing a red gate changes the setup commit: committing again needs the
+user's yes like the first commit (the `Commit` row). `agent drive` logs
+`gates красные на базе: <gates> (<log>)` when the latest full gates run on
+the base commit has red gates, and tells the agent in its first turn. List
+the gates with the command each one runs in the report.
 
 ### 7. `harness init`
 
@@ -774,8 +794,10 @@ the state or the controller-mode pack. Do not push or merge.
 
 Then run the full gates on the setup commit
 (`$H gates --state <manifest.paths.state> --policy .harness/policy.json --sha HEAD`):
-every gate must pass (step 6). A red gate means fixing it or leaving it out
-with a note and committing again, not handing over.
+every gate must pass (step 6), except an existing check the user chose to
+keep red. A red gate means fixing it, or leaving it out as step 6 allows (an
+existing project or CI check only with the user's answer), then committing
+again with the user's yes — not handing over.
 
 ### 12. Report and hand over
 
