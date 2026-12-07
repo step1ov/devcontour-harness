@@ -154,8 +154,8 @@ test('alpha.87 B1: строка «gates красные на базе» назы�
   });
   const red = redAtBase(state, SHA);
   assert.deepEqual(red, { gates: ['unit', 'browser'], log: logs });
-  assert.equal(redAtBaseLine(red!), `gates красные на базе: unit, browser (${logs})`);
-  const note = redAtBasePrompt(red!);
+  assert.equal(redAtBaseLine(red), `gates красные на базе: unit, browser (${logs})`);
+  const note = redAtBasePrompt(red);
   assert.ok(note.startsWith(`Note: gates red at base: unit, browser (${logs}).`));
   assert.match(note, /still needs every gate green/);
 });
