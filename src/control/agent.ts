@@ -666,7 +666,9 @@ export function addTokens(a: AgentTokens, b: AgentTokens): AgentTokens {
  * а не расход хода — сумма ходов считала первый ход столько раз, сколько
  * было продолжений. Вычитается последний итог той же сессии; итог меньше
  * прежнего хотя бы по одному счётчику — не накопленный, берётся как есть.
- * Ход без числа токенов прежний итог не меняет.
+ * Ход без числа токенов прежний итог не меняет. Ход записи alpha.87 с
+ * `sessionUsage` уже хранит прирост в `usage` и берётся как есть; записи
+ * прежних версий (только `usage`) читаются как раньше.
  *
  * Только codex (`source: 'codex-turn-events'`): накопление
  * подтверждено реальными потоками codex. Итог claude (`result.usage`) считается
@@ -674,11 +676,19 @@ export function addTokens(a: AgentTokens, b: AgentTokens): AgentTokens {
  * не записан и не проверен тестом.
  */
 export function turnUsageIncrements(
-  turns: readonly Pick<AgentLoop['turns'][number], 'resumed' | 'sessionId' | 'usage'>[],
+  turns: readonly (Pick<AgentLoop['turns'][number], 'resumed' | 'sessionId' | 'usage'> & {
+    sessionUsage?: Usage | undefined;
+  })[],
 ): (Usage | undefined)[] {
   const last = new Map<string, Usage>();
   const keys = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const;
   return turns.map((t) => {
+    // Запись alpha.87 (A4): `usage` — уже прирост, итог сессии — в
+    // `sessionUsage`; он же — прежний итог для следующего хода сессии.
+    if (t.sessionUsage) {
+      if (t.sessionId && t.sessionUsage.inputTokens !== null) last.set(t.sessionId, t.sessionUsage);
+      return t.usage;
+    }
     const usage = t.usage;
     if (!usage) return undefined;
     if (usage.source !== 'codex-turn-events') return usage;

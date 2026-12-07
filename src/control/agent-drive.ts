@@ -76,6 +76,7 @@ import {
   refusedRounds,
   restartPrompt,
   turnLogDir,
+  turnUsageIncrements,
   within,
   writeLoop,
 } from './agent.ts';
@@ -922,6 +923,12 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
       ...(input.signal ? { signal: input.signal } : {}),
     });
     const sessionId = run.sessionId ?? resume ?? freshId;
+    // Расход хода (alpha.87, A4): прирост — в `usage`, накопленный итог
+    // сессии codex — в `sessionUsage`.
+    const usage = turnUsageIncrements([
+      ...c.get().turns.filter((t) => t.n !== n),
+      { resumed: !!resume, ...(sessionId ? { sessionId } : {}), usage: run.usage },
+    ]).at(-1);
     const ended: AgentTurn = {
       ...turn,
       endedAt: iso(startedAt + run.ms),
@@ -929,7 +936,8 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
       exitCode: run.exitCode,
       ...(sessionId ? { sessionId } : {}),
       ...(run.timedOut ? { timedOut: true as const } : {}),
-      usage: run.usage,
+      ...(usage ? { usage } : {}),
+      ...(run.usage.source === 'codex-turn-events' ? { sessionUsage: run.usage } : {}),
       // Поток codex модель не называет: тогда — из команды хода (A5).
       model: run.model ?? argvModel(argv),
       ...(run.error ? { error: run.error.slice(0, 2000) } : {}),

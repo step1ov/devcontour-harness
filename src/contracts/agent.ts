@@ -43,7 +43,18 @@ export const agentTurnSchema = z.strictObject({
   /** Агент оставил незакоммиченные изменения: harness закоммитил их сам. */
   autoCommit: gitShaSchema.optional(),
   timedOut: z.literal(true).optional(),
+  /**
+   * Расход этого хода (alpha.87, A4): прирост — та же цифра, что в замерах.
+   * Запись прежней версии без `sessionUsage` хранит здесь то, что сообщил
+   * runtime (у продолжения codex — накопленный итог сессии); замеры выводят
+   * прирост сами.
+   */
   usage: usageSchema.optional(),
+  /**
+   * Накопленный итог сессии после хода, как его сообщил runtime (alpha.87):
+   * только у runtime, сообщающего итог сессии (codex `exec resume`).
+   */
+  sessionUsage: usageSchema.optional(),
   model: z.string().max(200).nullable().optional(),
   /** Каталог журналов хода (prompt, stdout, stderr). */
   log: z.string().max(4000),

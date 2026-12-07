@@ -1527,12 +1527,12 @@ test('alpha.86 A5: замеры цикла — токены агента при�
   assert.equal(data.outcome, 'release-done', data.message);
   const loop = loopOf(f);
   assert.deepEqual(
-    loop.turns.map((t) => [t.resumed, t.usage?.inputTokens, t.model]),
+    loop.turns.map((t) => [t.resumed, t.usage?.inputTokens, t.sessionUsage?.inputTokens, t.model]),
     [
-      [false, 1000, 'gpt-fixture'],
-      [true, 2000, 'gpt-fixture'],
+      [false, 1000, 1000, 'gpt-fixture'],
+      [true, 1000, 2000, 'gpt-fixture'],
     ],
-    'в записи хода — то, что сообщил runtime',
+    'в записи хода — прирост (alpha.87), итог сессии codex — в sessionUsage',
   );
   assert.equal(data.timings.tokens.agent.inputTokens, 2000, 'приросты: 1000 + (2000 − 1000)');
   assert.equal(data.timings.tokens.agent.outputTokens, 400);

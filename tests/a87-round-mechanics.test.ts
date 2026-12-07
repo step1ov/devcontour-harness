@@ -320,3 +320,39 @@ test('alpha.87 A3: в параллельном режиме cleanEnv.durationMs 
   assert.ok((clean.waitMs ?? 0) >= 600, `ожидание setup полного прогона: ${clean.waitMs}`);
   assert.ok(clean.durationMs + clean.waitMs! <= r.gatesRun!.wallMs + 1000);
 });
+
+test('alpha.87 A4: turns[].usage — прирост, итог сессии — sessionUsage; записи прежней версии (только накопленный usage) и смешанные читаются тем же итогом', async () => {
+  const { turnUsageIncrements } = await import('../src/control/agent.ts');
+  const u = (input: number, output: number) => ({
+    inputTokens: input,
+    outputTokens: output,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reportedUsd: null,
+    complete: true,
+    source: 'codex-turn-events' as const,
+  });
+  const sum = (xs: ({ inputTokens: number | null } | undefined)[]) =>
+    xs.reduce((s, x) => s + (x?.inputTokens ?? 0), 0);
+  // Прежняя запись: накопленные итоги.
+  const old = [
+    { resumed: false, sessionId: 't', usage: u(100, 10) },
+    { resumed: true, sessionId: 't', usage: u(250, 25) },
+    { resumed: true, sessionId: 't', usage: u(300, 30) },
+  ];
+  // Новая запись: приросты и итоги сессии.
+  const fresh = [
+    { resumed: false, sessionId: 't', usage: u(100, 10), sessionUsage: u(100, 10) },
+    { resumed: true, sessionId: 't', usage: u(150, 15), sessionUsage: u(250, 25) },
+    { resumed: true, sessionId: 't', usage: u(50, 5), sessionUsage: u(300, 30) },
+  ];
+  // Смешанная: прежние ходы, затем ход новой версии, затем снова без sessionUsage.
+  const mixed = [old[0]!, old[1]!, fresh[2]!];
+  assert.equal(sum(turnUsageIncrements(old)), 300);
+  assert.equal(sum(turnUsageIncrements(fresh)), 300);
+  assert.equal(sum(turnUsageIncrements(mixed)), 300);
+  assert.deepEqual(
+    turnUsageIncrements(fresh).map((x) => x?.inputTokens),
+    [100, 150, 50],
+  );
+});
