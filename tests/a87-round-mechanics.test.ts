@@ -7,6 +7,9 @@
  * прогона, а сообщение исправлений — правило «журнал до правки» (A1); gate,
  * красный и в записанном полном прогоне на базе цикла, помечен
  * (`redAtBase`, журнал прогона на базе) и всё так же блокирует (A2);
+ * «не дефект выпуска» — только когда упавшие тесты те же, что на базе;
+ * имена переменных окружения прогона — один раз в записи раунда и в
+ * сообщении исправлений, не в находках (поиск одной причины их не видит);
  * читатель итога gates на базе (`baseGatesResult`).
  */
 import './temp-scope.ts';
@@ -19,12 +22,17 @@ import { dirname, join } from 'node:path';
 import { codeReviewRecordSchema } from '../src/contracts/index.ts';
 import { cliAdapter } from '../src/agents/cli-adapter.ts';
 import {
+  RED_AT_BASE_HEDGED_TEXT,
+  RED_AT_BASE_SAME_TEXT,
   RED_AT_BASE_TEXT,
   reviewRelease,
   type ReleaseReviewInput,
 } from '../src/control/review-release.ts';
 import { baseGatesResult, redGates } from '../src/control/base-gates.ts';
 import { GATE_LOGS_TEXT, fixMessage } from '../src/control/agent.ts';
+import { GATE_ENV_NAMES_TEXT, gateEnvNamesLine } from '../src/control/release-gates.ts';
+import { findingIdentifiers, rootCauseGroups } from '../src/control/root-cause.ts';
+import { gateDigest, type GatePolicy } from '../src/contracts/policy.ts';
 import { engineOf, policyOf } from './engine-fixture.ts';
 import { bin } from './runner-fixture.ts';
 import { junit } from './git-fixture.ts';
@@ -117,8 +125,14 @@ function recordRun(
   state: string,
   id: string,
   sha: string,
-  gates: { gate: string; status: string; log?: string }[],
-  o: { at?: string; failFast?: boolean; interrupted?: string; file?: string } = {},
+  gates: { gate: string; status: string; log?: string; definition?: string }[],
+  o: {
+    at?: string;
+    failFast?: boolean;
+    interrupted?: string;
+    file?: string;
+    repositoryId?: string;
+  } = {},
 ) {
   const dir = join(state, 'gates-at', id);
   mkdirSync(join(dir, 'artifacts'), { recursive: true });
@@ -128,7 +142,7 @@ function recordRun(
       at: o.at ?? '2026-12-01T00:00:00.000Z',
       data: {
         id,
-        repositoryId: 'app',
+        repositoryId: o.repositoryId ?? 'app',
         sha,
         passed: gates.every((g) => g.status === 'passed'),
         failFast: !!o.failFast,
@@ -146,8 +160,10 @@ test('alpha.87 baseGatesResult: последний полный прогон н�
   const state = realpathSync(mkdtempSync(join(tmpdir(), 'harness-a87-base-')));
   const sha = 'a'.repeat(40);
   assert.equal(baseGatesResult(state, sha), null, 'нет gates-at — нет итога');
+  const unitGate = { id: 'unit', command: ['npm', 'test'], timeoutMs: 1 } as unknown as GatePolicy;
+  const definition = gateDigest(unitGate);
   const full = [
-    { gate: 'unit', status: 'failed', log: '/logs/unit.log' },
+    { gate: 'unit', status: 'failed', log: '/logs/unit.log', definition },
     { gate: 'lint', status: 'passed' },
   ];
   recordRun(state, 'GA-1', sha, full, { at: '2026-12-01T00:00:00.000Z' });
@@ -176,21 +192,24 @@ test('alpha.87 baseGatesResult: последний полный прогон н�
     runId: 'GA-2',
     logPath: later,
     gates: [
-      { id: 'unit', status: 'passed', logPath: '/logs/unit.log' },
+      { id: 'unit', status: 'passed', logPath: '/logs/unit.log', definition },
       { id: 'lint', status: 'passed' },
     ],
   });
-  assert.deepEqual(redGates(r), []);
-  // Явный набор gates: прогон должен назвать каждый.
-  assert.equal(baseGatesResult(state, sha, { gates: ['unit', 'lint', 'e2e'] }), null);
+  assert.deepEqual(redGates(r, [unitGate]), []);
+  // Прогоны другого репозитория не читаются.
+  assert.equal(baseGatesResult(state, sha, { repositoryId: 'web' }), null);
+  assert.equal(baseGatesResult(state, sha, { repositoryId: 'app' })?.runId, 'GA-2');
   // Более поздний полный и красный прогон — он.
   recordRun(state, 'GA-9', sha, full, { at: '2026-12-04T00:00:00.000Z' });
   const red = baseGatesResult(state, sha);
   assert.equal(red?.runId, 'GA-9');
   assert.deepEqual(
-    redGates(red).map((g) => [g.id, g.logPath]),
+    redGates(red, [unitGate]).map((g) => [g.id, g.logPath]),
     [['unit', '/logs/unit.log']],
   );
+  // Определение gate в политике сменилось — итог базы о другом gate.
+  assert.deepEqual(redGates(red, [{ ...unitGate, command: ['npm', 'run', 'unit'] }]), []);
 });
 
 test('alpha.87 A1: находка провалившегося gate называет журнал, отчёт и имена переменных прогона (без значений); сообщение исправлений — правило «журнал до правки»', async () => {
@@ -209,16 +228,32 @@ test('alpha.87 A1: находка провалившегося gate называ
   assert.ok(log.startsWith(join(f.state, 'gates-at', r.gatesRun!.id)), log);
   const report = /Test report: (\S+\.xml)\./.exec(gate.message)?.[1];
   assert.ok(report && existsSync(report), gate.message);
-  const names = /values withheld\): ([^.]+)\./.exec(gate.message)?.[1]?.split(', ') ?? [];
-  for (const n of ['FIXTURE_SCENARIO', 'QUEUE_USER', 'QUEUE_PORT', 'COMPOSE_PROJECT_NAME'])
-    assert.ok(names.includes(n), `${n}: ${gate.message}`);
-  assert.ok(!gate.message.includes('harness-user'), 'значения переменных не называются');
+  // Имена переменных окружения — в записи раунда, не в находке.
+  assert.ok(!gate.message.includes(GATE_ENV_NAMES_TEXT), gate.message);
+  const names = r.gatesRun?.envNames ?? [];
+  for (const n of [
+    'FIXTURE_SCENARIO',
+    'QUEUE_USER',
+    'QUEUE_PORT',
+    'COMPOSE_PROJECT_NAME',
+    'DEVCONTOUR_RUN_ID',
+    'DEVCONTOUR_REPORT_PATH',
+  ])
+    assert.ok(names.includes(n), `${n}: ${names.join(', ')}`);
+  assert.ok(!names.includes('harness-user'), 'значения переменных не называются');
   assert.equal(gate.redAtBase, undefined, 'на базе записанного прогона нет — пометки нет');
   assert.equal(r.gatesRun?.redAtBase, undefined);
   assert.match(gate.message, /Fix the code so that the gate passes/);
   const text = fixMessage(r, BRIEF);
   assert.ok(text.includes(GATE_LOGS_TEXT), text);
   assert.ok(text.includes(`Log: ${log}.`), 'журнал gate — в сообщении исправлений');
+  assert.equal(
+    text.split(GATE_ENV_NAMES_TEXT).length - 1,
+    1,
+    'имена окружения — один раз в сообщении исправлений',
+  );
+  assert.ok(text.includes(gateEnvNamesLine(names)), text);
+  assert.ok(!text.includes('harness-user'));
   // Без находок gate — правила нет.
   assert.ok(
     !fixMessage({ ...r, findings: r.findings.filter((x) => x !== gate) }, BRIEF).includes(
@@ -232,14 +267,20 @@ test('alpha.87 A2: gate, красный и в записанном полном 
     const gates = p.repositories[0].gates as Record<string, any>[];
     gates.push({ ...structuredClone(gates[0]), id: 'api' });
   });
+  const def = (id: string) => gateDigest(f.policy.repositories[0]!.gates.find((g) => g.id === id)!);
   const baseLog = join(f.state, 'gates-at', 'GA-base', 'artifacts', 'unit.log');
   recordRun(f.state, 'GA-base', f.base, [
-    { gate: 'unit', status: 'failed', log: baseLog },
-    { gate: 'api', status: 'passed' },
+    { gate: 'unit', status: 'failed', log: baseLog, definition: def('unit') },
+    { gate: 'api', status: 'passed', definition: def('api') },
   ]);
+  // Отчёт JUnit базы: упал тот же тест, что падает на голове (`app.list`).
+  writeFileSync(
+    join(dirname(baseLog), 'unit.xml'),
+    '<testsuite><testcase classname="app" name="list"><failure message="items: 502"/></testcase><testcase classname="app" name="ok"/></testsuite>',
+  );
   const r = await f.review();
   assert.equal(codeReviewRecordSchema.safeParse(r).success, true);
-  assert.equal(r.approved, false, 'красный на базе gate блокирует (DA87-1)');
+  assert.equal(r.approved, false, 'красный на базе gate блокирует');
   const unit = r.findings.find((x) => x.rule === 'controller-gate:unit')!;
   const api = r.findings.find((x) => x.rule === 'controller-gate:api')!;
   assert.deepEqual(
@@ -247,10 +288,7 @@ test('alpha.87 A2: gate, красный и в записанном полном 
     ['blocking', 'open', true, baseLog],
   );
   assert.ok(unit.message.includes(`${RED_AT_BASE_TEXT} (${baseLog}; run GA-base`), unit.message);
-  assert.match(
-    unit.message,
-    /setup\/environment problem to fix in test support, not a defect in your feature/,
-  );
+  assert.ok(unit.message.includes(RED_AT_BASE_SAME_TEXT), 'те же тесты — не дефект выпуска');
   assert.doesNotMatch(unit.message, /Fix the code so that the gate passes/);
   assert.equal(api.severity, 'blocking');
   assert.equal(api.redAtBase, undefined, 'зелёный на базе — без пометки');
@@ -264,6 +302,128 @@ test('alpha.87 A2: gate, красный и в записанном полном 
   const leadUnit = lead.findings.find((x) => x.rule === 'controller-gate:unit')!;
   assert.equal(leadUnit.redAtBase, undefined);
   assert.equal(lead.gatesRun?.redAtBase, undefined);
+});
+
+test('alpha.87 A2: упавшие на голове тесты не все среди упавших на базе или сравнить нельзя — осторожный текст, «исправьте код» остаётся', async () => {
+  for (const baseReport of [
+    // На базе упал другой тест: провал на голове — выпуска.
+    '<testsuite><testcase classname="app" name="clock"><failure message="tz"/></testcase><testcase classname="app" name="list"/></testsuite>',
+    // Отчёта базы нет — сравнить нельзя.
+    undefined,
+  ]) {
+    const f = fixture();
+    const def = gateDigest(f.policy.repositories[0]!.gates.find((g) => g.id === 'unit')!);
+    const baseLog = join(f.state, 'gates-at', 'GA-base', 'artifacts', 'unit.log');
+    recordRun(f.state, 'GA-base', f.base, [
+      { gate: 'unit', status: 'failed', log: baseLog, definition: def },
+    ]);
+    if (baseReport) writeFileSync(join(dirname(baseLog), 'unit.xml'), baseReport);
+    const r = await f.review();
+    const unit = r.findings.find((x) => x.rule === 'controller-gate:unit')!;
+    assert.deepEqual([unit.severity, unit.redAtBase, unit.baseLog], ['blocking', true, baseLog]);
+    assert.ok(unit.message.includes(`${RED_AT_BASE_TEXT} (${baseLog}; run GA-base`), unit.message);
+    assert.ok(unit.message.includes(RED_AT_BASE_HEDGED_TEXT), unit.message);
+    assert.ok(!unit.message.includes(RED_AT_BASE_SAME_TEXT), unit.message);
+    assert.match(unit.message, /Fix the code so that the gate passes/);
+  }
+});
+
+test('alpha.87 A2: прогон на базе другого репозитория и gate с другим определением на базе — без пометки', async () => {
+  const f = fixture((p) => {
+    const gates = p.repositories[0].gates as Record<string, any>[];
+    gates.push({ ...structuredClone(gates[0]), id: 'api' });
+  });
+  const def = (id: string) => gateDigest(f.policy.repositories[0]!.gates.find((g) => g.id === id)!);
+  // Другой репозиторий на том же SHA: unit красный с тем же определением.
+  recordRun(
+    f.state,
+    'GA-web',
+    f.base,
+    [
+      { gate: 'unit', status: 'failed', definition: def('unit') },
+      { gate: 'api', status: 'failed', definition: def('api') },
+    ],
+    { repositoryId: 'web', at: '2026-12-02T00:00:00.000Z' },
+  );
+  // Свой прогон: api красный, но при прежнем определении gate.
+  recordRun(f.state, 'GA-app', f.base, [
+    { gate: 'unit', status: 'passed', definition: def('unit') },
+    {
+      gate: 'api',
+      status: 'failed',
+      definition: gateDigest({
+        ...f.policy.repositories[0]!.gates.find((g) => g.id === 'api')!,
+        command: ['npm', 'run', 'api:old'],
+      }),
+    },
+  ]);
+  const r = await f.review();
+  for (const id of ['unit', 'api']) {
+    const x = r.findings.find((g) => g.rule === `controller-gate:${id}`)!;
+    assert.equal(x.severity, 'blocking');
+    assert.equal(x.redAtBase, undefined, id);
+    assert.doesNotMatch(x.message, new RegExp(RED_AT_BASE_TEXT), id);
+  }
+  assert.equal(r.gatesRun?.redAtBase, undefined);
+});
+
+test('alpha.87 A1: настройка, введённая выпуском и названная в окружении gates, не сводит два несвязанных провала gate в одну причину', async () => {
+  const KEY = 'PAYMENTS_API_URL';
+  const f = fixture((p) => {
+    const gates = p.repositories[0].gates as Record<string, any>[];
+    gates.push({ ...structuredClone(gates[0]), id: 'api' });
+    p.environment.values[KEY] = 'https://payments.invalid';
+  });
+  // Выпуск добавляет настройку в пример окружения (на merge-base её нет).
+  writeFileSync(join(f.app, '.env.example'), `${KEY}=\n`);
+  f.git('add', '-A');
+  f.git('commit', '-qm', 'payments setting');
+  const head = f.git('rev-parse', 'HEAD');
+  const r = await f.review({ head });
+  assert.equal(r.approved, false);
+  assert.ok(r.gatesRun?.envNames?.includes(KEY), 'имя настройки — в окружении прогона');
+  const gates = r.findings.filter((x) => x.rule?.startsWith('controller-gate:'));
+  assert.deepEqual(gates.map((x) => x.rule).sort(), [
+    'controller-gate:api',
+    'controller-gate:unit',
+  ]);
+  for (const x of gates) {
+    assert.ok(!x.message.includes(KEY), x.message);
+    assert.equal(x.rootCause, undefined, `${x.rule}: не сведена в одну причину`);
+  }
+  assert.doesNotMatch(fixMessage(r, BRIEF), new RegExp(`One root cause: ${KEY}`));
+  // Прежняя форма (фраза окружения в тексте находки) поиском причины не читается.
+  const old = gates.map((x) => ({ ...x, message: `${x.message} ${gateEnvNamesLine([KEY])}` }));
+  assert.ok(!findingIdentifiers(old[0]!).has(KEY));
+  assert.equal(rootCauseGroups(old, new Set([KEY])).size, 0);
+  // Контроль: имя в самом выводе gate по-прежнему группирует.
+  const named = gates.map((x) => ({ ...x, message: `${x.message} ${KEY} missing.` }));
+  assert.equal(rootCauseGroups(named, new Set([KEY])).size, 2);
+});
+
+test('alpha.87 A1: находка прохода в чистом окружении называет журнал; сообщение исправлений — правило «журнал до правки»', async () => {
+  const f = fixture((p) => {
+    p.release.cleanEnvGates = ['unit'];
+    // Зелёный в полном прогоне, красный без переменных прогона.
+    p.repositories[0].gates[0].command = [
+      process.execPath,
+      '-e',
+      `if (!process.env.DEVCONTOUR_RUN_ID && require('fs').existsSync('src/broken')) { console.error('needs run env'); process.exit(1); }
+${junit('<testcase classname="app" name="ok"/>')}`,
+    ];
+  });
+  const r = await f.review();
+  const clean = r.findings.find((x) => x.rule === 'controller-clean-env:unit');
+  assert.ok(clean, JSON.stringify(r.findings, null, 1));
+  const log = /Log: (\S+)\.(?: |$)/.exec(clean.message)?.[1];
+  assert.ok(log && existsSync(log), clean.message);
+  assert.equal(clean.severity, 'blocking', clean.message);
+  const text = fixMessage(r, BRIEF);
+  assert.ok(text.includes(GATE_LOGS_TEXT), text);
+  assert.ok(
+    !text.includes(GATE_ENV_NAMES_TEXT),
+    'имена окружения — только при провале полного прогона',
+  );
 });
 
 /** Gate: в полном прогоне (переменные прогона есть) — 6 с, в чистом окружении — 0.3 с. */
@@ -346,7 +506,7 @@ test('alpha.87 A4: turns[].usage — прирост, итог сессии — s
     { resumed: true, sessionId: 't', usage: u(150, 15), sessionUsage: u(250, 25) },
     { resumed: true, sessionId: 't', usage: u(50, 5), sessionUsage: u(300, 30) },
   ];
-  // Смешанная: прежние ходы, затем ход новой версии, затем снова без sessionUsage.
+  // Смешанная: два прежних хода (только накопленный usage), затем ход новой версии.
   const mixed = [old[0]!, old[1]!, fresh[2]!];
   assert.equal(sum(turnUsageIncrements(old)), 300);
   assert.equal(sum(turnUsageIncrements(fresh)), 300);

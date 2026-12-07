@@ -10,11 +10,25 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { baseGatesResult } from '../src/control/base-gates.ts';
+import {
+  baseGatesResult,
+  failingCases,
+  redGates,
+  sameFailuresAsBase,
+} from '../src/control/base-gates.ts';
+import { gateDigest, type GatePolicy } from '../src/contracts/policy.ts';
 import { redAtBase, redAtBaseLine, redAtBasePrompt } from '../src/control/base-gates-note.ts';
 
 const SHA = 'a'.repeat(40);
 const OTHER = 'b'.repeat(40);
+
+/** Gate политики: определение — команда (digest всего объекта). */
+const GATE = (id: string, command = ['npm', 'run', id]) =>
+  ({ id, command, timeoutMs: 60_000 }) as unknown as GatePolicy;
+const REPO = {
+  id: 'app',
+  gates: ['build', 'unit', 'browser', 'covered'].map((id) => GATE(id)),
+};
 
 function stateDir() {
   return realpathSync(mkdtempSync(join(tmpdir(), 'harness-a87-base-gates-')));
@@ -30,13 +44,17 @@ function run(
     failFast?: boolean;
     interrupted?: string;
     file?: string;
+    repositoryId?: string;
+    /** Определение gate в прогоне (по умолчанию — как у `GATE(id)`). */
+    definitions?: Record<string, string | null>;
+    failedTests?: Record<string, string[]>;
   },
 ) {
   const logs = join(state, 'gates-at', id);
   mkdirSync(join(logs, 'artifacts'), { recursive: true });
   const data = {
     id,
-    repositoryId: 'app',
+    repositoryId: options.repositoryId ?? 'app',
     sha: options.sha ?? SHA,
     passed: options.gates.every(([, s]) => s === 'passed'),
     failFast: Boolean(options.failFast),
@@ -45,6 +63,12 @@ function run(
     gates: options.gates.map(([gate, status]) => ({
       gate,
       status,
+      ...(options.definitions?.[gate] === null
+        ? {}
+        : { definition: options.definitions?.[gate] ?? gateDigest(GATE(gate)) }),
+      ...(options.failedTests?.[gate]
+        ? { failureSummary: { tests: options.failedTests[gate] } }
+        : {}),
       ...(status === 'passed' || status === 'failed'
         ? { exitCode: status === 'passed' ? 0 : 1, log: join(logs, 'artifacts', `${gate}.log`) }
         : {}),
@@ -134,7 +158,7 @@ test('alpha.87 B1: самый поздний полный прогон на SHA;
 
 test('alpha.87 B1: строка «gates красные на базе» называет красные gates и журнал прогона; зелёная база — без строки', () => {
   const state = stateDir();
-  assert.equal(redAtBase(state, SHA), undefined, 'нет прогона — нет строки');
+  assert.equal(redAtBase(state, SHA, REPO), undefined, 'нет прогона — нет строки');
   run(state, 'GA-green', {
     sha: OTHER,
     at: '2026-12-07T01:00:00Z',
@@ -143,7 +167,7 @@ test('alpha.87 B1: строка «gates красные на базе» назы�
       ['covered', 'skipped-covered'],
     ],
   });
-  assert.equal(redAtBase(state, OTHER), undefined, 'все зелёные — нет строки');
+  assert.equal(redAtBase(state, OTHER, REPO), undefined, 'все зелёные — нет строки');
   const logs = run(state, 'GA-red', {
     at: '2026-12-07T01:00:00Z',
     gates: [
@@ -152,10 +176,123 @@ test('alpha.87 B1: строка «gates красные на базе» назы�
       ['browser', 'failed'],
     ],
   });
-  const red = redAtBase(state, SHA);
+  const red = redAtBase(state, SHA, REPO);
   assert.deepEqual(red, { gates: ['unit', 'browser'], log: logs });
   assert.equal(redAtBaseLine(red), `gates красные на базе: unit, browser (${logs})`);
   const note = redAtBasePrompt(red);
   assert.ok(note.startsWith(`Note: gates red at base: unit, browser (${logs}).`));
   assert.match(note, /still needs every gate green/);
+});
+
+test('alpha.87 B1: прогон другого репозитория на том же SHA — не итог базы этого', () => {
+  const state = stateDir();
+  run(state, 'GA-web', {
+    repositoryId: 'web',
+    at: '2026-12-07T02:00:00Z',
+    gates: [
+      ['build', 'passed'],
+      ['unit', 'failed'],
+    ],
+  });
+  assert.equal(baseGatesResult(state, SHA, { repositoryId: 'app' }), null);
+  assert.equal(redAtBase(state, SHA, REPO), undefined, 'красный unit чужого репозитория — не база');
+  const own = run(state, 'GA-app', {
+    at: '2026-12-07T01:00:00Z',
+    gates: [
+      ['build', 'passed'],
+      ['unit', 'passed'],
+      ['browser', 'failed'],
+    ],
+  });
+  // Позже записанный прогон другого репозитория не вытесняет свой.
+  const result = baseGatesResult(state, SHA, { repositoryId: 'app' });
+  assert.equal(result?.runId, 'GA-app');
+  assert.deepEqual(redAtBase(state, SHA, REPO), { gates: ['browser'], log: own });
+});
+
+test('alpha.87 B1: gate с другим определением, без записанного определения или без пары в политике — не красный на базе', () => {
+  const state = stateDir();
+  run(state, 'GA-red', {
+    at: '2026-12-07T01:00:00Z',
+    gates: [
+      ['build', 'failed'],
+      ['unit', 'failed'],
+      ['browser', 'failed'],
+      ['legacy', 'failed'],
+    ],
+    definitions: { unit: gateDigest(GATE('unit', ['npm', 'run', 'unit:old'])), browser: null },
+  });
+  const result = baseGatesResult(state, SHA, { repositoryId: 'app' });
+  assert.deepEqual(
+    redGates(result, REPO.gates).map((g) => g.id),
+    ['build'],
+    'unit — другое определение, browser — без определения, legacy — нет в политике',
+  );
+  assert.deepEqual(redAtBase(state, SHA, REPO)?.gates, ['build']);
+});
+
+test('alpha.87 B1: gate, которого нет на базе (добавлен выпуском), не помечен; прочие помечены', () => {
+  const state = stateDir();
+  run(state, 'GA-red', {
+    at: '2026-12-07T01:00:00Z',
+    gates: [
+      ['build', 'passed'],
+      ['unit', 'failed'],
+    ],
+  });
+  const result = baseGatesResult(state, SHA, { repositoryId: 'app' });
+  assert.deepEqual(
+    redGates(result, [...REPO.gates, GATE('e2e')]).map((g) => g.id),
+    ['unit'],
+  );
+});
+
+test('alpha.87 A2: упавшие на голове тесты — все среди упавших на базе (JUnit или выжимка); иначе или без общего источника — нет', () => {
+  const dir = stateDir();
+  const report = (name: string, failed: string[], passed: string[] = []) => {
+    const d = join(dir, name);
+    mkdirSync(d, { recursive: true });
+    writeFileSync(
+      join(d, 'unit.xml'),
+      `<testsuite>${failed.map((t) => `<testcase classname="app" name="${t}"><failure message="x"/></testcase>`).join('')}${passed.map((t) => `<testcase classname="app" name="${t}"/>`).join('')}</testsuite>`,
+    );
+    return join(d, 'unit.log');
+  };
+  const base = { id: 'unit', logPath: report('base', ['env', 'clock']) };
+  assert.deepEqual([...(failingCases(base).junit ?? [])], ['app.env', 'app.clock']);
+  assert.equal(
+    sameFailuresAsBase({ id: 'unit', logPath: report('same', ['env'], ['list']) }, base),
+    true,
+  );
+  assert.equal(
+    sameFailuresAsBase({ id: 'unit', logPath: report('more', ['env', 'list']) }, base),
+    false,
+    'новый упавший тест — выпуска',
+  );
+  // Выжимки провала, когда отчётов нет.
+  assert.equal(
+    sameFailuresAsBase({ id: 'unit', failedTests: ['a'] }, { id: 'unit', failedTests: ['a', 'b'] }),
+    true,
+  );
+  assert.equal(
+    sameFailuresAsBase({ id: 'unit', failedTests: ['a', 'c'] }, { id: 'unit', failedTests: ['a'] }),
+    false,
+  );
+  // Сравнить нельзя: у базы нет ни отчёта, ни выжимки; источники разные.
+  assert.equal(sameFailuresAsBase({ id: 'unit', failedTests: ['a'] }, { id: 'unit' }), false);
+  assert.equal(
+    sameFailuresAsBase(
+      { id: 'unit', logPath: report('h', ['env']) },
+      { id: 'unit', failedTests: ['app.env'] },
+    ),
+    false,
+  );
+  // Выжимка базы читается из файла итога; обрезанная — не источник.
+  const state = stateDir();
+  run(state, 'GA-red', {
+    at: '2026-12-07T01:00:00Z',
+    gates: [['unit', 'failed']],
+    failedTests: { unit: ['app.env'] },
+  });
+  assert.deepEqual(baseGatesResult(state, SHA)?.gates[0]?.failedTests, ['app.env']);
 });

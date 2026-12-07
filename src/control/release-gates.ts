@@ -65,7 +65,7 @@ export function failedRunLine(
   return parts.length ? `${head}. ${parts.join('; ')}` : head;
 }
 
-/** Предел списка имён переменных окружения в находке gate. */
+/** Предел списка имён переменных окружения прогона gates. */
 const GATE_ENV_NAMES_LIMIT = 80;
 
 /**
@@ -83,18 +83,38 @@ export function gateLogPaths(g: { gate: string; log?: string | undefined }): {
 }
 
 /**
+ * Переменные, которые прогон gates задаёт сам каждой команде gate: ID
+ * репозитория и прогона, фаза, ресурсы, зависимости, компоненты и путь
+ * отчёта JUnit (`DEVCONTOUR_*`, `HARNESS_REPORT_PATH`).
+ */
+const GATES_RUN_OWN_NAMES = [
+  'DEVCONTOUR_REPOSITORY_ID',
+  'DEVCONTOUR_RUN_ID',
+  'DEVCONTOUR_PHASE',
+  'DEVCONTOUR_RESOURCES_JSON',
+  'DEVCONTOUR_DEPENDENCIES_JSON',
+  'DEVCONTOUR_COMPONENTS_JSON',
+  'DEVCONTOUR_REPORT_PATH',
+  'HARNESS_REPORT_PATH',
+] as const;
+
+/**
  * Имена (не значения) переменных окружения, которые прогон gates дал своим
- * командам (alpha.87): окружение политики и репозитория (`inherit`,
- * `values`, `secrets`) и переменные прогона облегчённого режима из его
- * файла окружения (`artifacts/attempt-env.json`: проект compose, порты,
- * секреты, адреса). Процессы, которые запускают тесты, их наследуют.
+ * командам (alpha.87): свои переменные прогона (`DEVCONTOUR_*`, путь
+ * отчёта), окружение политики и репозитория (`inherit`, `values`,
+ * `secrets`) и переменные прогона облегчённого режима из его файла
+ * окружения (`artifacts/attempt-env.json`: проект compose, порты, секреты,
+ * адреса). Проход в чистом окружении (`clean`) вне облегчённого режима
+ * задаёт ещё `COMPOSE_PROJECT_NAME`. Процессы, которые запускают тесты, их
+ * наследуют.
  */
 export function gatesRunEnvNames(
   policy: Pick<ExecutionPolicy, 'environment'>,
   repo: Pick<Repo, 'environment'>,
   logs: string,
+  options: { clean?: boolean } = {},
 ): string[] {
-  const names = new Set<string>();
+  const names = new Set<string>(GATES_RUN_OWN_NAMES);
   for (const e of [policy.environment, repo.environment]) {
     if (!e) continue;
     for (const k of e.inherit) names.add(k);
@@ -110,8 +130,21 @@ export function gatesRunEnvNames(
   } catch {
     // Нет файла окружения прогона (не облегчённый режим) — только окружение политики.
   }
+  if (options.clean) names.add('COMPOSE_PROJECT_NAME');
   return [...names].slice(0, GATE_ENV_NAMES_LIMIT);
 }
+
+/**
+ * Начало фразы с именами переменных окружения прогона gates (alpha.87): она
+ * стоит один раз в сообщении исправлений; поиск одной причины
+ * (`findingIdentifiers`) её не читает — имена окружения не причина провала.
+ */
+export const GATE_ENV_NAMES_TEXT =
+  'The gates run gave its commands these environment variables (names only, values withheld):';
+
+/** Фраза с именами переменных окружения прогона gates. */
+export const gateEnvNamesLine = (names: readonly string[]) =>
+  `${GATE_ENV_NAMES_TEXT} ${names.join(', ')}.`;
 
 /** Записать прогон `harness gates` в состояние движка: digest файла итога и основание gates. */
 export function recordGatesRun(engine: Engine, policy: ExecutionPolicy, data: GatesData) {

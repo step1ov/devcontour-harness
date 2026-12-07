@@ -157,6 +157,13 @@ export const codeReviewRecordSchema = z.strictObject({
         )
         .max(50)
         .optional(),
+      /**
+       * Имена (не значения) переменных окружения, которые прогон дал командам
+       * gates (alpha.87): свои переменные прогона, окружение политики и
+       * репозитория, переменные облегчённого режима. Один раз здесь и в
+       * сообщении исправлений, не в тексте находок.
+       */
+      envNames: z.array(z.string().min(1).max(200)).max(80).optional(),
     })
     .optional(),
   /**
@@ -174,7 +181,10 @@ export const codeReviewRecordSchema = z.strictObject({
        * от начала setup до конца, без ожидания полного прогона gates.
        */
       durationMs: z.number().int().nonnegative(),
-      /** Ожидание полного прогона gates до начала своего setup (alpha.87). */
+      /**
+       * Ожидание полного прогона gates до начала своего setup (alpha.87): после
+       * прогона — его конца, рядом с ним — подъёма его окружения.
+       */
       waitMs: z.number().int().nonnegative().optional(),
       error: z.string().max(2000).optional(),
       preexisting: z.array(z.string().min(1).max(200)).max(50).optional(),

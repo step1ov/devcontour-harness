@@ -5,7 +5,8 @@
 // агент лишь заранее знает, что он был красным до его изменений, и где
 // журнал базы.
 
-import { baseGatesResult } from './base-gates.ts';
+import type { ExecutionPolicy } from '../contracts/policy.ts';
+import { baseGatesResult, redGates } from './base-gates.ts';
 
 /** Красные gates последнего полного прогона на базе и его каталог журналов. */
 export interface RedAtBase {
@@ -13,13 +14,17 @@ export interface RedAtBase {
   log: string;
 }
 
-/** Красный исход gate: исполнен и не прошёл. */
-const RED = new Set(['failed']);
-
-/** Красные gates последнего полного прогона на `sha`; все зелёные или прогона нет — undefined. */
-export function redAtBase(stateDir: string, sha: string): RedAtBase | undefined {
-  const result = baseGatesResult(stateDir, sha);
-  const red = result?.gates.filter((g) => RED.has(g.status)) ?? [];
+/**
+ * Красные gates последнего полного прогона репозитория `repo` на `sha` (с тем
+ * же определением gate, что сейчас); все зелёные или прогона нет — undefined.
+ */
+export function redAtBase(
+  stateDir: string,
+  sha: string,
+  repo: Pick<ExecutionPolicy['repositories'][number], 'id' | 'gates'>,
+): RedAtBase | undefined {
+  const result = baseGatesResult(stateDir, sha, { repositoryId: repo.id });
+  const red = redGates(result, repo.gates);
   if (!result || !red.length) return undefined;
   return { gates: red.map((g) => g.id), log: result.logPath };
 }

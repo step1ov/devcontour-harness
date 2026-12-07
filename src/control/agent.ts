@@ -49,6 +49,7 @@ import { briefFrameConditions, openBlocking, roundBalance } from './pair.ts';
 import { groupedBlocking } from './root-cause.ts';
 import { SAFE_DEFAULT_TEXT } from './safe-default.ts';
 import { CLEAN_ENV_RULE_PREFIX, GATE_RULE_PREFIX, environmentGateFinding } from './review-code.ts';
+import { gateEnvNamesLine } from './release-gates.ts';
 
 /** Каталог циклов agent в каталоге состояния. */
 export const AGENT_DIR = 'agent';
@@ -388,9 +389,10 @@ const groupLine = (
 const FIX_LIMIT = 120_000;
 
 /**
- * Правило сообщения исправлений с провалом gate (alpha.87, A1): журнал — до
- * правки кода; переменные окружения прогона gates наследуют процессы, которые
- * запускают тесты.
+ * Правило сообщения исправлений с провалом gate полного прогона или прохода
+ * в чистом окружении (alpha.87, A1): журнал — до правки кода; переменные
+ * окружения прогона gates наследуют процессы, которые запускают тесты. Имена
+ * этих переменных (`gatesRun.envNames`) идут следом один раз.
  */
 export const GATE_LOGS_TEXT =
   "Failed gates: each gate finding names its log (and test report). Open the log before changing code; the gates' environment variables are inherited by processes your tests spawn (a test that starts its own service must not pass them on unless it means to), so your own run without them can pass while the gate fails.";
@@ -407,7 +409,9 @@ export function fixMessage(
 ): string {
   const open = openBlocking(record);
   const findings = groupedBlocking(open);
-  const gateFailed = open.some((f) => f.rule?.startsWith(GATE_RULE_PREFIX));
+  const fullGateFailed = open.some((f) => f.rule?.startsWith(GATE_RULE_PREFIX));
+  const gateFailed = fullGateFailed || open.some((f) => f.rule?.startsWith(CLEAN_ENV_RULE_PREFIX));
+  const envNames = fullGateFailed ? (record.gatesRun?.envNames ?? []) : [];
   const list = findings.length
     ? findings.map(groupLine).join('\n')
     : `1. The round was not approved: ${record.summary.trim()}`;
@@ -417,6 +421,7 @@ export function fixMessage(
       : '',
     `Release review round ${record.round} (on ${record.head.slice(0, 12)}) found ${findings.length || 1} blocking defect${(findings.length || 1) === 1 ? '' : 's'} in your branch. Fix each of them on this branch and commit; the next round checks every one of them again, with the full gates.`,
     gateFailed ? GATE_LOGS_TEXT : '',
+    envNames.length ? gateEnvNamesLine(envNames) : '',
     RELEASE_FIX_SETTING_TEXT,
     PAIR_SAME_CLASS_TEXT,
     frameText(brief, { excerpt: true, protectedPaths: options.protectedPaths }),

@@ -397,7 +397,7 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
       `цикл ${id}: ветка ${loop.branch} от ${loop.base.slice(0, 12)} (${loop.baseRef}), дерево ${loop.worktree}`,
     );
     // Красные gates на базе (alpha.87, B1) — одна строка; запуск не отклоняется.
-    const red = redAtBase(input.stateDir, loop.base);
+    const red = redAtBase(input.stateDir, loop.base, repo);
     if (red) log(redAtBaseLine(red));
   } else if (input.base && input.base !== loop.baseRef)
     log(`--base ${input.base} не применён: цикл ${id} уже идёт от ${loop.baseRef}`);
@@ -904,7 +904,15 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
         ].join('\n\n')
       : loop.turns.length
         ? restartPrompt(first(), loop.pending?.message)
-        : withBaseNote(first(), redAtBase(input.stateDir, loop.base));
+        : withBaseNote(
+            first(),
+            redAtBase(
+              input.stateDir,
+              loop.base,
+              input.policy.repositories.find((r) => r.id === loop.repositoryId) ??
+                input.policy.repositories[0]!,
+            ),
+          );
     const freshId = !resume && c.runtime === 'claude' ? randomUUID() : undefined;
     const argv = agentTurnArgv(
       c.runtime,

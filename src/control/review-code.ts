@@ -330,7 +330,10 @@ export interface CleanEnvOutcome {
     passed: boolean;
     /** Собственное время прохода: его прогоны от начала setup до конца (alpha.87). */
     durationMs: number;
-    /** Ожидание полного прогона gates до начала своего setup (alpha.87). */
+    /**
+     * Ожидание полного прогона gates до начала своего setup (alpha.87): после
+     * прогона — его конца, рядом с ним — подъёма его окружения.
+     */
     waitMs?: number;
     error?: string;
     /** Gates, прошедшие в чистом окружении: их прежние находки закрываются. */
@@ -359,6 +362,12 @@ export interface ReleaseGatesOutcome {
     /** Красный и в записанном полном прогоне на базе цикла (alpha.87, A2). */
     redAtBase?: { run: string; log: string };
   }[];
+  /**
+   * Имена (не значения) переменных окружения, которые прогон дал командам
+   * gates (alpha.87): в записи раунда `gatesRun.envNames` и один раз в
+   * сообщении исправлений, не в тексте находок.
+   */
+  envNames?: string[];
   /**
    * Gates, не исполненные из-за провала своей предпосылки (alpha.85): не
    * находки; их прежняя находка остаётся как была — прогон её не проверил.
@@ -1472,6 +1481,9 @@ export async function reviewBranch(
             wallMs: Date.now() - Math.min(gatesRun.startedAt, reviewStarted),
             ...(gatesRun.setupRetries?.length
               ? { setupRetries: retriesRecord(gatesRun.setupRetries) }
+              : {}),
+            ...(gatesRun.envNames?.length
+              ? { envNames: gatesRun.envNames.map((n) => n.slice(0, 200)).slice(0, 80) }
               : {}),
             ...(gatesRun.findings.some((g) => g.redAtBase)
               ? {
