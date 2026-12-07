@@ -413,7 +413,8 @@ worked one (`<pkg>/docs/turbo-starter.md`,
 
 **Every gate is green on the setup commit.** Setup ends with one full
 `$H gates --state <manifest.paths.state> --policy .harness/policy.json --sha HEAD`
-on the setup commit (step 11), and every gate passes there. Never leave a
+on the setup commit (step 11), and every gate passes there, except an
+existing check the user chose to keep red (below). Never leave a
 red gate «to be fixed by the release» on your own: a red base costs every
 release round a failing run and its logs. When a gate is red:
 
