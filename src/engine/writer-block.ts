@@ -24,7 +24,7 @@
 // попадает и продолжается черновиком, как раньше.
 
 import { rmdirSync } from 'node:fs';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SRT_SHORT_BASE, srtSocketsFit } from '../environment/isolation.ts';
@@ -74,6 +74,8 @@ export function environmentBlockOf(summary: string): string | undefined {
 let scratchParent: Promise<string> | undefined;
 /** Вызовы, чей каталог ещё не убран (`releaseWriterScratch`): пока они есть, родитель остаётся. */
 let scratchActive = 0;
+/** Уже убранные вызовы: повтор `releaseWriterScratch` ничего не делает. */
+const released = new WeakSet<WriterScratch>();
 
 /** Временный каталог вызова исполнителя (`writerScratch`). */
 export interface WriterScratch {
@@ -103,21 +105,22 @@ export async function writerScratch(env: NodeJS.ProcessEnv): Promise<WriterScrat
   // Счёт — до первого await: уборка родителя (синхронная, при нуле) не
   // убирает его из-под вызова, который ещё создаёт свой каталог.
   scratchActive++;
+  let parent: string | undefined;
   try {
-    scratchParent ??= (async () => {
-      const name = `dc-srt-${process.pid}-`;
-      const base =
-        [tmpdir(), SRT_SHORT_BASE].find((b) => srtSocketsFit(join(b, name + 'XXXXXX/w-XXXXXX'))) ??
-        SRT_SHORT_BASE;
-      return realpath(await mkdtemp(join(base, name)));
-    })();
-    let parent: string;
+    scratchParent ??= newScratchParent();
     try {
-      parent = await scratchParent;
-      // Родителя могла убрать уборка: создаётся заново тем же путём.
-      await mkdir(parent, { recursive: true, mode: 0o700 });
+      let current = scratchParent;
+      parent = await current;
+      // Родителя убрали снаружи (или на его месте не наш каталог): тот же
+      // предсказуемый путь не создаётся заново — новый mkdtemp.
+      if (!(await ownDirectory(parent))) {
+        if (scratchParent === current) scratchParent = newScratchParent();
+        current = scratchParent!;
+        parent = await current;
+      }
     } catch (error) {
       scratchParent = undefined;
+      parent = undefined;
       throw error;
     }
     const dir = await mkdtemp(join(parent, 'w-'));
@@ -127,8 +130,42 @@ export async function writerScratch(env: NodeJS.ProcessEnv): Promise<WriterScrat
     env.TMPPREFIX = join(dir, 'zsh');
     return { dir, parent };
   } catch (error) {
-    scratchActive--;
+    scratchActive = Math.max(0, scratchActive - 1);
+    // Каталог вызова не создан: пустой родитель без других вызовов убирается сразу.
+    if (parent) dropIdleParent(parent);
     throw error;
+  }
+}
+
+/** Новый общий родитель процесса: `dc-srt-<pid>-…` в TMPDIR, если путь укладывается, иначе в `/tmp`. */
+function newScratchParent(): Promise<string> {
+  return (async () => {
+    const name = `dc-srt-${process.pid}-`;
+    const base =
+      [tmpdir(), SRT_SHORT_BASE].find((b) => srtSocketsFit(join(b, name + 'XXXXXX/w-XXXXXX'))) ??
+      SRT_SHORT_BASE;
+    return realpath(await mkdtemp(join(base, name)));
+  })();
+}
+
+/** Каталог есть, это каталог (не ссылка) и он принадлежит этому пользователю. */
+async function ownDirectory(path: string): Promise<boolean> {
+  const st = await lstat(path).catch(() => undefined);
+  if (!st?.isDirectory()) return false;
+  return typeof process.getuid !== 'function' || st.uid === process.getuid();
+}
+
+/**
+ * Убрать пустой родитель `parent` этого процесса, если других вызовов нет.
+ * Синхронно от проверки до `rmdir`.
+ */
+function dropIdleParent(parent: string): void {
+  if (scratchActive) return;
+  try {
+    // Промис родителя остаётся: следующий вызов не найдёт каталог и создаст новый.
+    rmdirSync(parent);
+  } catch {
+    // Не пуст (чужой файл, каталог соседнего вызова) или уже убран — остаётся как есть.
   }
 }
 
@@ -137,9 +174,13 @@ export async function writerScratch(env: NodeJS.ProcessEnv): Promise<WriterScrat
  * общий родитель `dc-srt-<pid>-…` этого процесса — когда других вызовов нет
  * и только если он пуст (`rmdir`: непустой каталог остаётся). Убирается
  * лишь тот путь, который создал этот процесс; следующий вызов создаёт
- * родителя заново. Ошибки уборки не мешают вызывающему.
+ * родителя заново. Повторная уборка того же вызова ничего не делает. Ошибки
+ * уборки не мешают вызывающему.
  */
 export async function releaseWriterScratch(temp: WriterScratch): Promise<void> {
+  // Повторная уборка того же вызова не уменьшает счёт ещё раз.
+  if (released.has(temp)) return;
+  released.add(temp);
   await rm(temp.dir, { recursive: true, force: true }).catch(() => undefined);
   scratchActive = Math.max(0, scratchActive - 1);
   if (scratchActive || !scratchParent) return;

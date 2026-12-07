@@ -620,9 +620,11 @@ export interface ComposeServiceImage {
   image?: string;
   /** У сервиса есть `build:`: образ собирает этот файл. */
   built: boolean;
+  /** Рецепт сборки образа из поля расширения `x-harness-recipe` сервиса. */
+  recipe?: string;
 }
 
-/** Сервисы файла compose с их `image:` и признаком `build:`; файл не разобран — пусто. */
+/** Сервисы файла compose с их `image:`, признаком `build:` и `x-harness-recipe`; файл не разобран — пусто. */
 export function composeServiceImages(path: string): ComposeServiceImage[] {
   try {
     if (statSync(path).size > MAX_BYTES) return [];
@@ -635,6 +637,9 @@ export function composeServiceImages(path: string): ComposeServiceImage[] {
               service,
               ...(typeof s.image === 'string' && s.image.trim() ? { image: s.image.trim() } : {}),
               built: s.build !== undefined && s.build !== null,
+              ...(typeof s['x-harness-recipe'] === 'string' && s['x-harness-recipe'].trim()
+                ? { recipe: s['x-harness-recipe'].trim() }
+                : {}),
             },
           ]
         : [],
