@@ -409,7 +409,7 @@ and cannot be made green within setup is left out of the policy; the report
 names it and says why. Never leave a red gate «to be fixed by the release»:
 a red base costs every release round a failing run and its logs. A project
 whose own checks already fail is reported as a first task, not wrapped in a
-red gate. `agent drive` logs `gates red at base: <gates> (<log>)` when the
+red gate. `agent drive` logs `gates красные на базе: <gates> (<log>)` when the
 latest full gates run on the base commit has red gates, and tells the agent
 in its first turn. List the gates with the command each one runs in the
 report.

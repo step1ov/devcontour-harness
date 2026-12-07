@@ -1,8 +1,8 @@
 /**
  * 0.1.0-alpha.87 B1: итог gates на базе выпуска (`baseGatesResult`) —
  * самый поздний записанный полный прогон `harness gates` на SHA из файлов
- * итога `gates-at/<id>/result.json`; строка «gates red at base» для журнала
- * `agent drive` и первого хода агента.
+ * итога `gates-at/<id>/result.json`; строка «gates красные на базе» для журнала
+ * `agent drive` и заметка «gates red at base» первого хода агента.
  */
 import './temp-scope.ts';
 import { test } from 'node:test';
@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { baseGatesResult } from '../src/control/base-gates.ts';
-import { redAtBaseLine, redAtBasePrompt } from '../src/control/base-gates-note.ts';
+import { redAtBase, redAtBaseLine, redAtBasePrompt } from '../src/control/base-gates-note.ts';
 
 const SHA = 'a'.repeat(40);
 const OTHER = 'b'.repeat(40);
@@ -132,9 +132,9 @@ test('alpha.87 B1: самый поздний полный прогон на SHA;
   assert.equal(result.gates[2]!.logPath, join(latest, 'artifacts', 'browser.log'));
 });
 
-test('alpha.87 B1: строка «gates red at base» называет красные gates и журнал прогона; зелёная база — без строки', () => {
+test('alpha.87 B1: строка «gates красные на базе» называет красные gates и журнал прогона; зелёная база — без строки', () => {
   const state = stateDir();
-  assert.equal(redAtBaseLine(state, SHA), undefined, 'нет прогона — нет строки');
+  assert.equal(redAtBase(state, SHA), undefined, 'нет прогона — нет строки');
   run(state, 'GA-green', {
     sha: OTHER,
     at: '2026-12-07T01:00:00Z',
@@ -143,7 +143,7 @@ test('alpha.87 B1: строка «gates red at base» называет крас�
       ['covered', 'skipped-covered'],
     ],
   });
-  assert.equal(redAtBaseLine(state, OTHER), undefined, 'все зелёные — нет строки');
+  assert.equal(redAtBase(state, OTHER), undefined, 'все зелёные — нет строки');
   const logs = run(state, 'GA-red', {
     at: '2026-12-07T01:00:00Z',
     gates: [
@@ -152,9 +152,10 @@ test('alpha.87 B1: строка «gates red at base» называет крас�
       ['browser', 'failed'],
     ],
   });
-  const line = redAtBaseLine(state, SHA);
-  assert.equal(line, `gates red at base: unit, browser (${logs})`);
-  const note = redAtBasePrompt(line);
-  assert.ok(note.includes(line));
+  const red = redAtBase(state, SHA);
+  assert.deepEqual(red, { gates: ['unit', 'browser'], log: logs });
+  assert.equal(redAtBaseLine(red!), `gates красные на базе: unit, browser (${logs})`);
+  const note = redAtBasePrompt(red!);
+  assert.ok(note.startsWith(`Note: gates red at base: unit, browser (${logs}).`));
   assert.match(note, /still needs every gate green/);
 });

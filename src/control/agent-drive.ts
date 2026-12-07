@@ -94,7 +94,7 @@ import {
 import type { DockerRun } from '../environment/compose-env.ts';
 import { briefSetupProblem, openBlocking, pairRole, roundBalance } from './pair.ts';
 import { pruneStoredPasses, releaseReviewSubjects } from './review-code.ts';
-import { redAtBaseLine, redAtBasePrompt } from './base-gates-note.ts';
+import { redAtBase, redAtBaseLine, redAtBasePrompt, type RedAtBase } from './base-gates-note.ts';
 import type { ReleaseInputs, ReleaseReviewInput } from './review-release.ts';
 import type { Engine } from '../engine/engine.ts';
 import { callRecords } from '../engine/usage.ts';
@@ -397,8 +397,8 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
       `цикл ${id}: ветка ${loop.branch} от ${loop.base.slice(0, 12)} (${loop.baseRef}), дерево ${loop.worktree}`,
     );
     // Красные gates на базе (alpha.87, B1) — одна строка; запуск не отклоняется.
-    const red = redAtBaseLine(input.stateDir, loop.base);
-    if (red) log(red);
+    const red = redAtBase(input.stateDir, loop.base);
+    if (red) log(redAtBaseLine(red));
   } else if (input.base && input.base !== loop.baseRef)
     log(`--base ${input.base} не применён: цикл ${id} уже идёт от ${loop.baseRef}`);
   if (!acquireDriveLock(input.stateDir, id))
@@ -857,7 +857,7 @@ type TurnOutcome =
   | { kind: 'aborted' };
 
 /** Первый ход: заметка о красных на базе gates (alpha.87, B1) после постановки. */
-const withBaseNote = (prompt: string, red: string | undefined) =>
+const withBaseNote = (prompt: string, red: RedAtBase | undefined) =>
   red ? `${prompt}\n\n${redAtBasePrompt(red)}` : prompt;
 
 /** Один ход агента: новая сессия или продолжение, разбор вопроса, коммит остатка. */
@@ -904,7 +904,7 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
         ].join('\n\n')
       : loop.turns.length
         ? restartPrompt(first(), loop.pending?.message)
-        : withBaseNote(first(), redAtBaseLine(input.stateDir, loop.base));
+        : withBaseNote(first(), redAtBase(input.stateDir, loop.base));
     const freshId = !resume && c.runtime === 'claude' ? randomUUID() : undefined;
     const argv = agentTurnArgv(
       c.runtime,

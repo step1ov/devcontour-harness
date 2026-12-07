@@ -1441,7 +1441,7 @@ test('alpha.86 A1: без --base и без цели — база цикла те
   );
 });
 
-test('alpha.87 B1: красные gates последнего полного прогона на базе — строка «gates red at base» в журнале при создании цикла и заметка в первом ходе; запуск не отклонён; зелёная база — без строки', async () => {
+test('alpha.87 B1: красные gates последнего полного прогона на базе — строка «gates красные на базе» в журнале при создании цикла и заметка в первом ходе; запуск не отклонён; зелёная база — без строки', async () => {
   const f = fixture();
   const logs = join(f.state, 'gates-at', 'GA-base');
   mkdirSync(logs, { recursive: true });
@@ -1466,16 +1466,20 @@ test('alpha.87 B1: красные gates последнего полного пр
   );
   const data = await f.drive();
   assert.equal(data.outcome, 'release-done', data.message);
-  const line = `gates red at base: browser (${logs})`;
+  const line = `gates красные на базе: browser (${logs})`;
   const created = f.logs.findIndex((l) => l.startsWith(`цикл ${loopOf(f).id}: ветка`));
   assert.ok(created >= 0, f.logs.join('\n'));
   assert.equal(f.logs[created + 1], line, 'строка сразу после создания цикла');
   assert.equal(f.logs.filter((l) => l === line).length, 1, 'одна строка');
-  assert.ok(f.call(0).prompt.includes(`Note: ${line}.`), 'заметка в первом ходе');
+  assert.ok(
+    f.call(0).prompt.includes(`Note: gates red at base: browser (${logs}).`),
+    'заметка в первом ходе — по-английски',
+  );
+  assert.ok(!f.call(0).prompt.includes('gates красные на базе'), 'строка журнала не в запросе');
 
   const g = fixture();
   await g.drive();
-  assert.ok(!g.logs.some((l) => l.startsWith('gates red at base')), g.logs.join('\n'));
+  assert.ok(!g.logs.some((l) => l.startsWith('gates красные на базе')), g.logs.join('\n'));
   assert.ok(!g.call(0).prompt.includes('gates red at base'));
 });
 
