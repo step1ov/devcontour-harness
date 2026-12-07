@@ -37,7 +37,7 @@ import { defaultResourceDatabase, withResources } from '../environment/resources
 import { removeSnapshots, snapshotDependencies, type DependencySnapshot } from './dependencies.ts';
 import { GATE_SILENT_FAILURE, reapedFailure, runGate, type Boundary } from './gates.ts';
 import { checkoutPath, chooseCheckoutRoot } from '../environment/checkout-root.ts';
-import { RUN_PID_MARKER } from '../environment/controller-temp.ts';
+import { RUN_END_MARKER, RUN_PID_MARKER } from '../environment/controller-temp.ts';
 import {
   dependencyStoreRoot,
   materializeStore,
@@ -794,6 +794,9 @@ async function gatesAt(ctx: GatesAtContext, input: GatesAtInput): Promise<GatesA
     if (trees !== root)
       for (const dir of [join(trees, 'dependencies'), trees])
         await rmdir(dir).catch(() => undefined);
+    // Прогон кончился (и без итога — отказ setup): метка конца до снятия
+    // метки процесса, чтобы уборка не сочла его идущим (alpha.87).
+    await writeFile(join(root, RUN_END_MARKER), `${Date.now()}\n`).catch(() => undefined);
     // Ровно файл метки этого прогона.
     await unlink(pidMarker).catch(() => undefined);
   }
