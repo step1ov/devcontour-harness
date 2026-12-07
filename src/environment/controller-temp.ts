@@ -163,6 +163,13 @@ export const controllerTemp = {
  */
 export const RUN_PID_MARKER = '.hx-run.pid';
 
+/**
+ * Метка конца прогона проверок (alpha.87): пишется, когда прогон кончился,
+ * даже без файла итога (отказ setup, прерывание). Уборка стеков считает
+ * такой прогон законченным, а не идущим: его стек и образы снимаются сразу.
+ */
+export const RUN_END_MARKER = '.hx-run.end';
+
 /** Жив ли процесс: сигнал 0 (EPERM — процесс есть, но чужой). */
 export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;

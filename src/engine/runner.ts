@@ -271,7 +271,7 @@ import {
   namesFailingCases,
   type Engine,
 } from './engine.ts';
-import { environmentBlockOf, writerScratch } from './writer-block.ts';
+import { environmentBlockOf, releaseWriterScratch, writerScratch } from './writer-block.ts';
 import { attemptSecretsNote, leadDiagnosisNote, prompt } from './prompt.ts';
 
 export { leadDiagnosisNote };
@@ -1371,7 +1371,8 @@ export class Runner {
       },
     ).finally(() =>
       // Временные файлы исполнителя — не артефакт попытки: каталог свой, создан выше.
-      scratch ? rm(scratch, { recursive: true, force: true }).catch(() => undefined) : undefined,
+      // Пустой общий родитель `dc-srt-*` этого процесса уходит с последним вызовом (alpha.87).
+      temp ? releaseWriterScratch(temp) : undefined,
     );
     if (!review && response.sessionId) input.onSession?.(response.sessionId);
     // Ответ «передан исполнителю» — только когда runtime вызова writer

@@ -37,12 +37,12 @@
 // идущим и не трогается. Прогон без метки (прежние версии): без итога и
 // изменённый недавно, или при идущем драйвере другого цикла — идущий.
 
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { type ExecutionView } from '../contracts/index.ts';
 import { composeProjectName } from '../environment/attempt-ports.ts';
 import { checkoutCacheBase, realish, stateHash } from '../environment/checkout-root.ts';
-import { RUN_PID_MARKER, pidAlive } from '../environment/controller-temp.ts';
+import { RUN_END_MARKER, RUN_PID_MARKER, pidAlive } from '../environment/controller-temp.ts';
 import { dockerRun, type DockerRun } from '../environment/compose-env.ts';
 import { agentProjectName, agentRoot, driveRunning, listLoops } from './agent.ts';
 
@@ -170,6 +170,9 @@ export function stateRunProjects(
           /* Итог есть, но не разобран: репозитории — из политики. */
         }
       }
+    // Метка конца (alpha.87): прогон кончился без итога (отказ setup) —
+    // законченный, его стек и образы снимаются.
+    if (!finished && existsSync(join(dir, RUN_END_MARKER))) finished = true;
     // Метка процесса прогона: прогон идёт, пока жив процесс,
     // который его исполняет, — и в долгом gate, когда каталоги не меняются.
     // Метка старше `RUN_PID_MAX_MS` — остаток прерванного прогона (pid мог

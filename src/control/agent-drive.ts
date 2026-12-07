@@ -76,6 +76,7 @@ import {
   refusedRounds,
   restartPrompt,
   turnLogDir,
+  turnUsageIncrements,
   within,
   writeLoop,
 } from './agent.ts';
@@ -93,6 +94,7 @@ import {
 import type { DockerRun } from '../environment/compose-env.ts';
 import { briefSetupProblem, openBlocking, pairRole, roundBalance } from './pair.ts';
 import { pruneStoredPasses, releaseReviewSubjects } from './review-code.ts';
+import { redAtBase, redAtBaseLine, redAtBasePrompt, type RedAtBase } from './base-gates-note.ts';
 import type { ReleaseInputs, ReleaseReviewInput } from './review-release.ts';
 import type { Engine } from '../engine/engine.ts';
 import { callRecords } from '../engine/usage.ts';
@@ -394,6 +396,9 @@ export async function agentDrive(input: AgentDriveInput): Promise<AgentDriveData
     log(
       `цикл ${id}: ветка ${loop.branch} от ${loop.base.slice(0, 12)} (${loop.baseRef}), дерево ${loop.worktree}`,
     );
+    // Красные gates на базе (alpha.87, B1) — одна строка; запуск не отклоняется.
+    const red = redAtBase(input.stateDir, loop.base, repo);
+    if (red) log(redAtBaseLine(red));
   } else if (input.base && input.base !== loop.baseRef)
     log(`--base ${input.base} не применён: цикл ${id} уже идёт от ${loop.baseRef}`);
   if (!acquireDriveLock(input.stateDir, id))
@@ -851,6 +856,10 @@ type TurnOutcome =
   | { kind: 'error'; message: string }
   | { kind: 'aborted' };
 
+/** Первый ход: заметка о красных на базе gates (alpha.87, B1) после постановки. */
+const withBaseNote = (prompt: string, red: RedAtBase | undefined) =>
+  red ? `${prompt}\n\n${redAtBasePrompt(red)}` : prompt;
+
 /** Один ход агента: новая сессия или продолжение, разбор вопроса, коммит остатка. */
 async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcome> {
   let loop = c.get();
@@ -895,7 +904,15 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
         ].join('\n\n')
       : loop.turns.length
         ? restartPrompt(first(), loop.pending?.message)
-        : first();
+        : withBaseNote(
+            first(),
+            redAtBase(
+              input.stateDir,
+              loop.base,
+              input.policy.repositories.find((r) => r.id === loop.repositoryId) ??
+                input.policy.repositories[0]!,
+            ),
+          );
     const freshId = !resume && c.runtime === 'claude' ? randomUUID() : undefined;
     const argv = agentTurnArgv(
       c.runtime,
@@ -922,6 +939,12 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
       ...(input.signal ? { signal: input.signal } : {}),
     });
     const sessionId = run.sessionId ?? resume ?? freshId;
+    // Расход хода (alpha.87, A4): прирост — в `usage`, накопленный итог
+    // сессии codex — в `sessionUsage`.
+    const usage = turnUsageIncrements([
+      ...c.get().turns.filter((t) => t.n !== n),
+      { resumed: !!resume, ...(sessionId ? { sessionId } : {}), usage: run.usage },
+    ]).at(-1);
     const ended: AgentTurn = {
       ...turn,
       endedAt: iso(startedAt + run.ms),
@@ -929,7 +952,8 @@ async function agentTurn(input: AgentDriveInput, c: LoopCtx): Promise<TurnOutcom
       exitCode: run.exitCode,
       ...(sessionId ? { sessionId } : {}),
       ...(run.timedOut ? { timedOut: true as const } : {}),
-      usage: run.usage,
+      ...(usage ? { usage } : {}),
+      ...(run.usage.source === 'codex-turn-events' ? { sessionUsage: run.usage } : {}),
       // Поток codex модель не называет: тогда — из команды хода (A5).
       model: run.model ?? argvModel(argv),
       ...(run.error ? { error: run.error.slice(0, 2000) } : {}),

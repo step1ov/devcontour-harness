@@ -57,8 +57,11 @@ import {
   unknownCleanEnvGates,
   foldHeldBack,
   fullGatesProblem,
+  gateLogPaths,
+  gatesRunEnvNames,
   recordGatesRun,
 } from './release-gates.ts';
+import { baseGatesResult, redGates, sameFailuresAsBase } from './base-gates.ts';
 import {
   GATE_ENVIRONMENT_TEXT,
   gatesEvidenceFor,
@@ -387,8 +390,22 @@ export async function reviewRelease(
   // иначе две сборки образов и два подъёма стека шли бы разом.
   let fullReadyResolve: () => void = () => undefined;
   const fullReady = new Promise<void>((r) => (fullReadyResolve = r));
+  // База цикла agent (alpha.87, A2): gate, красный в записанном полном
+  // прогоне на базе, помечается в находке; новый прогон на базе не начинается.
+  const loopBase = agentFlow
+    ? await commitOf(path, base, repo.id).catch(() => undefined)
+    : undefined;
   const gates = problem()
-    ? releaseGates(ctx, repo, sha, input.signal, stop, agentFlow, () => fullReadyResolve())
+    ? releaseGates(
+        ctx,
+        repo,
+        sha,
+        input.signal,
+        stop,
+        agentFlow,
+        () => fullReadyResolve(),
+        loopBase,
+      )
     : undefined;
   // Обещание ждёт обзор; отказ до ожидания — не «необработанный».
   gates?.catch(() => undefined);
@@ -521,6 +538,8 @@ async function releaseGates(
   retry = false,
   /** Окружение прогона поднято. */
   onEnvironmentReady?: () => void,
+  /** База цикла agent (alpha.87, A2): SHA, чей записанный полный прогон сравнивается. */
+  base?: string,
 ): Promise<ReleaseGatesOutcome> {
   const startedAt = Date.now();
   const refuse = (message: string) => {
@@ -585,13 +604,43 @@ async function releaseGates(
       `review-release: ${problem}. Приёмка выпуска опирается на полный прогон всех gates на цели (без неприменимости и переноса); после исправления повторите review-release`,
     );
   const evidence = await gatesEvidenceFor(ctx.stateDir, repo.id, sha);
+  // Gate, красный и на базе цикла (alpha.87, A2; решение владельца): находка
+  // по-прежнему блокирует, но помечена и называет журнал прогона на базе.
+  // Прогон на базе — этого репозитория, gate — с тем же определением.
+  const baseRun =
+    base && base !== sha ? baseGatesResult(ctx.stateDir, base, { repositoryId: repo.id }) : null;
+  const redAtBase = new Map(
+    redGates(baseRun, repo.gates).map((g) => [
+      g.id,
+      { run: baseRun!.runId, log: g.logPath ?? baseRun!.logPath, gate: g },
+    ]),
+  );
+  // Имена переменных окружения прогона — один раз в записи раунда и в
+  // сообщении исправлений, не в каждой находке (их не читает поиск одной причины).
+  const envNames = gatesRunEnvNames(ctx.policy, repo, run.logs);
+  const baseOf = (g: (typeof rootGates)[number]) => {
+    const b = redAtBase.get(g.gate);
+    if (!b) return undefined;
+    // Упавшие на голове тесты — все среди упавших на базе (полные отчёты
+    // JUnit обеих сторон): тот же провал.
+    const same = sameFailuresAsBase({ id: g.gate, logPath: g.log, exitCode: g.exitCode }, b.gate);
+    return { sha: base!, run: b.run, log: b.log, same };
+  };
   return {
     ...(evidence ? { evidence } : {}),
-    findings: rootGates.map((g) => ({
-      gate: g.gate,
-      message: gateFindingText(repo, run, g, held.get(g.gate) ?? []),
-      ...(held.get(g.gate)?.length ? { heldBack: held.get(g.gate)! } : {}),
-    })),
+    envNames,
+    findings: rootGates.map((g) => {
+      const onBase = baseOf(g);
+      return {
+        gate: g.gate,
+        message: gateFindingText(repo, run, g, held.get(g.gate) ?? [], {
+          ...gateLogPaths(g),
+          ...(onBase ? { base: onBase } : {}),
+        }),
+        ...(held.get(g.gate)?.length ? { heldBack: held.get(g.gate)! } : {}),
+        ...(onBase ? { redAtBase: { run: onBase.run, log: onBase.log } } : {}),
+      };
+    }),
     heldBack: [...held.values()].flat(),
     green: run.gates
       .filter((g) => g.status === 'passed' || g.status === 'skipped-covered')
@@ -670,6 +719,30 @@ async function cleanPass(
     retry: boolean;
   },
 ): Promise<CleanEnvOutcome> {
+  // Время прохода (alpha.87, A3): `durationMs` — его собственные прогоны
+  // (голова и merge-base) от начала setup до конца; `waitMs` — только
+  // ожидание полного прогона перед своим setup: после полного прогона —
+  // ожидание его конца, рядом с ним — ожидание подъёма его окружения.
+  // Подготовка прохода (git, выбор gates) не входит ни в одно.
+  let ownMs = 0;
+  let waitMs = 0;
+  const timed = async (run: () => Promise<CleanRun>): Promise<CleanRun> => {
+    const t = Date.now();
+    try {
+      return await run();
+    } finally {
+      ownMs += Date.now() - t;
+    }
+  };
+  const waited = async <T>(p: Promise<T>): Promise<T> => {
+    const t = Date.now();
+    try {
+      return await p;
+    } finally {
+      waitMs += Date.now() - t;
+    }
+  };
+  const times = () => ({ durationMs: ownMs, ...(o.full ? { waitMs } : {}) });
   const unknown = unknownCleanEnvGates(ctx.policy, repo);
   if (unknown.length)
     process.stderr.write(
@@ -702,9 +775,8 @@ async function cleanPass(
     r.cleanEnv && setupRetries.length
       ? { ...r, cleanEnv: { ...r.cleanEnv, setupRetries: [...setupRetries] } }
       : r;
-  const serialFull = parallel ? undefined : o.full && (await o.full.catch(() => undefined));
+  const serialFull = parallel ? undefined : o.full && (await waited(o.full.catch(() => undefined)));
   if (!parallel && o.full && !serialFull) return { set: [], findings: [], unknown };
-  const started = Date.now();
   // Предел прохода — от его начала: голова и merge-base, по пределу полного
   // прогона на каждый; идущий рядом полный прогон может держать ресурсы
   // аренды — ещё один предел.
@@ -713,11 +785,11 @@ async function cleanPass(
   // прогоном, а не после него — его стена не на критическом пути; его setup
   // начинается, когда окружение полного прогона поднято.
   const pending = parallel
-    ? (o.fullReady ?? Promise.resolve())
+    ? waited(o.fullReady ?? Promise.resolve())
         .then((): Promise<CleanRun> | CleanRun =>
           signal.aborted
             ? { error: 'прерван до начала' }
-            : cleanRun(ctx, repo, fallback, o.sha, ids, signal, retryInto),
+            : timed(() => cleanRun(ctx, repo, fallback, o.sha, ids, signal, retryInto)),
         )
         .catch((e: unknown): CleanRun => ({
           error: e instanceof Error ? e.message : String(e),
@@ -743,7 +815,7 @@ async function cleanPass(
   }
   const ran = pending
     ? await pending
-    : await cleanRun(ctx, repo, fallback, o.sha, runIds, signal, retryInto);
+    : await timed(() => cleanRun(ctx, repo, fallback, o.sha, runIds, signal, retryInto));
   // Итоги gates набора, красных в полном прогоне, — не этого прохода
   // (проход рядом с прогоном исполнил весь набор).
   const head: CleanRun =
@@ -761,7 +833,7 @@ async function cleanPass(
       cleanEnv: {
         gates: runIds,
         passed: false,
-        durationMs: Date.now() - started,
+        ...times(),
         error: head.error.slice(0, 2000),
         passedGates: [],
       },
@@ -786,7 +858,9 @@ async function cleanPass(
       .map((g) => g.gate)
       .filter((id) => !fallbackIds.has(id) || baseFallback.some((b) => b.id === id));
     const r = present.length
-      ? await cleanRun(ctx, repo, baseFallback, o.mergeBase, present, signal, retryInto)
+      ? await timed(() =>
+          cleanRun(ctx, repo, baseFallback, o.mergeBase!, present, signal, retryInto),
+        )
       : undefined;
     if (!r || !('error' in r)) {
       const state = new Map<string, BaseState>();
@@ -867,7 +941,7 @@ async function cleanPass(
     cleanEnv: {
       gates: runIds,
       passed: head.gates.every((g) => g.status === 'passed'),
-      durationMs: Date.now() - started,
+      ...times(),
       passedGates: head.gates.filter((g) => g.status === 'passed').map((g) => g.gate),
       ...(code.some((g) => !releaseCaused(g.gate))
         ? { preexisting: code.filter((g) => !releaseCaused(g.gate)).map((g) => g.gate) }
@@ -1047,6 +1121,7 @@ function cleanEnvFindingText(
   const where = o.fallback
     ? `The project's root package.json script "${command?.at(-1) ?? g.gate}" (gate ${g.gate}; no gate of the policy runs it as is)`
     : `Gate ${g.gate} passes in the full gates run but`;
+  const paths = gateLogPaths(g);
   const base = o.base?.slice(0, 12);
   return [
     o.baseState === 'fails'
@@ -1055,6 +1130,9 @@ function cleanEnvFindingText(
     `${where} ${g.status === 'failed' ? 'fails' : `does not pass (${g.status})`} in a clean environment (the environment the policy declares, without harness, DevContour, attempt or port variables and without .env files; PATH, HOME, TMPDIR, USER, locale, CI=1 and the pinned toolchain; run ${run.id}) on the release head ${run.sha.slice(0, 12)}${g.exitCode !== undefined && g.exitCode !== null ? ` (exit ${g.exitCode})` : ''}${detail ? ': ' + detail : ''}.`,
     command ? `Command: ${command.join(' ')}.` : '',
     held.length ? `It held back: ${held.join(', ')}.` : '',
+    // Где смотреть (alpha.87): журнал и отчёт прогона в чистом окружении.
+    paths.log ? `Log: ${paths.log}.` : '',
+    paths.report ? `Test report: ${paths.report}.` : '',
     o.baseState === 'passes'
       ? `The same check passes in the same clean environment at the merge base ${base}: the release made it depend on what the harness injects.`
       : o.baseState === 'absent'
@@ -1073,12 +1151,25 @@ function cleanEnvFindingText(
     .join(' ');
 }
 
-/** Текст находки провалившегося gate: команда, исход и выжимка провала. */
-function gateFindingText(
+/**
+ * Текст находки провалившегося gate: команда, исход и выжимка провала; где
+ * смотреть (alpha.87, A1) — журнал и отчёт (имена переменных окружения
+ * прогона — один раз в сообщении исправлений); красный и на базе цикла
+ * (A2) — журнал прогона на базе. «Не дефект выпуска» — только когда упавшие
+ * на голове тесты все среди упавших на базе (`same`); иначе, и когда
+ * сравнить нельзя, — осторожный текст: провалы, которых нет в журнале
+ * базы, — выпуска, и код исправляется.
+ */
+export function gateFindingText(
   repo: ExecutionPolicy['repositories'][number],
-  run: Awaited<ReturnType<typeof checkGates>>,
+  run: Pick<Awaited<ReturnType<typeof checkGates>>, 'id' | 'sha'>,
   g: Awaited<ReturnType<typeof checkGates>>['gates'][number],
   held: readonly string[] = [],
+  where: {
+    log?: string;
+    report?: string;
+    base?: { sha: string; run: string; log: string; same: boolean };
+  } = {},
 ): string {
   const command = repo.gates.find((x) => x.id === g.gate)?.command;
   const detail = (
@@ -1093,14 +1184,36 @@ function gateFindingText(
     held.length
       ? `It held back ${held.length} gate${held.length === 1 ? '' : 's'} that depend${held.length === 1 ? 's' : ''} on it and did not run: ${held.join(', ')} (not separate findings; they run again in the next release round).`
       : '',
+    where.log ? `Log: ${where.log}.` : '',
+    where.report ? `Test report: ${where.report}.` : '',
+    where.base
+      ? `${RED_AT_BASE_TEXT} (${where.base.log}; run ${where.base.run} on ${where.base.sha.slice(0, 12)})${
+          where.base.same
+            ? `: ${RED_AT_BASE_SAME_TEXT}. It still blocks: green gates are the release condition.`
+            : `: ${RED_AT_BASE_HEDGED_TEXT}.`
+        }`
+      : '',
     g.environment
       ? `${GATE_ENVIRONMENT_TEXT} (${g.environment}), not a code defect: fix the environment or the gate definition, then rerun the release review.`
-      : 'Fix the code so that the gate passes; the next release round reruns the full gates.',
+      : where.base?.same
+        ? 'The next release round reruns the full gates.'
+        : 'Fix the code so that the gate passes; the next release round reruns the full gates.',
     '(Recorded by the controller from the gate run, no model call.)',
   ]
     .filter(Boolean)
     .join(' ');
 }
+
+/** Начало фразы находки gate, красного и на базе цикла (alpha.87, A2). */
+export const RED_AT_BASE_TEXT = 'This gate was already red at the base';
+
+/** Упавшие на голове тесты все среди упавших на базе: провал не выпуска. */
+export const RED_AT_BASE_SAME_TEXT =
+  'the same tests fail there, so this is a setup/environment problem to fix in test support, not a defect in your feature';
+
+/** Провалы на голове не сравнить с базой или они шире: осторожный текст. */
+export const RED_AT_BASE_HEDGED_TEXT =
+  'compare this run with the base log; failures that are not in the base log belong to this release';
 
 const RELEASE_DOCS_CHECK_BASE =
   'Documentation check: the user and operator documentation in the checkout (README, docs, setup and run instructions, configuration examples) must describe what the accepted target does, including changes made by late works. A doc that contradicts the target, misses a new command, setting or user-visible behaviour, or describes removed behaviour is ';

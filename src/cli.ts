@@ -3,6 +3,7 @@ import {
   composeDown,
   composeSweep,
   composeUp,
+  dockerRun,
   ownedComposeProjects,
 } from './environment/compose-env.ts';
 import { redactor } from './environment/redaction.ts';
@@ -2979,6 +2980,7 @@ async function run(
           processList: true,
           // Проба браузера (до 30 с) — только по флагу; иначе известный ответ.
           sandboxLimits: v['probe-sandbox'] ? true : 'cached',
+          docker: dockerRun,
         },
       );
       // Manifest проекта рядом с политикой расходится с ней по слою lean — предупреждение.

@@ -222,6 +222,14 @@ export const reviewFindingSchema = z.strictObject({
    */
   heldBack: z.array(z.string().min(1).max(200)).max(50).optional(),
   /**
+   * Только находка controller о провале gate ревью выпуска потока agent
+   * (alpha.87): gate красный и в последнем записанном полном прогоне на
+   * базе цикла; `baseLog` — журнал gate (или каталог) того прогона. Находка
+   * блокирует, как прежде.
+   */
+  redAtBase: z.literal(true).optional(),
+  baseLog: z.string().min(1).max(1000).optional(),
+  /**
    * Только ревью выпуска потока agent (alpha.86): настройка, введённая
    * выпуском, которую эта блокирующая находка называет вместе с другими
    * новыми находками того же раунда, — находки с одним `rootCause`

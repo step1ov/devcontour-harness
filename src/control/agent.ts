@@ -49,6 +49,7 @@ import { briefFrameConditions, openBlocking, roundBalance } from './pair.ts';
 import { groupedBlocking } from './root-cause.ts';
 import { SAFE_DEFAULT_TEXT } from './safe-default.ts';
 import { CLEAN_ENV_RULE_PREFIX, GATE_RULE_PREFIX, environmentGateFinding } from './review-code.ts';
+import { gateEnvNamesLine } from './release-gates.ts';
 
 /** Каталог циклов agent в каталоге состояния. */
 export const AGENT_DIR = 'agent';
@@ -388,6 +389,23 @@ const groupLine = (
 const FIX_LIMIT = 120_000;
 
 /**
+ * Правило сообщения исправлений с провалом gate полного прогона или прохода
+ * в чистом окружении (alpha.87, A1): журнал — до правки кода; переменные
+ * окружения прогона gates наследуют процессы, которые запускают тесты. Имена
+ * этих переменных (`gatesRun.envNames`) идут следом один раз.
+ */
+export const GATE_LOGS_TEXT =
+  "Failed gates: each gate finding names its log (and test report). Open the log before changing code; the gates' environment variables are inherited by processes your tests spawn (a test that starts its own service must not pass them on unless it means to), so your own run without them can pass while the gate fails.";
+
+/**
+ * Правило сообщения исправлений, когда провалился только проход в чистом
+ * окружении (alpha.87): журнал — до правки кода; gate шёл без переменных
+ * своего окружения, и свой прогон с ними может пройти там, где gate падает.
+ */
+export const CLEAN_ENV_LOGS_TEXT =
+  'Failed gates in a clean environment: each finding names its log (and test report). Open the log before changing code; the gate ran without the variables of your own environment (only what the policy declares), so your own run with them can pass while the gate fails.';
+
+/**
  * Сообщение исправлений раунда (Z4): блокирующие находки одним сообщением,
  * правила «настройку — во все места» и «тот же класс — везде», рамки
  * постановки заново. Неблокирующие замечания агенту не уходят.
@@ -397,7 +415,11 @@ export function fixMessage(
   brief: string,
   options: { continued?: boolean; protectedPaths?: readonly string[] } = {},
 ): string {
-  const findings = groupedBlocking(openBlocking(record));
+  const open = openBlocking(record);
+  const findings = groupedBlocking(open);
+  const fullGateFailed = open.some((f) => f.rule?.startsWith(GATE_RULE_PREFIX));
+  const gateFailed = fullGateFailed || open.some((f) => f.rule?.startsWith(CLEAN_ENV_RULE_PREFIX));
+  const envNames = fullGateFailed ? (record.gatesRun?.envNames ?? []) : [];
   const list = findings.length
     ? findings.map(groupLine).join('\n')
     : `1. The round was not approved: ${record.summary.trim()}`;
@@ -406,6 +428,8 @@ export function fixMessage(
       ? `The owner decided to continue the release after review round ${record.round}: fix its findings once more.`
       : '',
     `Release review round ${record.round} (on ${record.head.slice(0, 12)}) found ${findings.length || 1} blocking defect${(findings.length || 1) === 1 ? '' : 's'} in your branch. Fix each of them on this branch and commit; the next round checks every one of them again, with the full gates.`,
+    fullGateFailed ? GATE_LOGS_TEXT : gateFailed ? CLEAN_ENV_LOGS_TEXT : '',
+    envNames.length ? gateEnvNamesLine(envNames) : '',
     RELEASE_FIX_SETTING_TEXT,
     PAIR_SAME_CLASS_TEXT,
     frameText(brief, { excerpt: true, protectedPaths: options.protectedPaths }),
@@ -655,7 +679,9 @@ export function addTokens(a: AgentTokens, b: AgentTokens): AgentTokens {
  * а не расход хода — сумма ходов считала первый ход столько раз, сколько
  * было продолжений. Вычитается последний итог той же сессии; итог меньше
  * прежнего хотя бы по одному счётчику — не накопленный, берётся как есть.
- * Ход без числа токенов прежний итог не меняет.
+ * Ход без числа токенов прежний итог не меняет. Ход записи alpha.87 с
+ * `sessionUsage` уже хранит прирост в `usage` и берётся как есть; записи
+ * прежних версий (только `usage`) читаются как раньше.
  *
  * Только codex (`source: 'codex-turn-events'`): накопление
  * подтверждено реальными потоками codex. Итог claude (`result.usage`) считается
@@ -663,11 +689,19 @@ export function addTokens(a: AgentTokens, b: AgentTokens): AgentTokens {
  * не записан и не проверен тестом.
  */
 export function turnUsageIncrements(
-  turns: readonly Pick<AgentLoop['turns'][number], 'resumed' | 'sessionId' | 'usage'>[],
+  turns: readonly (Pick<AgentLoop['turns'][number], 'resumed' | 'sessionId' | 'usage'> & {
+    sessionUsage?: Usage | undefined;
+  })[],
 ): (Usage | undefined)[] {
   const last = new Map<string, Usage>();
   const keys = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'] as const;
   return turns.map((t) => {
+    // Запись alpha.87 (A4): `usage` — уже прирост, итог сессии — в
+    // `sessionUsage`; он же — прежний итог для следующего хода сессии.
+    if (t.sessionUsage) {
+      if (t.sessionId && t.sessionUsage.inputTokens !== null) last.set(t.sessionId, t.sessionUsage);
+      return t.usage;
+    }
     const usage = t.usage;
     if (!usage) return undefined;
     if (usage.source !== 'codex-turn-events') return usage;

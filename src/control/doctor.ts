@@ -38,6 +38,8 @@ import { credentialPaths, isolationSupport } from '../environment/isolation.ts';
 import { chooseCheckoutRoot } from '../environment/checkout-root.ts';
 import { inspectPort, PORT_ADVICE } from '../environment/port-probe.ts';
 import { composeBuildWarnings, composeChecks } from '../environment/compose-check.ts';
+import { localOnlyImageCheck } from '../environment/compose-images.ts';
+import type { DockerRun } from '../environment/compose-env.ts';
 import { leadSandboxCheck, type LeadSandboxProbe } from '../environment/lead-sandbox.ts';
 import { defaultResourceDatabase, ResourcePool, resourceKey } from '../environment/resources.ts';
 import { HARNESS_VERSION } from '../package.ts';
@@ -131,6 +133,12 @@ export async function doctor(
       | true
       | 'cached'
       | Partial<Record<SandboxSignatureCause, () => Promise<SandboxLimitCapability>>>;
+    /**
+     * Docker для проверки образов стека lifecycle (alpha.87,
+     * `acceptance-image-local-only`): только `docker image inspect` и
+     * `docker image ls`. CLI передаёт `dockerRun`; тест — подменённый; нет — проверка не идёт.
+     */
+    docker?: DockerRun;
   } = {},
 ) {
   const problems: string[] = [];
@@ -360,6 +368,17 @@ export async function doctor(
     notes.push(...compose.notes);
     // Сборка образов на каждый прогон gates и попытки (alpha.86) — предупреждение.
     warnings.push(...composeBuildWarnings(policy, composeBase));
+    // Образ стека lifecycle, который есть только на этой машине (alpha.87) — предупреждение.
+    if (options.docker) {
+      const images = await localOnlyImageCheck(
+        policy,
+        composeBase,
+        options.docker,
+        options.environment ?? process.env,
+      );
+      warnings.push(...images.warnings);
+      notes.push(...images.notes);
+    }
   }
   const models = policy ? policyModels(policy) : [];
   if (policy) warnings.push(...codexModelWarnings(models));

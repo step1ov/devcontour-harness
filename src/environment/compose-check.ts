@@ -612,3 +612,39 @@ export function composeSharedParts(
     }
   return out;
 }
+
+/** Образ сервиса файла compose (alpha.87, `acceptance-image-local-only`). */
+export interface ComposeServiceImage {
+  service: string;
+  /** `image:` как записан (с переменными); нет — сервис без образа. */
+  image?: string;
+  /** У сервиса есть `build:`: образ собирает этот файл. */
+  built: boolean;
+  /** Рецепт сборки образа из поля расширения `x-harness-recipe` сервиса. */
+  recipe?: string;
+}
+
+/** Сервисы файла compose с их `image:`, признаком `build:` и `x-harness-recipe`; файл не разобран — пусто. */
+export function composeServiceImages(path: string): ComposeServiceImage[] {
+  try {
+    if (statSync(path).size > MAX_BYTES) return [];
+    const doc = parseComposeYaml(readFileSync(path, 'utf8'));
+    if (!isMap(doc) || !isMap(doc.services)) return [];
+    return Object.entries(doc.services).flatMap(([service, s]) =>
+      isMap(s)
+        ? [
+            {
+              service,
+              ...(typeof s.image === 'string' && s.image.trim() ? { image: s.image.trim() } : {}),
+              built: s.build !== undefined && s.build !== null,
+              ...(typeof s['x-harness-recipe'] === 'string' && s['x-harness-recipe'].trim()
+                ? { recipe: s['x-harness-recipe'].trim() }
+                : {}),
+            },
+          ]
+        : [],
+    );
+  } catch {
+    return [];
+  }
+}

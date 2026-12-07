@@ -19,7 +19,7 @@ export interface DockerRun {
   (
     args: string[],
     options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
-  ): Promise<{ code: number; stdout: string; stderr: string }>;
+  ): Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }>;
 }
 
 export const dockerRun: DockerRun = (args, options) =>
@@ -38,7 +38,10 @@ export const dockerRun: DockerRun = (args, options) =>
         resolve({
           code: error ? (typeof error.code === 'number' ? error.code : 1) : 0,
           stdout: String(stdout ?? ''),
-          stderr: String(stderr ?? (error ? error.message : '')),
+          // Команды нет (`ENOENT`) — stderr пуст: причина в сообщении ошибки.
+          stderr: String(stderr || (error ? error.message : '')),
+          // Снят по сроку (`timeout` execFile): не путать с отказом docker.
+          ...(error?.killed ? { timedOut: true } : {}),
         }),
     );
   });

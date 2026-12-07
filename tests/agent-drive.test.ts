@@ -76,6 +76,7 @@ import { CONTROLLER_TEMP_MARKER, controllerTemp } from '../src/environment/contr
 import { harnessView } from '../src/control/operator-view.ts';
 import { RELEASE_FRAME_FIX_TEXT } from '../src/thin/prompt.ts';
 import { statusText } from '../src/control/status.ts';
+import { gateDigest } from '../src/contracts/policy.ts';
 import { engineOf, policyOf } from './engine-fixture.ts';
 import { bin } from './runner-fixture.ts';
 import { junit } from './git-fixture.ts';
@@ -1441,6 +1442,54 @@ test('alpha.86 A1: без --base и без цели — база цикла те
   );
 });
 
+test('alpha.87 B1: красные gates последнего полного прогона на базе — строка «gates красные на базе» в журнале при создании цикла и заметка в первом ходе; запуск не отклонён; зелёная база — без строки', async () => {
+  const f = fixture();
+  const logs = join(f.state, 'gates-at', 'GA-base');
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(
+    join(logs, 'result.json'),
+    JSON.stringify({
+      at: new Date().toISOString(),
+      data: {
+        id: 'GA-base',
+        repositoryId: 'app',
+        sha: f.base,
+        passed: false,
+        failFast: false,
+        durationMs: 1,
+        gates: [
+          {
+            gate: 'unit',
+            status: 'failed',
+            log: join(logs, 'artifacts', 'unit.log'),
+            definition: gateDigest(f.policy.repositories[0]!.gates[0]!),
+          },
+          // Gate не из политики репозитория — не его база.
+          { gate: 'browser', status: 'failed', log: join(logs, 'artifacts', 'browser.log') },
+        ],
+        logs,
+      },
+    }),
+  );
+  const data = await f.drive();
+  assert.equal(data.outcome, 'release-done', data.message);
+  const line = `gates красные на базе: unit (${logs})`;
+  const created = f.logs.findIndex((l) => l.startsWith(`цикл ${loopOf(f).id}: ветка`));
+  assert.ok(created >= 0, f.logs.join('\n'));
+  assert.equal(f.logs[created + 1], line, 'строка сразу после создания цикла');
+  assert.equal(f.logs.filter((l) => l === line).length, 1, 'одна строка');
+  assert.ok(
+    f.call(0).prompt.includes(`Note: gates red at base: unit (${logs}).`),
+    'заметка в первом ходе — по-английски',
+  );
+  assert.ok(!f.call(0).prompt.includes('gates красные на базе'), 'строка журнала не в запросе');
+
+  const g = fixture();
+  await g.drive();
+  assert.ok(!g.logs.some((l) => l.startsWith('gates красные на базе')), g.logs.join('\n'));
+  assert.ok(!g.call(0).prompt.includes('gates red at base'));
+});
+
 test('alpha.86 A5: приросты ходов продолженной сессии — накопленный итог вычитается (эталонный случай: 5 ходов одной нити codex)', async () => {
   const { turnUsageIncrements, argvModel } = await import('../src/control/agent.ts');
   const u = (input: number, cached: number, output: number) => ({
@@ -1511,15 +1560,22 @@ test('alpha.86 A5: замеры цикла — токены агента при�
     p.roles.developer.writer = { runtime: 'codex' };
     p.review.code.reviewer = { runtime: 'claude' };
   });
+  // Три хода одной нити codex: третий ход вычитает итог второго, записанного
+  // уже с sessionUsage (путь записи alpha.87).
   f.rounds.reviewer = (round, open) =>
     round === 1
       ? {
           reviewer: [verdict(false, { findings: [finding('Фото без alt-текста')] }), verdict(true)],
         }
-      : { reviewer: closing(open) };
+      : round === 2
+        ? {
+            reviewer: [closing(open, { findings: [finding('Фото без подписи')] }), verdict(true)],
+          }
+        : { reviewer: closing(open) };
   f.steps([
     { files: { 'src/photos.js': 'export const photos = [];\n' } },
     { files: { 'src/photos.js': 'export const photos = [{ alt: "item" }];\n' } },
+    { files: { 'src/photos.js': 'export const photos = [{ alt: "item", caption: "c" }];\n' } },
   ]);
   const data = await f.drive({
     agent: [process.execPath, fakeAgent, 'exec', '--json', '--model', 'gpt-fixture', '-'],
@@ -1527,16 +1583,21 @@ test('alpha.86 A5: замеры цикла — токены агента при�
   assert.equal(data.outcome, 'release-done', data.message);
   const loop = loopOf(f);
   assert.deepEqual(
-    loop.turns.map((t) => [t.resumed, t.usage?.inputTokens, t.model]),
+    loop.turns.map((t) => [t.resumed, t.usage?.inputTokens, t.sessionUsage?.inputTokens, t.model]),
     [
-      [false, 1000, 'gpt-fixture'],
-      [true, 2000, 'gpt-fixture'],
+      [false, 1000, 1000, 'gpt-fixture'],
+      [true, 1000, 2000, 'gpt-fixture'],
+      [true, 1000, 3000, 'gpt-fixture'],
     ],
-    'в записи хода — то, что сообщил runtime',
+    'в записи хода — прирост (alpha.87), итог сессии codex — в sessionUsage',
   );
-  assert.equal(data.timings.tokens.agent.inputTokens, 2000, 'приросты: 1000 + (2000 − 1000)');
-  assert.equal(data.timings.tokens.agent.outputTokens, 400);
-  assert.equal(data.timings.tokens.agent.calls, 2);
+  assert.equal(
+    data.timings.tokens.agent.inputTokens,
+    3000,
+    'приросты: 1000 + (2000 − 1000) + (3000 − 2000)',
+  );
+  assert.equal(data.timings.tokens.agent.outputTokens, 600);
+  assert.equal(data.timings.tokens.agent.calls, 3);
   assert.equal(data.timings.tokens.reviewerRefused, undefined);
 
   // claude: модель из потока; расход вызова берётся как есть (fixture claude

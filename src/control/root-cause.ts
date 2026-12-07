@@ -25,6 +25,7 @@
 
 import { hostKey } from './setting-check.ts';
 import { rawGit } from './review-code.ts';
+import { GATE_ENV_NAMES_TEXT } from './release-gates.ts';
 
 /** Имя настройки в стиле `UPPER_SNAKE` целым словом. */
 const IDENTIFIER = /(?<![A-Za-z0-9_])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?![A-Za-z0-9_])/g;
@@ -36,10 +37,20 @@ export interface RootCauseFinding {
   path?: string | null | undefined;
 }
 
-/** Имена настроек, которые называет находка (текст, правило, путь). */
+/**
+ * Фраза с именами переменных окружения прогона gates (alpha.87): где
+ * смотреть, не причина провала. Её имена есть в каждой находке gate того
+ * прогона, и две несвязанные находки сводились бы в одну.
+ */
+const GATE_ENV_NAMES = new RegExp(
+  GATE_ENV_NAMES_TEXT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[^.]*\\.?',
+  'g',
+);
+
+/** Имена настроек, которые называет находка (текст без фразы окружения, правило, путь). */
 export const findingIdentifiers = (f: RootCauseFinding): Set<string> =>
   new Set(
-    [f.message, f.rule ?? '', f.path ?? '']
+    [f.message.replace(GATE_ENV_NAMES, ' '), f.rule ?? '', f.path ?? '']
       .flatMap((t) => t.match(IDENTIFIER) ?? [])
       .filter((k) => !hostKey(k)),
   );

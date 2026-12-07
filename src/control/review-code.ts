@@ -260,6 +260,8 @@ interface ControllerNow {
   path: string;
   severity: 'blocking' | 'note';
   heldBack?: string[];
+  /** Gate красный и в записанном полном прогоне на базе цикла (alpha.87, A2). */
+  redAtBase?: { run: string; log: string };
 }
 
 /** ID находок controller: по gate и по переменной с местом, не по тексту. */
@@ -326,7 +328,13 @@ export interface CleanEnvOutcome {
   cleanEnv?: {
     gates: string[];
     passed: boolean;
+    /** Собственное время прохода: его прогоны от начала setup до конца (alpha.87). */
     durationMs: number;
+    /**
+     * Ожидание полного прогона gates до начала своего setup (alpha.87): после
+     * прогона — его конца, рядом с ним — подъёма его окружения.
+     */
+    waitMs?: number;
     error?: string;
     /** Gates, прошедшие в чистом окружении: их прежние находки закрываются. */
     passedGates: string[];
@@ -347,7 +355,19 @@ export interface ReleaseGatesOutcome {
    * Блокирующие находки провалившихся gates (`GATE_RULE_PREFIX`);
    * `heldBack` — gates, которые удержал этот корень (пишется в находку).
    */
-  findings: { gate: string; message: string; heldBack?: string[] }[];
+  findings: {
+    gate: string;
+    message: string;
+    heldBack?: string[];
+    /** Красный и в записанном полном прогоне на базе цикла (alpha.87, A2). */
+    redAtBase?: { run: string; log: string };
+  }[];
+  /**
+   * Имена (не значения) переменных окружения, которые прогон дал командам
+   * gates (alpha.87): в записи раунда `gatesRun.envNames` и один раз в
+   * сообщении исправлений, не в тексте находок.
+   */
+  envNames?: string[];
   /**
    * Gates, не исполненные из-за провала своей предпосылки (alpha.85): не
    * находки; их прежняя находка остаётся как была — прогон её не проверил.
@@ -1133,6 +1153,7 @@ export async function reviewBranch(
             path: 'gate:' + g.gate,
             severity: 'blocking',
             ...(g.heldBack?.length ? { heldBack: g.heldBack } : {}),
+            ...(g.redAtBase ? { redAtBase: g.redAtBase } : {}),
           },
         ] as const,
     ),
@@ -1275,6 +1296,9 @@ export async function reviewBranch(
     rule: execution.redact(x.rule).slice(0, 200),
     path: execution.redact(x.path).slice(0, 500),
     ...(x.heldBack?.length ? { heldBack: x.heldBack.slice(0, 50) } : {}),
+    ...(x.redAtBase
+      ? { redAtBase: true as const, baseLog: execution.redact(x.redAtBase.log).slice(0, 1000) }
+      : {}),
   });
   const listed: CodeReviewRecord['findings'] = [
     ...lastFindings.map((f) => {
@@ -1287,6 +1311,9 @@ export async function reviewBranch(
           // Удержанные gates — этого раунда (прежний список не тянется).
           const rest = { ...f };
           delete rest.heldBack;
+          // Пометка базы — тоже этого раунда (alpha.87, A2).
+          delete rest.redAtBase;
+          delete rest.baseLog;
           return { ...rest, ...clipped(now), status: 'open' as const, changedIn: round };
         }
         if (f.status !== 'open') return f;
@@ -1455,6 +1482,26 @@ export async function reviewBranch(
             ...(gatesRun.setupRetries?.length
               ? { setupRetries: retriesRecord(gatesRun.setupRetries) }
               : {}),
+            ...(gatesRun.envNames?.length
+              ? { envNames: gatesRun.envNames.map((n) => n.slice(0, 200)).slice(0, 80) }
+              : {}),
+            ...(gatesRun.findings.some((g) => g.redAtBase)
+              ? {
+                  redAtBase: gatesRun.findings
+                    .flatMap((g) =>
+                      g.redAtBase
+                        ? [
+                            {
+                              gate: g.gate.slice(0, 200),
+                              run: g.redAtBase.run.slice(0, 200),
+                              log: execution.redact(g.redAtBase.log).slice(0, 1000),
+                            },
+                          ]
+                        : [],
+                    )
+                    .slice(0, 50),
+                }
+              : {}),
           },
         }
       : {}),
@@ -1464,6 +1511,9 @@ export async function reviewBranch(
             gates: (cleanRun.cleanEnv?.gates ?? []).slice(0, 50),
             passed: cleanRun.cleanEnv?.passed ?? true,
             durationMs: cleanRun.cleanEnv?.durationMs ?? 0,
+            ...(cleanRun.cleanEnv?.waitMs !== undefined
+              ? { waitMs: cleanRun.cleanEnv.waitMs }
+              : {}),
             ...(cleanRun.cleanEnv?.error
               ? { error: execution.redact(cleanRun.cleanEnv.error).slice(0, 2000) }
               : {}),
