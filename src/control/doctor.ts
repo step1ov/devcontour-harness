@@ -134,9 +134,9 @@ export async function doctor(
       | 'cached'
       | Partial<Record<SandboxSignatureCause, () => Promise<SandboxLimitCapability>>>;
     /**
-     * Docker для проверки образов стека приёмки (alpha.87,
-     * `acceptance-image-local-only`): только `docker image inspect`. CLI
-     * передаёт `dockerRun`; тест — подменённый; нет — проверка не идёт.
+     * Docker для проверки образов стека lifecycle (alpha.87,
+     * `acceptance-image-local-only`): только `docker image inspect` и
+     * `docker image ls`. CLI передаёт `dockerRun`; тест — подменённый; нет — проверка не идёт.
      */
     docker?: DockerRun;
   } = {},
@@ -368,7 +368,7 @@ export async function doctor(
     notes.push(...compose.notes);
     // Сборка образов на каждый прогон gates и попытки (alpha.86) — предупреждение.
     warnings.push(...composeBuildWarnings(policy, composeBase));
-    // Образ стека приёмки, который есть только на этой машине (alpha.87) — предупреждение.
+    // Образ стека lifecycle, который есть только на этой машине (alpha.87) — предупреждение.
     if (options.docker) {
       const images = await localOnlyImageCheck(
         policy,
