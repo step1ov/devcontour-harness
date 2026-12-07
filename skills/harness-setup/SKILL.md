@@ -110,6 +110,17 @@ In light mode:
   Chromium (`ui: {type: "browser"}`); agent-browser is an exploration tool
   for agents, not a gate runner. Mobile gates (Maestro) are a contract in
   this version (`<pkg>/docs/ui-gates.md`);
+- **every image of the acceptance stack can be got again.** An `image:`
+  tag that is not pinned by digest, is not built by the acceptance compose
+  file and was never pulled from a registry exists only on this machine
+  (for example a tag left by an earlier development-compose build): another
+  machine, or this one after an image prune, cannot start the stack.
+  `doctor` warns `acceptance-image-local-only` and names the project
+  compose service that builds the tag when it finds one. For each such
+  tag either record its recipe in the setup report (the one-time
+  `docker compose -f <project compose> build <service>` or
+  `docker build -t <name>:<tag> …` pre-warm, step 2 above) or pin the image
+  by digest (`image: <name>@sha256:…`) from a registry;
 - **pre-warm tools during setup** so gates run offline and fast: install the
   pinned Playwright browser (`pnpm exec playwright install chromium`), pull
   the compose images (`docker compose pull`) or build the once-built ones
@@ -390,8 +401,17 @@ case for a pnpm/Turborepo monorepo; Turbo Starter is the worked example
   backend paths. Leave a path out only when you know the gate does not read
   it: a wrong guess skips a gate that should have run.
 
-A gate that is red on the current base stays: fixing the base is a separate
-first work order. List the gates with the command each one runs in the
+**Every gate is green on the setup commit.** Setup ends with one full
+`$H gates --state <manifest.paths.state> --policy .harness/policy.json --sha HEAD`
+on the setup commit (step 11), and every gate passes there. A new gate that
+wraps existing behaviour (an existing smoke, browser or acceptance script)
+and cannot be made green within setup is left out of the policy; the report
+names it and says why. Never leave a red gate «to be fixed by the release»:
+a red base costs every release round a failing run and its logs. A project
+whose own checks already fail is reported as a first task, not wrapped in a
+red gate. `agent drive` logs `gates red at base: <gates> (<log>)` when the
+latest full gates run on the base commit has red gates, and tells the agent
+in its first turn. List the gates with the command each one runs in the
 report.
 
 ### 7. `harness init`
@@ -522,6 +542,16 @@ adds the warning `lead-sandbox`. Follow it:
 
 Do not work around the denials (do not switch the policy isolation off, do not edit `.git` by hand):
 report the `doctor` line to the user and restart the lead with the flags.
+
+### Scratch files
+
+Write your own scratch output (doctor and gates JSON, captured logs, probe
+scripts) under the state directory, for example
+`<manifest.paths.state>/scratch/`, never as loose `/tmp/hx-*` or other
+`/tmp` files: harness does not know such files and leaves them behind.
+Remove that directory when setup is done. The temporary directories
+harness creates itself (controller roots, writer and sandbox directories)
+are removed by harness.
 
 ### Heavy commands run one at a time
 
@@ -741,6 +771,11 @@ present, and, for an npm source inside the project,
 `.harness-tools/.gitignore`, `.harness-tools/package.json`,
 `.harness-tools/package-lock.json`. Never `project.json`, `node_modules/` or
 the state or the controller-mode pack. Do not push or merge.
+
+Then run the full gates on the setup commit
+(`$H gates --state <manifest.paths.state> --policy .harness/policy.json --sha HEAD`):
+every gate must pass (step 6). A red gate means fixing it or leaving it out
+with a note and committing again, not handing over.
 
 ### 12. Report and hand over
 
