@@ -143,6 +143,20 @@ export const codeReviewRecordSchema = z.strictObject({
        * прошёл ли повтор и причина первого провала.
        */
       setupRetries: setupRetriesSchema,
+      /**
+       * Gates, красные и в записанном полном прогоне на базе цикла agent
+       * (alpha.87): ID прогона на базе и журнал gate в нём.
+       */
+      redAtBase: z
+        .array(
+          z.strictObject({
+            gate: z.string().min(1).max(200),
+            run: z.string().min(1).max(200),
+            log: z.string().min(1).max(1000),
+          }),
+        )
+        .max(50)
+        .optional(),
     })
     .optional(),
   /**

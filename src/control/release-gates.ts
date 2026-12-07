@@ -10,9 +10,9 @@
 // без записи в состоянии не засчитывается; смена toolchain, окружения,
 // подготовки или версии harness делает прогон устаревшим.
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   sha256,
   WORKSPACE_OWNER,
@@ -24,6 +24,7 @@ import { gateBasis } from '../verification/applicability.ts';
 import { explicitPrerequisites } from '../verification/gate-scope.ts';
 import { isDependencyInstall } from '../environment/dependency-network.ts';
 import { GATES_RESULT_FILE, type checkGates } from './gates-check.ts';
+import { ATTEMPT_ENV_FILE } from '../environment/attempt-ports.ts';
 
 type Repo = ExecutionPolicy['repositories'][number];
 type GatesData = Awaited<ReturnType<typeof checkGates>>;
@@ -62,6 +63,54 @@ export function failedRunLine(
       : '',
   ].filter(Boolean);
   return parts.length ? `${head}. ${parts.join('; ')}` : head;
+}
+
+/** Предел списка имён переменных окружения в находке gate. */
+const GATE_ENV_NAMES_LIMIT = 80;
+
+/**
+ * Где смотреть провал gate (alpha.87): журнал gate и его отчёт JUnit
+ * (`<gate>.xml` рядом с журналом, если прогон его сохранил) — абсолютные
+ * пути каталога прогона.
+ */
+export function gateLogPaths(g: { gate: string; log?: string | undefined }): {
+  log?: string;
+  report?: string;
+} {
+  if (!g.log) return {};
+  const report = join(dirname(g.log), `${g.gate}.xml`);
+  return { log: g.log, ...(existsSync(report) ? { report } : {}) };
+}
+
+/**
+ * Имена (не значения) переменных окружения, которые прогон gates дал своим
+ * командам (alpha.87): окружение политики и репозитория (`inherit`,
+ * `values`, `secrets`) и переменные прогона облегчённого режима из его
+ * файла окружения (`artifacts/attempt-env.json`: проект compose, порты,
+ * секреты, адреса). Процессы, которые запускают тесты, их наследуют.
+ */
+export function gatesRunEnvNames(
+  policy: Pick<ExecutionPolicy, 'environment'>,
+  repo: Pick<Repo, 'environment'>,
+  logs: string,
+): string[] {
+  const names = new Set<string>();
+  for (const e of [policy.environment, repo.environment]) {
+    if (!e) continue;
+    for (const k of e.inherit) names.add(k);
+    for (const k of Object.keys(e.values)) names.add(k);
+    for (const k of Object.keys(e.secrets)) names.add(k);
+  }
+  try {
+    const raw: unknown = JSON.parse(
+      readFileSync(join(logs, 'artifacts', ATTEMPT_ENV_FILE), 'utf8'),
+    );
+    if (raw && typeof raw === 'object' && !Array.isArray(raw))
+      for (const k of Object.keys(raw)) if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) names.add(k);
+  } catch {
+    // Нет файла окружения прогона (не облегчённый режим) — только окружение политики.
+  }
+  return [...names].slice(0, GATE_ENV_NAMES_LIMIT);
 }
 
 /** Записать прогон `harness gates` в состояние движка: digest файла итога и основание gates. */

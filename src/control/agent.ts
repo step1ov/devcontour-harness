@@ -388,6 +388,14 @@ const groupLine = (
 const FIX_LIMIT = 120_000;
 
 /**
+ * Правило сообщения исправлений с провалом gate (alpha.87, A1): журнал — до
+ * правки кода; переменные окружения прогона gates наследуют процессы, которые
+ * запускают тесты.
+ */
+export const GATE_LOGS_TEXT =
+  "Failed gates: each gate finding names its log (and test report). Open the log before changing code; the gates' environment variables are inherited by processes your tests spawn (a test that starts its own service must not pass them on unless it means to), so your own run without them can pass while the gate fails.";
+
+/**
  * Сообщение исправлений раунда (Z4): блокирующие находки одним сообщением,
  * правила «настройку — во все места» и «тот же класс — везде», рамки
  * постановки заново. Неблокирующие замечания агенту не уходят.
@@ -397,7 +405,9 @@ export function fixMessage(
   brief: string,
   options: { continued?: boolean; protectedPaths?: readonly string[] } = {},
 ): string {
-  const findings = groupedBlocking(openBlocking(record));
+  const open = openBlocking(record);
+  const findings = groupedBlocking(open);
+  const gateFailed = open.some((f) => f.rule?.startsWith(GATE_RULE_PREFIX));
   const list = findings.length
     ? findings.map(groupLine).join('\n')
     : `1. The round was not approved: ${record.summary.trim()}`;
@@ -406,6 +416,7 @@ export function fixMessage(
       ? `The owner decided to continue the release after review round ${record.round}: fix its findings once more.`
       : '',
     `Release review round ${record.round} (on ${record.head.slice(0, 12)}) found ${findings.length || 1} blocking defect${(findings.length || 1) === 1 ? '' : 's'} in your branch. Fix each of them on this branch and commit; the next round checks every one of them again, with the full gates.`,
+    gateFailed ? GATE_LOGS_TEXT : '',
     RELEASE_FIX_SETTING_TEXT,
     PAIR_SAME_CLASS_TEXT,
     frameText(brief, { excerpt: true, protectedPaths: options.protectedPaths }),

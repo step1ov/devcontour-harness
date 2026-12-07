@@ -260,6 +260,8 @@ interface ControllerNow {
   path: string;
   severity: 'blocking' | 'note';
   heldBack?: string[];
+  /** Gate красный и в записанном полном прогоне на базе цикла (alpha.87, A2). */
+  redAtBase?: { run: string; log: string };
 }
 
 /** ID находок controller: по gate и по переменной с местом, не по тексту. */
@@ -347,7 +349,13 @@ export interface ReleaseGatesOutcome {
    * Блокирующие находки провалившихся gates (`GATE_RULE_PREFIX`);
    * `heldBack` — gates, которые удержал этот корень (пишется в находку).
    */
-  findings: { gate: string; message: string; heldBack?: string[] }[];
+  findings: {
+    gate: string;
+    message: string;
+    heldBack?: string[];
+    /** Красный и в записанном полном прогоне на базе цикла (alpha.87, A2). */
+    redAtBase?: { run: string; log: string };
+  }[];
   /**
    * Gates, не исполненные из-за провала своей предпосылки (alpha.85): не
    * находки; их прежняя находка остаётся как была — прогон её не проверил.
@@ -1133,6 +1141,7 @@ export async function reviewBranch(
             path: 'gate:' + g.gate,
             severity: 'blocking',
             ...(g.heldBack?.length ? { heldBack: g.heldBack } : {}),
+            ...(g.redAtBase ? { redAtBase: g.redAtBase } : {}),
           },
         ] as const,
     ),
@@ -1275,6 +1284,9 @@ export async function reviewBranch(
     rule: execution.redact(x.rule).slice(0, 200),
     path: execution.redact(x.path).slice(0, 500),
     ...(x.heldBack?.length ? { heldBack: x.heldBack.slice(0, 50) } : {}),
+    ...(x.redAtBase
+      ? { redAtBase: true as const, baseLog: execution.redact(x.redAtBase.log).slice(0, 1000) }
+      : {}),
   });
   const listed: CodeReviewRecord['findings'] = [
     ...lastFindings.map((f) => {
@@ -1287,6 +1299,9 @@ export async function reviewBranch(
           // Удержанные gates — этого раунда (прежний список не тянется).
           const rest = { ...f };
           delete rest.heldBack;
+          // Пометка базы — тоже этого раунда (alpha.87, A2).
+          delete rest.redAtBase;
+          delete rest.baseLog;
           return { ...rest, ...clipped(now), status: 'open' as const, changedIn: round };
         }
         if (f.status !== 'open') return f;
@@ -1454,6 +1469,23 @@ export async function reviewBranch(
             wallMs: Date.now() - Math.min(gatesRun.startedAt, reviewStarted),
             ...(gatesRun.setupRetries?.length
               ? { setupRetries: retriesRecord(gatesRun.setupRetries) }
+              : {}),
+            ...(gatesRun.findings.some((g) => g.redAtBase)
+              ? {
+                  redAtBase: gatesRun.findings
+                    .flatMap((g) =>
+                      g.redAtBase
+                        ? [
+                            {
+                              gate: g.gate.slice(0, 200),
+                              run: g.redAtBase.run.slice(0, 200),
+                              log: execution.redact(g.redAtBase.log).slice(0, 1000),
+                            },
+                          ]
+                        : [],
+                    )
+                    .slice(0, 50),
+                }
               : {}),
           },
         }
