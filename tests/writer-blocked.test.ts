@@ -15,10 +15,14 @@ import { stopInputsOf } from '../src/explain/state.ts';
 import { explainStop } from '../src/projections/stop.ts';
 import { attemptSummaryOf } from '../src/report/compute.ts';
 import { repairDecision, repeatedTestcase } from '../src/engine/repair.ts';
-import { environmentBlockOf, writerScratch } from '../src/engine/writer-block.ts';
+import {
+  environmentBlockOf,
+  releaseWriterScratch,
+  writerScratch,
+} from '../src/engine/writer-block.ts';
 import { codexPermissions, isolation, srtSocketsFit } from '../src/environment/isolation.ts';
-import { rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { ENVIRONMENT_BLOCK_WRITER_TEXT, prompt } from '../src/engine/prompt.ts';
 import { hsetup } from './harness-fixture.ts';
 import { approve, implement } from './runner-fixture.ts';
@@ -248,9 +252,42 @@ test('WB06: временные каталоги исполнителей — с�
     assert.ok(profile.includes(JSON.stringify(two.dir) + '="none"'), profile);
     assert.ok(profile.includes(JSON.stringify(one.dir) + '="write"'), profile);
   } finally {
-    rmSync(one.dir, { recursive: true, force: true });
-    rmSync(two.dir, { recursive: true, force: true });
+    await releaseWriterScratch(one);
+    await releaseWriterScratch(two);
   }
+});
+
+test('alpha.87 B3: уборка каталога вызова — свой каталог целиком; пустой родитель dc-srt-* процесса — с последним вызовом; непустой родитель остаётся', async () => {
+  const one = await writerScratch({});
+  const two = await writerScratch({});
+  assert.match(basename(one.parent), new RegExp(`^dc-srt-${process.pid}-[A-Za-z0-9]{6}$`));
+  writeFileSync(join(one.dir, 'scratch.txt'), 'x');
+  mkdirSync(join(one.dir, 'nested'));
+  await releaseWriterScratch(one);
+  assert.equal(existsSync(one.dir), false, 'каталог вызова убран целиком');
+  assert.equal(existsSync(one.parent), true, 'родитель остаётся, пока идёт другой вызов');
+  await releaseWriterScratch(two);
+  assert.equal(existsSync(two.dir), false);
+  assert.equal(existsSync(one.parent), false, 'пустой родитель убран с последним вызовом');
+
+  // Следующий вызов создаёт родителя заново; чужой файл в нём — родитель остаётся.
+  const three = await writerScratch({});
+  assert.notEqual(three.parent, one.parent, 'новый родитель');
+  const foreign = join(three.parent, 'foreign.txt');
+  writeFileSync(foreign, 'not ours');
+  await releaseWriterScratch(three);
+  assert.equal(existsSync(three.dir), false);
+  assert.equal(existsSync(foreign), true, 'чужой файл не тронут');
+  assert.equal(existsSync(three.parent), true, 'непустой родитель не убран');
+  // Тест убирает ровно то, что создал сам.
+  unlinkSync(foreign);
+  rmdirSync(three.parent);
+
+  // Родителя убрали снаружи — следующий вызов создаёт его тем же путём и убирает.
+  const four = await writerScratch({});
+  assert.equal(four.parent, three.parent);
+  await releaseWriterScratch(four);
+  assert.equal(existsSync(four.parent), false);
 });
 
 test('WB05: запрос исполнителя — «сначала код, потом вопрос»; у ревьюера правила нет', () => {

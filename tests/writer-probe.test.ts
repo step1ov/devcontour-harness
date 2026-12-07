@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   cliDataSchemas,
   executionPolicySchema,
@@ -273,6 +273,8 @@ test('WP02: codex — команда под `codex sandbox` с профилем 
   assert.ok(calls[0]!.a.some((x) => x.includes(JSON.stringify(calls[0]!.tmp) + '="write"')));
   assert.equal(calls[0]!.prefix, join(calls[0]!.tmp, 'zsh'));
   assert.ok(!existsSync(calls[0]!.tmp), 'временный каталог пробы убран');
+  // alpha.87 B3: и пустой общий родитель `dc-srt-<pid>-…`, созданный пробой.
+  assert.ok(!existsSync(dirname(calls[0]!.tmp)), 'пустой каталог dc-srt-* пробы убран');
   assert.match(writerProbeText(probe), /listen: blocked — listen-denied/);
 });
 
