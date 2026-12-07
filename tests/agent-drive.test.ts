@@ -1441,6 +1441,44 @@ test('alpha.86 A1: без --base и без цели — база цикла те
   );
 });
 
+test('alpha.87 B1: красные gates последнего полного прогона на базе — строка «gates red at base» в журнале при создании цикла и заметка в первом ходе; запуск не отклонён; зелёная база — без строки', async () => {
+  const f = fixture();
+  const logs = join(f.state, 'gates-at', 'GA-base');
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(
+    join(logs, 'result.json'),
+    JSON.stringify({
+      at: new Date().toISOString(),
+      data: {
+        id: 'GA-base',
+        repositoryId: 'app',
+        sha: f.base,
+        passed: false,
+        failFast: false,
+        durationMs: 1,
+        gates: [
+          { gate: 'unit', status: 'passed', log: join(logs, 'artifacts', 'unit.log') },
+          { gate: 'browser', status: 'failed', log: join(logs, 'artifacts', 'browser.log') },
+        ],
+        logs,
+      },
+    }),
+  );
+  const data = await f.drive();
+  assert.equal(data.outcome, 'release-done', data.message);
+  const line = `gates red at base: browser (${logs})`;
+  const created = f.logs.findIndex((l) => l.startsWith(`цикл ${loopOf(f).id}: ветка`));
+  assert.ok(created >= 0, f.logs.join('\n'));
+  assert.equal(f.logs[created + 1], line, 'строка сразу после создания цикла');
+  assert.equal(f.logs.filter((l) => l === line).length, 1, 'одна строка');
+  assert.ok(f.call(0).prompt.includes(`Note: ${line}.`), 'заметка в первом ходе');
+
+  const g = fixture();
+  await g.drive();
+  assert.ok(!g.logs.some((l) => l.startsWith('gates red at base')), g.logs.join('\n'));
+  assert.ok(!g.call(0).prompt.includes('gates red at base'));
+});
+
 test('alpha.86 A5: приросты ходов продолженной сессии — накопленный итог вычитается (эталонный случай: 5 ходов одной нити codex)', async () => {
   const { turnUsageIncrements, argvModel } = await import('../src/control/agent.ts');
   const u = (input: number, cached: number, output: number) => ({
