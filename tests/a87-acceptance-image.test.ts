@@ -61,6 +61,7 @@ function project(
     repoName?: string;
     setup?: string[][];
     values?: Record<string, string>;
+    inherit?: string[];
   } = {},
 ) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'harness-a87-image-')));
@@ -73,7 +74,11 @@ function project(
   const policy = policyOf((p) => {
     const repos = p.repositories as Record<string, unknown>[];
     repos[0]!.path = repoName;
-    if (options.values) repos[0]!.environment = { values: options.values };
+    if (options.values || options.inherit)
+      repos[0]!.environment = {
+        ...(options.values ? { values: options.values } : {}),
+        ...(options.inherit ? { inherit: options.inherit } : {}),
+      };
     repos[0]!.lifecycle = {
       setup: (options.setup ?? [['docker', 'compose', '-f', file, 'up', '-d', '--wait']]).map(
         (command, i) => ({ id: `s${i}`, command }),
@@ -87,15 +92,19 @@ function project(
 
 /**
  * Подменённый docker: `image inspect` — RepoDigests по образу (нет записи —
- * «No such image»); `image ls` — строки JSON по образу (нет записи — пусто).
+ * «No such image»); `image ls` — строки JSON по образу (нет записи — пусто);
+ * `info` — `DriverStatus` (по умолчанию overlay2, не containerd).
  */
 function fakeDocker(
   digests: Record<string, string[] | null>,
   listed: Record<string, Record<string, string>[]> = {},
+  driverStatus: string[][] = [['Backing Filesystem', 'extfs']],
 ) {
   const calls: string[][] = [];
   const docker: DockerRun = (args) => {
     calls.push(args);
+    if (args[0] === 'info')
+      return Promise.resolve({ code: 0, stdout: JSON.stringify(driverStatus) + '\n', stderr: '' });
     const image = args.at(-1)!;
     if (args[1] === 'ls')
       return Promise.resolve({
@@ -116,6 +125,7 @@ function fakeDocker(
 
 const inspect = (image: string) => ['image', 'inspect', '--format', '{{json .RepoDigests}}', image];
 const list = (image: string) => ['image', 'ls', '--digests', '--format', '{{json .}}', image];
+const info = ['info', '--format', '{{json .DriverStatus}}'];
 
 test('alpha.87 B2: образ по умолчанию переменной разрешается; другая переменная — нет', () => {
   assert.equal(resolveImageRef('${STORAGE_IMAGE:-local-storage:dev}'), 'local-storage:dev');
@@ -124,7 +134,7 @@ test('alpha.87 B2: образ по умолчанию переменной ра�
   assert.equal(resolveImageRef('postgres:16'), 'postgres:16');
 });
 
-test('alpha.87 B2: образ без digest, без сборки этим файлом и без RepoDigests — предупреждение с рецептом из compose проекта; остальные — нет; docker только image inspect', async () => {
+test('alpha.87 B2: образ без digest, без сборки этим файлом и без RepoDigests — предупреждение с рецептом из compose проекта; остальные — нет; docker только читает', async () => {
   const p = project({ [file]: ACCEPTANCE, 'infra/dev/docker-compose.yml': PROJECT_COMPOSE });
   const { docker, calls } = fakeDocker({
     'postgres:16-alpine': ['postgres@' + DIGEST],
@@ -159,11 +169,13 @@ test('alpha.87 B2: образ без digest, без сборки этим фай
     (report.notes ?? []).join('\n'),
   );
   // Только чтение: закреплённый, собранный этим файлом и неразрешённый образы не спрашиваются.
+  // Образ сочтён скачанным (postgres) — один вопрос о хранилище образов.
   assert.deepEqual(calls, [
     inspect('postgres:16-alpine'),
     inspect('local-storage:dev'),
     inspect('absent:1'),
     list('absent:1'),
+    info,
   ]);
 });
 
@@ -240,21 +252,17 @@ test('alpha.87 B2: docker недоступен — проверка пропущ
   assert.equal(calls.length, 0);
 });
 
-test('alpha.87 fix B-S3: переменные образа — процесс, затем .env, затем environment политики, затем значение по умолчанию', () => {
+test('alpha.87 B2: переменная образа — из первого источника, где она задана, затем значение по умолчанию; вложенная подстановка не разбирается', () => {
   const ref = '${STORAGE_IMAGE:-local-storage:dev}';
   assert.equal(
     resolveImageRef(ref, [{ STORAGE_IMAGE: 'registry.example/storage:1' }]),
     'registry.example/storage:1',
   );
   assert.equal(
-    resolveImageRef(ref, [
-      {},
-      { STORAGE_IMAGE: 'from-dotenv:1' },
-      { STORAGE_IMAGE: 'from-policy:1' },
-    ]),
-    'from-dotenv:1',
+    resolveImageRef(ref, [{}, { STORAGE_IMAGE: 'second:1' }, { STORAGE_IMAGE: 'third:1' }]),
+    'second:1',
   );
-  assert.equal(resolveImageRef(ref, [{}, {}, { STORAGE_IMAGE: 'from-policy:1' }]), 'from-policy:1');
+  assert.equal(resolveImageRef(ref, [{}, {}, { STORAGE_IMAGE: 'third:1' }]), 'third:1');
   // `:-` — значение по умолчанию и для пустой переменной; `-` — только для незаданной.
   assert.equal(resolveImageRef(ref, [{ STORAGE_IMAGE: '' }]), 'local-storage:dev');
   assert.equal(resolveImageRef('${X-def:1}', [{ X: '' }]), undefined);
@@ -262,9 +270,13 @@ test('alpha.87 fix B-S3: переменные образа — процесс, �
   assert.equal(resolveImageRef('$TOOL_IMAGE', [{ TOOL_IMAGE: 'tool:dev' }]), 'tool:dev');
   assert.equal(resolveImageRef('${TOOL_IMAGE:?нужен}', []), undefined);
   assert.equal(resolveImageRef('registry/${NAME}:1', [{ NAME: 'app' }]), 'registry/app:1');
+  // `${A:-${B:-x}}` и `${A:-$B}`: не проверяется (а не `value}` или `$B`).
+  assert.equal(resolveImageRef('${A:-${B:-x}}', [{ A: 'set:1' }]), undefined);
+  assert.equal(resolveImageRef('${A:-${B:-x}}', []), undefined);
+  assert.equal(resolveImageRef('${A:-$B}', [{ B: 'b:1' }]), undefined);
 });
 
-test('alpha.87 fix B-S3: doctor разрешает образ из окружения процесса, .env репозитория и environment политики', async () => {
+test('alpha.87 B2: doctor разрешает образ, как шаг lifecycle: окружение шага политики (values, inherit), затем .env каталога первого файла -f, затем значение по умолчанию', async () => {
   const compose = `services:
   storage:
     image: \${STORAGE_IMAGE:-local-storage:dev}
@@ -272,31 +284,51 @@ test('alpha.87 fix B-S3: doctor разрешает образ из окруже�
     image: \${TOOL_IMAGE}
   queue:
     image: \${QUEUE_IMAGE}
+  inherited:
+    image: \${INHERITED_IMAGE}
+  shell:
+    image: \${SHELL_IMAGE}
+  root:
+    image: \${ROOT_IMAGE}
 `;
   const p = project(
-    { [file]: compose, '.env': 'TOOL_IMAGE="tool:dev" # local\nQUEUE_IMAGE=from-dotenv:1\n' },
     {
-      values: { QUEUE_IMAGE: 'from-policy:1', STORAGE_IMAGE: 'from-policy:1' },
+      [file]: compose,
+      // `.env` каталога проекта compose: каталог первого файла -f.
+      '.harness/.env':
+        'TOOL_IMAGE="tool:dev" # local\nQUEUE_IMAGE=from-dotenv:1\nSTORAGE_IMAGE=local-storage:dev\nINHERITED_IMAGE=dotenv-inherited:1\n',
+      // `.env` корня репозитория compose этого стека не читает.
+      '.env': 'ROOT_IMAGE=root:1\n',
+    },
+    {
+      values: { QUEUE_IMAGE: 'from-policy:1', STORAGE_IMAGE: 'registry.example/storage:1' },
+      inherit: ['INHERITED_IMAGE'],
     },
   );
   const { docker, calls } = fakeDocker({
     'registry.example/storage:1': ['registry.example/storage@' + DIGEST],
     'tool:dev': [],
-    'from-dotenv:1': ['from-dotenv@' + DIGEST],
+    'from-policy:1': ['from-policy@' + DIGEST],
+    'inherited:1': ['inherited@' + DIGEST],
   });
   const { warnings } = await localOnlyImageCheck(p.policy, p.root, docker, {
-    STORAGE_IMAGE: 'registry.example/storage:1',
+    INHERITED_IMAGE: 'inherited:1',
+    // Не в inherit: шаг lifecycle её не получает.
+    SHELL_IMAGE: 'shell:1',
+    ROOT_IMAGE: 'shell-root:1',
   });
   assert.deepEqual(calls, [
     inspect('registry.example/storage:1'),
     inspect('tool:dev'),
-    inspect('from-dotenv:1'),
+    inspect('from-policy:1'),
+    inspect('inherited:1'),
+    info,
   ]);
   assert.equal(warnings.length, 1, warnings.join('\n'));
   assert.match(warnings[0]!, /\(tool\): образ tool:dev есть только на этой машине/);
 });
 
-test('alpha.87 fix B-S1: тег собирает другой файл compose того же шага (-f a -f b), другой шаг lifecycle или docker build -t — предупреждения нет', async () => {
+test('alpha.87 B2: тег собирает стек шага (-f a -f b: build: только в override), другой шаг lifecycle или docker build -t — предупреждения нет', async () => {
   const base = `services:
   app:
     image: app:dev
@@ -322,7 +354,8 @@ test('alpha.87 fix B-S1: тег собирает другой файл compose �
   const p = project(
     {
       'compose.yml': base,
-      'compose.override.yml': override + '    image: app:dev\n',
+      // Override только с build: — image: app:dev задан в compose.yml.
+      'compose.override.yml': override,
       'build.yml': builder,
     },
     {
@@ -330,6 +363,8 @@ test('alpha.87 fix B-S1: тег собирает другой файл compose �
         ['docker', 'compose', '-f', 'build.yml', 'build'],
         ['docker', 'build', '-t', 'plain:latest', '.'],
         ['sh', '-c', 'make deps && docker buildx build --tag=script:dev -f Dockerfile .'],
+        // Тег после перевода строки — уже другая команда (`docker run -t`), не сборка.
+        ['sh', '-c', 'docker build .\ndocker run -t ubuntu bash'],
         ['docker', 'image', 'build', '-tinline:1', '.'],
         ['docker', 'compose', '-f', 'compose.yml', '-f', 'compose.override.yml', 'up', '-d'],
       ],
@@ -339,9 +374,23 @@ test('alpha.87 fix B-S1: тег собирает другой файл compose �
   const result = await localOnlyImageCheck(p.policy, p.root, docker, {});
   assert.deepEqual(result, { warnings: [], notes: [] });
   assert.deepEqual(calls, [], 'docker не нужен: все теги собирает политика');
+  assert.deepEqual(dockerBuildTags(['sh', '-c', 'docker build .\ndocker run -t ubuntu bash']), []);
+
+  // Тот же файл без override в шаге — app:dev ничто не собирает: предупреждение.
+  const alone = project(
+    { 'compose.yml': 'services:\n  app:\n    image: app:dev\n', 'compose.override.yml': override },
+    { setup: [['docker', 'compose', '-f', 'compose.yml', 'up', '-d']] },
+  );
+  const local = fakeDocker({ 'app:dev': [] });
+  const warned = await localOnlyImageCheck(alone.policy, alone.root, local.docker, {});
+  assert.equal(warned.warnings.length, 1, warned.warnings.join('\n'));
+  assert.match(
+    warned.warnings[0]!,
+    /compose\.yml \(app\): образ app:dev есть только на этой машине/,
+  );
 });
 
-test('alpha.87 fix B-S2: сервис с x-harness-recipe — рецепт записан, предупреждения нет', async () => {
+test('alpha.87 B2: сервис с x-harness-recipe — рецепт записан, предупреждения нет', async () => {
   const p = project({
     [file]: `services:
   storage:
@@ -360,7 +409,7 @@ test('alpha.87 fix B-S2: сервис с x-harness-recipe — рецепт за�
   assert.match(warnings[0]!, /x-harness-recipe: "docker build -t other:dev …"/);
 });
 
-test('alpha.87 fix nit 3: app и app:latest, docker.io/library/app — один образ', () => {
+test('alpha.87 B2: app и app:latest, docker.io/library/app — один образ', () => {
   assert.equal(normalizeImageRef('app'), 'app:latest');
   assert.equal(normalizeImageRef('docker.io/library/app:latest'), 'app:latest');
   assert.equal(normalizeImageRef('index.docker.io/user/app'), 'user/app:latest');
@@ -369,7 +418,7 @@ test('alpha.87 fix nit 3: app и app:latest, docker.io/library/app — один 
   assert.deepEqual(dockerBuildTags(['docker', 'build', '-t', '$TAG', '.']), []);
 });
 
-test('alpha.87 fix nit 3: сборщик с image: app и потребитель с image: app:latest — предупреждения нет', async () => {
+test('alpha.87 B2: сборщик с image: app и потребитель с image: app:latest — предупреждения нет', async () => {
   const p = project({
     [file]: `services:
   builder:
@@ -387,7 +436,7 @@ test('alpha.87 fix nit 3: сборщик с image: app и потребитель
   assert.deepEqual(calls, []);
 });
 
-test('alpha.87 fix B-S4: RepoDigest засчитывается только своего репозитория (перетегированный образ — местный)', async () => {
+test('alpha.87 B2: RepoDigest засчитывается только своего репозитория (перетегированный образ — местный)', async () => {
   assert.deepEqual(ownDigests('mydb:local', ['postgres@' + DIGEST]), []);
   assert.deepEqual(ownDigests('postgres:16', ['docker.io/library/postgres@' + DIGEST]), [
     'docker.io/library/postgres@' + DIGEST,
@@ -412,7 +461,7 @@ test('alpha.87 fix B-S4: RepoDigest засчитывается только св
   assert.match(warnings[0]!, /\(db\): образ mydb:local есть только на этой машине/);
 });
 
-test('alpha.87 fix B-S4: inspect «No such image», а image ls показывает тег — решает его Digest; без Digest — предупреждение с ID', async () => {
+test('alpha.87 B2: inspect «No such image», а image ls показывает тег — решает его Digest; без Digest — предупреждение с ID', async () => {
   const p = project({
     [file]: `services:
   local:
@@ -441,6 +490,7 @@ test('alpha.87 fix B-S4: inspect «No such image», а image ls показыва
     list('cache:7'),
     inspect('gone:1'),
     list('gone:1'),
+    info,
   ]);
   assert.equal(warnings.length, 1, warnings.join('\n'));
   assert.match(
@@ -452,7 +502,7 @@ test('alpha.87 fix B-S4: inspect «No such image», а image ls показыва
   ]);
 });
 
-test('alpha.87 fix nit 2: отказ inspect одного образа — заметка о нём, остальные проверяются; таймаут назван таймаутом и останавливает проверку', async () => {
+test('alpha.87 B2: отказ inspect одного образа — заметка о нём, остальные проверяются; таймаут назван таймаутом и останавливает проверку', async () => {
   const p = project({
     [file]: `services:
   odd:
@@ -482,7 +532,7 @@ test('alpha.87 fix nit 2: отказ inspect одного образа — за�
   ]);
 });
 
-test('alpha.87 fix nit 1: путь рецепта в кавычках (пробел и апостроф)', async () => {
+test('alpha.87 B2: путь рецепта в кавычках (пробел и апостроф)', async () => {
   const p = project(
     {
       [file]: 'services:\n  storage:\n    image: local-storage:dev\n',
@@ -501,7 +551,7 @@ test('alpha.87 fix nit 1: путь рецепта в кавычках (проб�
   );
 });
 
-test('alpha.87 fix nit 2: dockerRun снятый по сроку отмечает timedOut', async () => {
+test('alpha.87 B2: dockerRun снятый по сроку отмечает timedOut', async () => {
   const bin = realpathSync(mkdtempSync(join(tmpdir(), 'harness-a87-docker-')));
   writeFileSync(join(bin, 'docker'), '#!/bin/sh\nsleep 5\n', { mode: 0o755 });
   const r = await dockerRun(['image', 'inspect', 'x'], {
@@ -511,4 +561,58 @@ test('alpha.87 fix nit 2: dockerRun снятый по сроку отмечае�
   });
   assert.equal(r.timedOut, true);
   assert.notEqual(r.code, 0);
+});
+
+test('alpha.87 B2: docker без команды (ENOENT, stderr пуст) — одна заметка «docker недоступен»', async () => {
+  const bin = realpathSync(mkdtempSync(join(tmpdir(), 'harness-a87-nodocker-')));
+  const r = await dockerRun(['info'], { env: { PATH: bin }, cwd: bin, timeoutMs: 5_000 });
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /ENOENT/);
+  const p = project({ [file]: 'services:\n  a:\n    image: a:1\n  b:\n    image: b:1\n' });
+  const { warnings, notes } = await localOnlyImageCheck(p.policy, p.root, dockerRun, { PATH: bin });
+  assert.deepEqual(warnings, []);
+  assert.equal(notes.length, 1, notes.join('\n'));
+  assert.match(
+    notes[0]!,
+    /docker недоступен \(.*ENOENT.*\) — проверка образов стека lifecycle пропущена/,
+  );
+});
+
+test('alpha.87 B2: хранилище образов containerd — заметка, что проверка могла пропустить локальную сборку; без образов, сочтённых скачанными, docker info не спрашивается', async () => {
+  const p = project({
+    [file]: 'services:\n  storage:\n    image: local-storage:dev\n  other:\n    image: other:dev\n',
+  });
+  // С containerd локальная сборка получает RepoDigest своего репозитория.
+  const containerd = fakeDocker(
+    { 'local-storage:dev': ['local-storage@' + DIGEST], 'other:dev': [] },
+    {},
+    [['driver-type', 'io.containerd.snapshotter.v1']],
+  );
+  const found = await localOnlyImageCheck(p.policy, p.root, containerd.docker, {});
+  assert.deepEqual(containerd.calls, [inspect('local-storage:dev'), inspect('other:dev'), info]);
+  assert.equal(found.warnings.length, 1);
+  assert.match(found.warnings[0]!, /\(other\): образ other:dev/);
+  assert.equal(found.notes.length, 1, found.notes.join('\n'));
+  assert.match(
+    found.notes[0]!,
+    /^acceptance-image-local-only: docker хранит образы в containerd .* проверка могла её пропустить \(сочтено скачанными из реестра: 1\)/,
+  );
+  // overlay2 — заметки нет.
+  const overlay = fakeDocker({ 'local-storage:dev': ['local-storage@' + DIGEST], 'other:dev': [] });
+  const plain = await localOnlyImageCheck(p.policy, p.root, overlay.docker, {});
+  assert.deepEqual(plain.notes, []);
+  // Ответ docker info с ошибкой — заметки нет, проверка не ломается.
+  const failing: DockerRun = (args) =>
+    args[0] === 'info'
+      ? Promise.resolve({ code: 1, stdout: '', stderr: 'permission denied' })
+      : containerd.docker(args, { env: {}, cwd: p.root, timeoutMs: 1 });
+  assert.deepEqual((await localOnlyImageCheck(p.policy, p.root, failing, {})).notes, []);
+  // Все образы местные — docker info не нужен.
+  const local = fakeDocker({ 'local-storage:dev': [], 'other:dev': [] }, {}, [
+    ['driver-type', 'io.containerd.snapshotter.v1'],
+  ]);
+  const none = await localOnlyImageCheck(p.policy, p.root, local.docker, {});
+  assert.equal(none.warnings.length, 2);
+  assert.deepEqual(none.notes, []);
+  assert.ok(!local.calls.some((c) => c[0] === 'info'));
 });

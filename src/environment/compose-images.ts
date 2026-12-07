@@ -1,8 +1,9 @@
 // Образы стека lifecycle, которые есть только на этой машине (alpha.87, B2).
 //
 // Стек lifecycle политики поднимается из готовых образов (`image:` с тегом).
-// Тег, который не закреплён по digest, не собирается ни одним файлом compose
-// lifecycle политики (`build:` с тем же `image:`) и ни одним шагом политики
+// Тег, который не закреплён по digest, не собирается ни одним стеком compose
+// lifecycle политики (у сервиса после слияния файлов `-f` шага есть `build:` и
+// этот `image:`) и ни одним шагом политики
 // `docker build -t`, у сервиса нет рецепта `x-harness-recipe`, а локально у
 // образа нет RepoDigests своего репозитория (его никогда не скачивали из
 // реестра), — остаток прежней локальной сборки: на другой машине или после
@@ -40,6 +41,9 @@ const NO_SUCH_IMAGE = /no such (?:image|object)|image not known/i;
 const DOCKER_DOWN =
   /cannot connect to the docker daemon|is the docker daemon running|error during connect|ENOENT|command not found/i;
 
+/** Хранилище образов containerd у docker (`docker info`, `DriverStatus`). */
+const CONTAINERD_STORE = /io\.containerd\.snapshotter/i;
+
 /** Источники значений переменных в порядке приоритета (первый, где имя задано, решает). */
 export type VariableSources = ReadonlyArray<Readonly<Record<string, string | undefined>>>;
 
@@ -66,6 +70,9 @@ export function resolveImageRef(image: string, sources: VariableSources = []): s
       arg: string | undefined,
       bare: string | undefined,
     ) => {
+      // Вложенная подстановка в значении по умолчанию (`${A:-${B}}`, `${A:-$B}`)
+      // не разбирается: образ не проверяется.
+      if (arg?.includes('$')) failed = true;
       const value = lookup(braced ?? bare ?? '');
       const unset = value === undefined || (colon === ':' && value === '');
       if (op === '-') return unset ? (arg ?? '') : value;
@@ -133,37 +140,79 @@ function dotEnv(dir: string): Record<string, string> {
   return out;
 }
 
-/** Файл compose lifecycle политики: где его шаги идут и откуда берутся переменные. */
-interface PolicyComposeFile {
-  file: string;
-  /** Корень репозитория (или каталог политики) шага. */
-  root: string;
-  /** Значения `environment.values` политики и репозитория (репозиторий сильнее). */
-  values: Record<string, string>;
-}
-
 type Step = { command: readonly string[] };
 const lifecycleSteps = (l: ExecutionPolicy['lifecycle']): Step[] =>
   l ? [...(l.setup ?? []), ...(l.ready ?? []), ...l.teardown] : [];
 
-/** Шаги политики с их каталогом и значениями окружения (как `composeFilesOf`, плюс `prepare`). */
+type Profile = NonNullable<ExecutionPolicy['environment']>;
+
+/**
+ * Переменные, которые шаг lifecycle получает от политики, как их собирает
+ * окружение шага: по профилям (политика, затем репозиторий) — `inherit` из
+ * процесса, `values`, `secrets` из процесса. Остальное окружение процесса
+ * шаг не получает.
+ */
+function stepVariables(
+  profiles: readonly (Profile | undefined)[],
+  env: NodeJS.ProcessEnv,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const profile of profiles) {
+    if (!profile) continue;
+    for (const key of profile.inherit ?? []) if (env[key] !== undefined) out[key] = env[key];
+    Object.assign(out, profile.values ?? {});
+    for (const [key, from] of Object.entries(profile.secrets ?? {}))
+      if (env[from] !== undefined) out[key] = env[from];
+  }
+  return out;
+}
+
+/** Шаги политики с их каталогом и переменными окружения шага (как `composeFilesOf`, плюс `prepare`). */
 function policySteps(
   policy: ExecutionPolicy,
   baseDir: string,
-): { cwd: string; steps: Step[]; values: Record<string, string> }[] {
-  const shared = policy.environment?.values ?? {};
+  env: NodeJS.ProcessEnv,
+): { cwd: string; steps: Step[]; variables: Record<string, string> }[] {
   return [
     {
       cwd: baseDir,
       steps: [...lifecycleSteps(policy.lifecycle), ...lifecycleSteps(policy.workspaceLifecycle)],
-      values: shared,
+      variables: stepVariables([policy.environment], env),
     },
     ...policy.repositories.map((r) => ({
       cwd: isAbsolute(r.path) ? r.path : resolve(baseDir, r.path),
       steps: [...lifecycleSteps(r.lifecycle ?? policy.lifecycle), ...(r.prepare ?? [])],
-      values: { ...shared, ...(r.environment?.values ?? {}) },
+      variables: stepVariables([policy.environment, r.environment], env),
     })),
   ];
+}
+
+/** Сервис стека шага после слияния его файлов `-f` по порядку, как у compose. */
+interface MergedService {
+  service: string;
+  /** Последний непустой `image:` и файл, где он задан. */
+  image?: string;
+  imageFile?: string;
+  /** `build:` есть хоть в одном файле шага. */
+  built: boolean;
+  recipe?: string;
+}
+
+/** Сервисы стека шага: файлы `-f` сливаются по порядку (поздний `image:` сильнее, `build:` из любого). */
+function mergedServices(files: readonly string[]): MergedService[] {
+  const merged = new Map<string, MergedService>();
+  for (const file of files)
+    for (const s of composeServiceImages(file)) {
+      const m = merged.get(s.service) ?? { service: s.service, built: false };
+      if (s.image) {
+        m.image = s.image;
+        m.imageFile = file;
+      }
+      if (s.built) m.built = true;
+      if (s.recipe) m.recipe = s.recipe;
+      merged.set(s.service, m);
+    }
+  return [...merged.values()];
 }
 
 /** Теги, которые собирает шаг `docker|podman [buildx|image] build -t <тег>` (и внутри `sh -c`). */
@@ -172,7 +221,7 @@ export function dockerBuildTags(command: readonly string[]): string[] {
   const out: string[] = [];
   const unquote = (a: string) => a.replace(/^["']|["']$/g, '');
   for (const m of text.matchAll(
-    /(?:^|[\s;&|(])(?:\S*\/)?(?:docker|podman)\s+(?:(?:buildx|image)\s+)?build\b([^;&|)]*)/g,
+    /(?:^|[\s;&|(])(?:\S*\/)?(?:docker|podman)\s+(?:(?:buildx|image)\s+)?build\b([^;&|)\n]*)/g,
   )) {
     const args = m[1]!.trim().split(/\s+/).map(unquote);
     for (let i = 0; i < args.length; i++) {
@@ -239,37 +288,36 @@ export async function localOnlyImageCheck(
     const rel = relative(baseDir, path);
     return rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : path;
   };
-  // Файлы compose lifecycle политики (все `-f` каждого шага) и теги шагов `docker build`.
-  const files = new Map<string, PolicyComposeFile>();
+  // Стек каждого шага lifecycle политики: его файлы `-f` вместе, переменные —
+  // как их увидит compose при этом шаге: окружение шага (политика и
+  // репозиторий), затем `.env` каталога проекта (каталог первого файла `-f`),
+  // затем значение по умолчанию. Теги шагов `docker build -t` — собраны политикой.
   const built = new Set<string>();
-  for (const ctx of policySteps(policy, baseDir))
+  const stacks: { files: string[]; services: MergedService[]; sources: VariableSources }[] = [];
+  const seenStacks = new Set<string>();
+  for (const ctx of policySteps(policy, baseDir, env))
     for (const step of ctx.steps) {
       for (const tag of dockerBuildTags(step.command)) built.add(normalizeImageRef(tag));
-      for (const file of composeFilesOfCommand(step.command, ctx.cwd))
-        if (!/\$\{|\$[A-Za-z_]/.test(file) && existsSync(file) && !files.has(file))
-          files.set(file, { file, root: ctx.cwd, values: ctx.values });
+      const stackFiles = composeFilesOfCommand(step.command, ctx.cwd).filter(
+        (file) => !/\$\{|\$[A-Za-z_]/.test(file) && existsSync(file),
+      );
+      if (!stackFiles.length) continue;
+      const sources: VariableSources = [ctx.variables, dotEnv(dirname(stackFiles[0]!))];
+      const key = JSON.stringify([stackFiles, sources]);
+      if (seenStacks.has(key)) continue;
+      seenStacks.add(key);
+      stacks.push({ files: stackFiles, services: mergedServices(stackFiles), sources });
     }
-  // Переменные compose: процесс → `.env` (каталог файла, корень репозитория) → `environment.values` политики.
-  const sourcesOf = (f: PolicyComposeFile): VariableSources => [
-    env,
-    dotEnv(dirname(f.file)),
-    ...(dirname(f.file) === f.root ? [] : [dotEnv(f.root)]),
-    f.values,
-  ];
-  const parsed = [...files.values()].map((f) => ({
-    f,
-    services: composeServiceImages(f.file),
-    sources: sourcesOf(f),
-  }));
-  // Тег, который собирает любой файл compose lifecycle (`build:` с `image:`), — не местный остаток.
-  for (const { services, sources } of parsed)
+  // Сервис, у которого после слияния файлов шага есть `build:` и `image:`, —
+  // compose соберёт этот тег сам: не местный остаток.
+  for (const { services, sources } of stacks)
     for (const s of services)
       if (s.built && s.image) {
         const image = resolveImageRef(s.image, sources);
         if (image) built.add(normalizeImageRef(image));
       }
   const uses = new Map<string, { image: string; at: Use[] }>();
-  for (const { f, services, sources } of parsed)
+  for (const { services, sources } of stacks)
     for (const s of services) {
       // `x-harness-recipe` — рецепт записан у сервиса: предупреждать не о чем.
       if (s.built || !s.image || s.recipe) continue;
@@ -278,7 +326,9 @@ export async function localOnlyImageCheck(
       const key = normalizeImageRef(image);
       if (built.has(key)) continue;
       const entry = uses.get(key) ?? { image, at: [] };
-      entry.at.push({ file: shown(f.file), service: s.service });
+      const use = { file: shown(s.imageFile!), service: s.service };
+      if (!entry.at.some((u) => u.file === use.file && u.service === use.service))
+        entry.at.push(use);
       uses.set(key, entry);
     }
   const warnings: string[] = [];
@@ -301,11 +351,13 @@ export async function localOnlyImageCheck(
           return rel && !rel.startsWith('..') && !isAbsolute(rel);
         });
       const candidates = [
-        ...parsed.map(({ f, sources }) => ({ file: f.file, sources })),
+        ...stacks.flatMap(({ files: stackFiles, sources }) =>
+          stackFiles.map((file) => ({ file, sources })),
+        ),
         ...roots.flatMap((root) =>
           projectComposeFiles(root).map((file) => ({
             file,
-            sources: [env, dotEnv(dirname(file)), dotEnv(root)] as VariableSources,
+            sources: [dotEnv(dirname(file))] as VariableSources,
           })),
         ),
       ];
@@ -379,9 +431,13 @@ export async function localOnlyImageCheck(
     return { kind: 'absent' };
   };
 
+  let pulled = 0;
   for (const [key, { image, at }] of uses) {
     const result = await probe(image);
-    if (result.kind === 'pulled') continue;
+    if (result.kind === 'pulled') {
+      pulled++;
+      continue;
+    }
     if (result.kind === 'down') {
       notes.push(
         `${ACCEPTANCE_IMAGE_LOCAL_ONLY}: docker недоступен (${result.why}) — проверка образов стека lifecycle пропущена`,
@@ -407,6 +463,16 @@ export async function localOnlyImageCheck(
           ? `Пересборка: ${recipe}; запишите её полем x-harness-recipe сервиса (x-harness-recipe: "${recipe}") или закрепите образ по digest (image: <имя>@sha256:…)`
           : `Рецепт сборки в файлах compose проекта не найден: запишите его полем x-harness-recipe сервиса (x-harness-recipe: "docker build -t ${image} …") или шагом setup политики (docker build -t ${image} …), либо закрепите образ по digest (image: <имя>@sha256:…)`),
     );
+  }
+  // С хранилищем образов containerd локальная сборка тоже получает RepoDigest
+  // своего репозитория: «скачан из реестра» тогда не отличить от местной
+  // сборки. Только когда такой образ был — заметка, что проверка могла его пропустить.
+  if (pulled) {
+    const info = await run(['info', '--format', '{{json .DriverStatus}}']);
+    if (info.code === 0 && CONTAINERD_STORE.test(info.stdout))
+      notes.push(
+        `${ACCEPTANCE_IMAGE_LOCAL_ONLY}: docker хранит образы в containerd (image store containerd) — локальная сборка там тоже получает RepoDigest своего репозитория, и проверка могла её пропустить (сочтено скачанными из реестра: ${pulled}); убедитесь, что каждый образ стека lifecycle можно получить снова`,
+      );
   }
   return { warnings, notes };
 }
