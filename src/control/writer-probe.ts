@@ -12,7 +12,7 @@
 // прав harness) или sandbox-runtime для claude (тот же класс механизма, что
 // песочница Claude Code). Модель не вызывается, попытка не создаётся.
 
-import { mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -35,7 +35,7 @@ import {
 } from '../environment/isolation.ts';
 import { executionEnvironment } from '../environment/lifecycle.ts';
 import { command } from '../environment/process.ts';
-import { writerScratch } from '../engine/writer-block.ts';
+import { releaseWriterScratch, writerScratch } from '../engine/writer-block.ts';
 import { BROWSER_ADVICE, BROWSER_LAUNCH, isBrowserRunner } from './browser-checks.ts';
 
 export { BROWSER_ADVICE, BROWSER_LAUNCH, isBrowserRunner };
@@ -874,7 +874,8 @@ async function writerRig(input: WriterProbeInput, w: WriterSpec): Promise<Rig> {
         dir,
         input.signal,
       ),
-    cleanup: () => rm(scratch, { recursive: true, force: true }).catch(() => undefined),
+    // Каталог пробы и пустой общий родитель `dc-srt-*` этого процесса (alpha.87, B3).
+    cleanup: () => releaseWriterScratch(temp),
   };
 }
 
