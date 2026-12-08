@@ -384,6 +384,15 @@ function composeSubcommand(args: readonly string[]): { name: string; rest: reado
 }
 
 /**
+ * Шаг — `harness env-up|env-down` (alpha.88): harness сам запускает compose
+ * с `-p <проект прогона>`, так что `name:` верхнего уровня файла не действует.
+ */
+export function harnessEnvCommand(command: readonly string[]): boolean {
+  const h = harnessAt(command);
+  return h >= 0 && command.slice(h + 1).some((a) => a === 'env-up' || a === 'env-down');
+}
+
+/**
  * Файлы compose, которые называет команда шага (относительно `cwd`).
  * `exists` — есть ли файл (умолчания compose); по умолчанию — на диске.
  */
@@ -400,8 +409,8 @@ export function composeFilesOfCommand(
   };
   // `harness env-up|env-down [--file <file>]` (alpha.70): один файл или
   // умолчание compose; harness — любым путём к его исполняемому файлу.
-  const h = harnessAt(command);
-  if (h >= 0 && command.slice(h + 1).some((a) => a === 'env-up' || a === 'env-down')) {
+  if (harnessEnvCommand(command)) {
+    const h = harnessAt(command);
     const named = flagValues(command.slice(h + 1), ['--file']);
     return named.length ? named.map(at) : defaults();
   }
@@ -572,6 +581,11 @@ export function composeSharedParts(
   shown: string,
   text: string,
   ports: ReadonlySet<string>,
+  /**
+   * Файл поднимают только шаги `harness env-up` (alpha.88, P22c-1): их `-p`
+   * перекрывает `name:` верхнего уровня — он не общий у прогонов.
+   */
+  options: { projectOverridden?: boolean } = {},
 ): string[] {
   let doc: Yaml;
   try {
@@ -581,7 +595,8 @@ export function composeSharedParts(
   }
   if (!isMap(doc)) return [];
   const out: string[] = [];
-  if (typeof doc.name === 'string' && doc.name.trim()) out.push(`${shown}: name: ${doc.name}`);
+  if (!options.projectOverridden && typeof doc.name === 'string' && doc.name.trim())
+    out.push(`${shown}: name: ${doc.name}`);
   /** Порт хоста: пусто — эфемерный; переменная порта попытки — свой у прогона. */
   const fixed = (host: string) => {
     const h = host.trim();

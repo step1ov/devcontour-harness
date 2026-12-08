@@ -44,6 +44,7 @@ import {
   composeFilesOfCommand,
   composeFixedProject,
   composeSharedParts,
+  harnessEnvCommand,
 } from '../environment/compose-check.ts';
 import { gateBasis } from '../verification/applicability.ts';
 import {
@@ -959,7 +960,8 @@ async function cleanPass(
  * другой внутри своего предела), шаги lifecycle не называют имя проекта
  * compose (`-p`), а файлы compose на `sha` (шагов lifecycle и умолчания
  * корня) — без `container_name`, `name:` верхнего уровня и портов хоста
- * числом: иначе два стека делят контейнеры или порты.
+ * числом: иначе два стека делят контейнеры или порты. `name:` файла, который
+ * поднимает только `harness env-up` (alpha.88), не мешает: env-up идёт с `-p`.
  */
 async function parallelCleanProblem(
   ctx: CodeReviewContext,
@@ -983,6 +985,9 @@ async function parallelCleanProblem(
   );
   const rel = (abs: string) => relative(path, abs).split(sep).join('/');
   const files = new Set<string>(COMPOSE_DEFAULT_FILES.filter((f) => tree.has(f)));
+  // Файлы, которые читает не только `harness env-up` (alpha.88, P22c-1):
+  // умолчания корня (их может поднять любой gate) и файлы шагов compose.
+  const shared = new Set(files);
   for (const st of steps)
     for (const f of composeFilesOfCommand(st.command, path, (abs) => tree.has(rel(abs)))) {
       const r = rel(f);
@@ -990,12 +995,13 @@ async function parallelCleanProblem(
         return `файл compose шага ${st.id} вне дерева или задан переменной: ${f}`;
       if (!tree.has(r)) return `файла compose шага ${st.id} нет на ${sha.slice(0, 12)}: ${r}`;
       files.add(r);
+      if (!harnessEnvCommand(st.command)) shared.add(r);
     }
   const ports = new Set(policy.attemptEnv.ports);
   const parts: string[] = [];
   for (const f of files) {
     const text = (await rawGit(path, ['show', `${sha}:${f}`])).toString('utf8');
-    parts.push(...composeSharedParts(f, text, ports));
+    parts.push(...composeSharedParts(f, text, ports, { projectOverridden: !shared.has(f) }));
   }
   return parts.length
     ? `файлы compose делят стек или порты: ${parts.slice(0, 5).join('; ')}`

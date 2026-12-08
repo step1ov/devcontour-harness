@@ -47,6 +47,7 @@ import {
 } from '../thin/prompt.ts';
 import { briefFrameConditions, openBlocking, roundBalance } from './pair.ts';
 import { groupedBlocking } from './root-cause.ts';
+import { AGENT_DEFECT_CLASSES_TEXT } from './defect-classes.ts';
 import { SAFE_DEFAULT_TEXT } from './safe-default.ts';
 import { CLEAN_ENV_RULE_PREFIX, GATE_RULE_PREFIX, environmentGateFinding } from './review-code.ts';
 import { gateEnvNamesLine } from './release-gates.ts';
@@ -360,6 +361,7 @@ export function firstPrompt(input: {
       : "## Owner's answers\n\nNone yet.",
     '## ' + frameText(input.brief, { protectedPaths: input.repo.protectedPaths }),
     `## Checks\nWhen you end your turn, an independent release review checks your branch (base..HEAD) against the brief, and the full run of these gates of the repository runs on your HEAD at the same time; a failing gate is a blocking finding. Run them yourself before you finish:\n${gatesText(input.repo) || '- (the policy names no gates)'}`,
+    '## Defect classes\n' + AGENT_DEFECT_CLASSES_TEXT,
     [
       '## How to finish',
       `- Commit your work on this branch when you consider the brief done (git add, git commit). Do not switch branches, rebase onto other branches, rewrite history or push. Uncommitted changes are committed by the harness when your turn ends.`,
@@ -406,6 +408,14 @@ export const CLEAN_ENV_LOGS_TEXT =
   'Failed gates in a clean environment: each finding names its log (and test report). Open the log before changing code; the gate ran without the variables of your own environment (only what the policy declares), so your own run with them can pass while the gate fails.';
 
 /**
+ * Объём исправления (alpha.88, P22b-3): наименьшая правка, которая снимает
+ * находку. Без правила одна находка о повторной загрузке превратилась в новую
+ * таблицу, миграцию и журнал на 12 файлов — ход втрое длиннее обычного.
+ */
+export const MINIMAL_FIX_TEXT =
+  'Close each finding with the smallest change that removes the defect. Do not redesign the feature and do not add tables, migrations, storage or other new mechanisms unless the finding cannot be closed otherwise; if you do, say in your final message why the smaller fix was not enough. For findings grouped under one root cause, the smallest change is the one that removes that cause.';
+
+/**
  * Сообщение исправлений раунда (Z4): блокирующие находки одним сообщением,
  * правила «настройку — во все места» и «тот же класс — везде», рамки
  * постановки заново. Неблокирующие замечания агенту не уходят.
@@ -430,8 +440,10 @@ export function fixMessage(
     `Release review round ${record.round} (on ${record.head.slice(0, 12)}) found ${findings.length || 1} blocking defect${(findings.length || 1) === 1 ? '' : 's'} in your branch. Fix each of them on this branch and commit; the next round checks every one of them again, with the full gates.`,
     fullGateFailed ? GATE_LOGS_TEXT : gateFailed ? CLEAN_ENV_LOGS_TEXT : '',
     envNames.length ? gateEnvNamesLine(envNames) : '',
+    MINIMAL_FIX_TEXT,
     RELEASE_FIX_SETTING_TEXT,
     PAIR_SAME_CLASS_TEXT,
+    AGENT_DEFECT_CLASSES_TEXT,
     frameText(brief, { excerpt: true, protectedPaths: options.protectedPaths }),
     'Findings:\n' + (list.length > FIX_LIMIT ? list.slice(0, FIX_LIMIT) + '\n[list cut]' : list),
     QUESTION_RULE,
