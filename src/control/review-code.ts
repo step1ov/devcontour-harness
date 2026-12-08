@@ -54,6 +54,7 @@ import { HARNESS_VERSION } from '../package.ts';
 import { GATES_RESULT_FILE } from './gates-check.ts';
 import { findingIdentifiers, introducedIdentifiers, rootCauseGroups } from './root-cause.ts';
 import { SAFE_DEFAULT_TEXT } from './safe-default.ts';
+import { KNOWN_DEFECT_CLASS_LIST, RELEASE_DEFECT_CLASS_LIST } from './defect-classes.ts';
 import {
   PROTECTED_SETTING_TEXT,
   SETTING_RULE_PREFIX,
@@ -1769,7 +1770,9 @@ export function releaseDeltaText(delta: ReleaseDelta, previousRound: number): st
  * (поток pair, исправления выпуска) их ищет каждый проход ревью выпуска.
  */
 export const RELEASE_DEFECT_CLASSES_TEXT =
-  'Defect classes to search in every release round, in all the code this release adds or changes (the diff base..head): tests weakened so that they pass without proving the behaviour — skipped, made conditional, or silently passing when the environment, a service or a setting is missing (a missing test environment must fail the run, not skip it); environment or config lookups that fall back to standard ports, default hosts or default services instead of failing when the setting is missing (the safe default defined below is not this class); untrusted input accepted without decoding or validating its content (for example an upload accepted by its container type or extension without a decodable image, a payload stored without validation). Each instance in the release diff is a blocking finding with path, line and evidence; the same class in code the release did not touch is a note that starts with "existing, outside the release".' +
+  'Defect classes to search in every release round, in all the code this release adds or changes (the diff base..head): ' +
+  RELEASE_DEFECT_CLASS_LIST +
+  '. Each instance in the release diff is a blocking finding with path, line and evidence; the same class in code the release did not touch is a note that starts with "existing, outside the release".' +
   ' ' +
   SAFE_DEFAULT_TEXT;
 
@@ -1949,7 +1952,9 @@ export const RELEASE_SCOPE_TEXT = [
 export const SECOND_FIRST_PASS_TEXT = [
   'Your angle in this independent pass: a checklist, not a read-through. Another reviewer reads the same release independently; do not repeat a general read.',
   '1. Contract checklist: before reading the diff, write down every item of the RELEASE CONTRACT above — each acceptance criterion of each order, each requirement of the briefs and each owner answer — and check each item against the code at head (where it is implemented, which path a user takes, what happens on its failure path). An item that is not met at head is a blocking finding that names the item.',
-  '2. Known defect classes: search all the code this release adds or changes for each of these: web APIs available only in a secure context (for example crypto.randomUUID, navigator.clipboard, service workers) used on a page that can be served over plain HTTP (a LAN address, a local install); singleton rows and unique constraints that a second create, a concurrent request, a re-run of setup or a migration conflicts with; reachability or online checks (internet access, an external host) that block use on a LAN or offline although the brief allows it; expiry and cleanup jobs that race with a session, token or record still in use; a setting, environment variable or config key that is not updated in every place it lives that the release may change (environment examples, config schema and validation, docs, tests, and compose and deploy files where the briefs allow changing them) — a place the briefs forbid and a protected path such as the harness configuration (.harness/) are not places to update: there a new setting is a finding only if the release does not work without it (it must work without it or be optional with a safe default, as defined below), and the finding is anchored at the changed file that reads it; a defect fixed at one line but not by class — when you find one instance, look for the same class in every other changed file and place of the release (in code the release did not touch it is a note "existing, outside the release").',
+  '2. Known defect classes: search all the code this release adds or changes for each of these: ' +
+    KNOWN_DEFECT_CLASS_LIST +
+    '; a setting, environment variable or config key that is not updated in every place it lives that the release may change (environment examples, config schema and validation, docs, tests, and compose and deploy files where the briefs allow changing them) — a place the briefs forbid and a protected path such as the harness configuration (.harness/) are not places to update: there a new setting is a finding only if the release does not work without it (it must work without it or be optional with a safe default, as defined below), and the finding is anchored at the changed file that reads it; a defect fixed at one line but not by class — when you find one instance, look for the same class in every other changed file and place of the release (in code the release did not touch it is a note "existing, outside the release").',
   SAFE_DEFAULT_TEXT,
   'Report every instance as its own finding with path, line, rule and evidence.',
 ].join('\n');

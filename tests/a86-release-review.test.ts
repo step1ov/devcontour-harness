@@ -347,6 +347,45 @@ for (const [what, patch, compose] of [
     );
   });
 
+test('alpha.88 P22c-1: name: верхнего уровня в файле, который поднимает только harness env-up (его -p перекрывает name:), — проход в чистом окружении рядом с полным прогоном', async () => {
+  const f = fixture((p, root) => {
+    lightPorts(p);
+    p.release.cleanEnvGates = ['unit'];
+    p.repositories[0].gates[0].command = loggedGate(root);
+    // Поддельный harness: имя исполняемого файла `harness`, шаг ничего не поднимает.
+    const fake = join(root, 'bin', 'harness');
+    mkdirSync(dirname(fake), { recursive: true });
+    writeFileSync(fake, `#!${process.execPath}\nprocess.exit(0);\n`, { mode: 0o755 });
+    p.repositories[0].lifecycle = {
+      setup: [
+        {
+          id: 'compose-services',
+          command: [fake, 'env-up', '--file', 'infra/compose.acceptance.yml', '--wait', '120'],
+          timeoutMs: 60_000,
+        },
+      ],
+      ready: [],
+      teardown: [NOOP_TEARDOWN],
+    };
+  });
+  mkdirSync(join(f.app, 'infra'), { recursive: true });
+  writeFileSync(
+    join(f.app, 'infra', 'compose.acceptance.yml'),
+    "name: 'app-dev'\nservices:\n  db:\n    image: postgres:16\n",
+  );
+  f.git('add', '-A');
+  f.git('commit', '-qm', 'compose');
+  const r = await f.review({ head: f.git('rev-parse', 'HEAD') });
+  assert.equal(r.approved, true, r.summary);
+  assert.equal(r.cleanEnv?.passed, true);
+  const gate = events(join(f.root, 'gate.log'));
+  const at = (kind: string, a: string) => gate.find((e) => e.kind === kind && e.at === a)!.t;
+  assert.ok(
+    at('clean', 'start') < at('full', 'end'),
+    `чистый проход начат до конца полного прогона: ${JSON.stringify(gate)}`,
+  );
+});
+
 /** Ревью выпуска pair и ведущего: без договора из файлов и без предмета цикла agent. */
 const frozenFlow = { inputs: undefined, subject: undefined } as const;
 
