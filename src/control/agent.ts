@@ -413,7 +413,7 @@ export const CLEAN_ENV_LOGS_TEXT =
  * таблицу, миграцию и журнал на 12 файлов — ход втрое длиннее обычного.
  */
 export const MINIMAL_FIX_TEXT =
-  'Close each finding with the smallest change that removes the defect. Do not redesign the feature and do not add tables, migrations, storage or other new mechanisms unless the finding cannot be closed otherwise; if you do, say in your final message why the smaller fix was not enough.';
+  'Close each finding with the smallest change that removes the defect. Do not redesign the feature and do not add tables, migrations, storage or other new mechanisms unless the finding cannot be closed otherwise; if you do, say in your final message why the smaller fix was not enough. For findings grouped under one root cause, the smallest change is the one that removes that cause.';
 
 /**
  * Сообщение исправлений раунда (Z4): блокирующие находки одним сообщением,

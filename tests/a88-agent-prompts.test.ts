@@ -7,9 +7,10 @@
  */
 import './temp-scope.ts';
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import type { CodeReviewRecord } from '../src/contracts/index.ts';
-import { MINIMAL_FIX_TEXT, firstPrompt, fixMessage } from '../src/control/agent.ts';
+import { MINIMAL_FIX_TEXT, answerMessage, firstPrompt, fixMessage } from '../src/control/agent.ts';
 import {
   AGENT_DEFECT_CLASSES_TEXT,
   KNOWN_DEFECT_CLASS_LIST,
@@ -67,6 +68,17 @@ test('alpha.88 P22c-2: классы дефектов ревью — в перв�
   assert.ok(SECOND_FIRST_PASS_TEXT.includes(KNOWN_DEFECT_CLASS_LIST));
   assert.ok(AGENT_DEFECT_CLASSES_TEXT.includes(RELEASE_DEFECT_CLASS_LIST));
   assert.ok(AGENT_DEFECT_CLASSES_TEXT.includes(KNOWN_DEFECT_CLASS_LIST));
+  // Текст запроса ревью — тот же, что в alpha.87 (побайтно).
+  assert.equal(
+    createHash('sha256')
+      .update(RELEASE_DEFECT_CLASSES_TEXT + '|' + SECOND_FIRST_PASS_TEXT)
+      .digest('hex'),
+    '4b2193479862b6e595a862a2c20bfc25732f04c5814162e19651dc5bc19f0ea9',
+  );
+  // Правило настройки — уже в первом запросе.
+  assert.match(AGENT_DEFECT_CLASSES_TEXT, /does not update in every place it lives/);
+  // Ответ владельца — без списка: он не о находках.
+  assert.ok(!answerMessage('q?', 'a', BRIEF).includes(AGENT_DEFECT_CLASSES_TEXT));
 });
 
 test('alpha.88 P22b-3: сообщение исправлений требует наименьшей правки, которая снимает находку', () => {
@@ -75,6 +87,10 @@ test('alpha.88 P22b-3: сообщение исправлений требует 
   assert.match(MINIMAL_FIX_TEXT, /smallest change/);
   assert.match(MINIMAL_FIX_TEXT, /tables, migrations/);
   assert.match(MINIMAL_FIX_TEXT, /say in your final message why/);
+  assert.match(
+    MINIMAL_FIX_TEXT,
+    /one root cause, the smallest change is the one that removes that cause/,
+  );
 });
 
 test('alpha.88 P22c-1: name: файла под harness env-up не общий; container_name и порт хоста числом — общие и там', () => {

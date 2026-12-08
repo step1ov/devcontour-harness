@@ -386,6 +386,63 @@ test('alpha.88 P22c-1: name: верхнего уровня в файле, кот
   );
 });
 
+for (const [what, steps, file] of [
+  [
+    'тот же файл называет и шаг docker compose',
+    (fake: string, docker: string) => ({
+      setup: [[fake, 'env-up', '--file', 'infra/compose.acceptance.yml']],
+      teardown: [[docker, 'compose', '-f', 'infra/compose.acceptance.yml', 'down']],
+    }),
+    'infra/compose.acceptance.yml',
+  ],
+  [
+    'env-up без --file поднимает умолчание корня',
+    (fake: string) => ({ setup: [[fake, 'env-up']], teardown: [] as string[][] }),
+    'compose.yaml',
+  ],
+] as [
+  string,
+  (fake: string, docker: string) => { setup: string[][]; teardown: string[][] },
+  string,
+][])
+  test(`alpha.88 P22c-1: name: верхнего уровня, ${what}, — проход в чистом окружении после полного прогона`, async () => {
+    const f = fixture((p, root) => {
+      lightPorts(p);
+      p.release.cleanEnvGates = ['unit'];
+      p.repositories[0].gates[0].command = loggedGate(root);
+      // Поддельные harness и docker: шаги ничего не поднимают.
+      const fake = join(root, 'bin', 'harness');
+      const docker = join(root, 'bin', 'docker');
+      mkdirSync(dirname(fake), { recursive: true });
+      for (const exe of [fake, docker])
+        writeFileSync(exe, `#!${process.execPath}\nprocess.exit(0);\n`, { mode: 0o755 });
+      const s = steps(fake, docker);
+      const step = (id: string) => (command: string[], i: number) => ({
+        id: `${id}-${i}`,
+        command,
+        timeoutMs: 60_000,
+      });
+      p.repositories[0].lifecycle = {
+        setup: s.setup.map(step('up')),
+        ready: [],
+        teardown: s.teardown.length ? s.teardown.map(step('down')) : [NOOP_TEARDOWN],
+      };
+    });
+    mkdirSync(dirname(join(f.app, file)), { recursive: true });
+    writeFileSync(join(f.app, file), "name: 'app-dev'\nservices:\n  db:\n    image: postgres:16\n");
+    f.git('add', '-A');
+    f.git('commit', '-qm', 'compose');
+    const r = await f.review({ head: f.git('rev-parse', 'HEAD') });
+    assert.equal(r.approved, true, r.summary);
+    assert.equal(r.cleanEnv?.passed, true);
+    const gate = events(join(f.root, 'gate.log'));
+    const at = (kind: string, a: string) => gate.find((e) => e.kind === kind && e.at === a)!.t;
+    assert.ok(
+      at('clean', 'start') >= at('full', 'end'),
+      `чистый проход после полного прогона: ${JSON.stringify(gate)}`,
+    );
+  });
+
 /** Ревью выпуска pair и ведущего: без договора из файлов и без предмета цикла agent. */
 const frozenFlow = { inputs: undefined, subject: undefined } as const;
 

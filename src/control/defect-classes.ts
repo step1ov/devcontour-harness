@@ -21,5 +21,5 @@ export const AGENT_DEFECT_CLASSES_TEXT =
   RELEASE_DEFECT_CLASS_LIST +
   '; ' +
   KNOWN_DEFECT_CLASS_LIST +
-  '. Before you end your turn, search your diff (base..HEAD) for each of these classes and fix every instance, in tests too. ' +
+  '. Before you end your turn, search your diff (base..HEAD) for each of these classes and fix every instance, in tests too. The review also blocks on a setting (environment variable, config key, flag) that this release adds but does not update in every place it lives that the release may change (environment example, config schema and validation, docs, tests). ' +
   SAFE_DEFAULT_TEXT;
